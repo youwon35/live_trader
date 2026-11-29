@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useProgressLogTail } from './useProgressLogTail.js';
 import {historyReadinessLabel} from './historyReadiness.js';
 import { Activity, AlertTriangle, CheckCircle2, Clock3, Radio, TrendingUp, WifiOff } from 'lucide-react';
 import { projectRealtimeMonitor, monitorEventLabel, monitorRoute } from './realtimeMonitorModel.js';
@@ -18,7 +19,6 @@ const signalLabel = value => Object.hasOwn(signalLabels, value) ? signalLabels[v
 
 export default function RealtimeMonitor({ snapshot, fresh, pollError, receivedAt, staleMs = 20000, visible = true }) {
   const [now, setNow] = useState(Date.now);
-  const activityList = useRef(null);
   useEffect(() => {
     if (!visible) return undefined;
     const tick = () => setNow(Date.now());
@@ -29,10 +29,9 @@ export default function RealtimeMonitor({ snapshot, fresh, pollError, receivedAt
   const view = useMemo(() => visible ? projectRealtimeMonitor(snapshot, {fresh, pollError, receivedAt, now, staleMs}) : null,
     [snapshot, fresh, pollError, receivedAt, now, staleMs, visible]);
   const newestActivity = view?.activity[0];
-  useEffect(() => {
-    const list = activityList.current;
-    if (list) list.scrollTop = list.scrollHeight;
-  }, [newestActivity?.sequence, newestActivity?.observedAt]);
+  const activityLog = useProgressLogTail(newestActivity
+    ? `${newestActivity.sequence ?? ''}:${newestActivity.observedAt}`
+    : undefined);
   if (!view) return null;
   const StateIcon = view.resultHasIssue || ['warning', 'danger'].includes(view.state.tone) ? AlertTriangle
     : view.terminal ? CheckCircle2 : view.responseCurrent ? Activity : WifiOff;
@@ -128,11 +127,11 @@ export default function RealtimeMonitor({ snapshot, fresh, pollError, receivedAt
         </table>
       </div>}
       <details className="live-monitor-diagnostics live-monitor-activity-log" onToggle={event => {
-        const list = activityList.current;
+        const list = activityLog.ref.current;
         if (event.currentTarget.open && list) list.scrollTop = list.scrollHeight;
       }}>
         <summary>시험 활동 로그 · 계산·판단·주문·거절·체결</summary>
-        {view.activity.length === 0 ? <p className="live-monitor-empty">아직 공개 활동 기록이 없습니다.</p> : <div className="live-activity-table live-activity-follow" ref={activityList} role="log" aria-label="시험 활동 로그" tabIndex={0}>
+        {view.activity.length === 0 ? <p className="live-monitor-empty">아직 공개 활동 기록이 없습니다.</p> : <div className="live-activity-table live-activity-follow" {...activityLog} role="log" aria-label="시험 활동 로그" tabIndex={0}>
           <table aria-label="시험 활동 로그 목록"><thead><tr><th scope="col">시각</th><th scope="col">활동</th><th scope="col">대상 · 상세</th></tr></thead>
           <tbody>{view.activity.slice().reverse().map((event, index) => <tr key={event.sequence ?? (event.observedAt + ":" + index)}>
             <td><time dateTime={event.observedAt} title={date(event.observedAt)}>{activityClock.format(new Date(event.observedAt))}</time></td>

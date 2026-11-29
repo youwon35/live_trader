@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { request } from "./api.js";
+import { useProgressLogTail } from "./useProgressLogTail.js";
 import { signalDiagnostics } from "./signalDiagnostics.js";
 import "./TossCashOperationPanel.css";
 
@@ -120,16 +121,12 @@ function scrollOpenedActivity(event) {
 }
 
 function TossActivityLog({ activity }) {
-  const listRef = useRef(null);
   const recent = (Array.isArray(activity) ? activity : [])
     .filter(row => typeof row?.detail === "string" && Number.isFinite(new Date(row.at * 1000).getTime()))
     .sort((left, right) => left.at - right.at);
   const newest = recent.at(-1);
-  useEffect(() => {
-    const list = listRef.current;
-    if (list) list.scrollTop = list.scrollHeight;
-  }, [newest?.at, newest?.detail]);
-  return <div className="live-activity-table toss-cash-activity-log" ref={listRef} role="log" aria-label="토스 운용 활동" tabIndex={0}>
+  const logProps = useProgressLogTail(newest ? `${newest.at}:${newest.detail}` : undefined);
+  return <div className="live-activity-table toss-cash-activity-log" {...logProps} role="log" aria-label="토스 운용 활동" tabIndex={0}>
     <table aria-label="토스 운용 활동 기록"><thead><tr><th scope="col">시각</th><th scope="col">내용</th></tr></thead><tbody>
     {recent.map((entry, index) => {
       const when = new Date(entry.at * 1000);
