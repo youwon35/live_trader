@@ -4981,11 +4981,13 @@ function buildDoctorItems(snapshot = {}, selectedDeploymentId = "", now = Date.n
 
 function PageView({ selectedNav, onNavigate, snapshot, searchQuery, children }) {
   const searchResults = useMemo(() => buildSearchResults(snapshot, searchQuery), [snapshot, searchQuery]);
+  const navigationRoot = liveNavigationRoot(selectedNav);
+  const isSettings = navigationRoot === "settings";
   const sectionTabs = liveSectionTabs(selectedNav);
 
   return (
     <section className={`page-view ${selectedNav}-view`} aria-labelledby="live-page-title">
-      {sectionTabs.length > 0 ? <NestedTabs ariaLabel={`${pageProfiles[liveNavigationRoot(selectedNav)].title} 보기`} className="live-section-tabs" variant="compact" stretch={liveNavigationRoot(selectedNav) === "settings"} options={sectionTabs} value={selectedNav} onChange={onNavigate} /> : null}
+      {sectionTabs.length > 0 ? <NestedTabs ariaLabel={`${pageProfiles[navigationRoot].title} 보기`} className="live-section-tabs" variant={isSettings ? "cards" : "compact"} options={sectionTabs} value={selectedNav} onChange={onNavigate} /> : null}
       <SearchResultsPanel query={searchQuery} results={searchResults} onNavigate={onNavigate} />
 
       {children}

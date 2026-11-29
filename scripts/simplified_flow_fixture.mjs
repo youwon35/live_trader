@@ -162,6 +162,10 @@ try {
     const startupPanel = page.getByRole('region', { name: '시작 점검', exact: true });
     await page.getByRole('heading', { name: '설정·진단', exact: true }).waitFor();
     assert.equal(await page.getByRole('tab', { name: '프로그램 진단' }).getAttribute('aria-selected'), 'true');
+    const diagnosticsTabs = page.getByRole('tablist', { name: '설정·진단 보기' });
+    assert.ok((await diagnosticsTabs.boundingBox()).width >= (await startupPanel.boundingBox()).width - 2);
+    assert.ok(await diagnosticsTabs.locator('.ts-nested-tabs__label').evaluateAll(labels =>
+      labels.every(label => label.scrollWidth <= label.clientWidth + 1)));
     const retry = startupPanel.getByRole('button', { name: '다시 점검' });
     await startupPanel.getByText(/기본 준비 완료 · 4\/4단계 완료/).waitFor();
     await page.screenshot({ path: resolve(output, `startup-diagnostics-${theme}-${viewport.width}.png`) });
