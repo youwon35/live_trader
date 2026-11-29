@@ -94,6 +94,7 @@ try {
     await context.addInitScript(()=>{window.pywebview={api:{functional_http_session:async()=>({ok:true,available:true,csrfHeader:'X-LiveTrader-CSRF',csrfToken:'fixture-csrf-'.repeat(4)})}};});
     const page = await context.newPage();
     const errors = [];
+    let failAccountRead = false;
     page.on('pageerror', (error) => errors.push(error.message));
     await context.route('**/*', async (route) => {
       const request = route.request();
@@ -118,6 +119,7 @@ try {
       else if (url.pathname === '/api/paper-candidates' && candidateReview) body = candidateReview.before;
       else if(url.pathname === '/api/monitor-trial/run' && candidateReview){assert.equal(request.method(),'POST');assert.deepEqual(request.postDataJSON(),candidateReview.trialRequest);body=candidateReview.trialResult;}
       else if (url.pathname === '/api/snapshot') body = snapshot;
+      else if (url.pathname === '/api/ui-settings') body = { ok: true, settings: {} };
       else if (url.pathname === '/api/toss/operation/catalog') body = { ok: true, items: [] };
       else if (url.pathname === '/api/toss/operation/preferences') body = { ok: true, budgetKrwByMarket: { KR: 5000, US: 5000 }, durationHours: 2 };
       else if (url.pathname === '/api/toss/accounts') {
@@ -142,19 +144,59 @@ try {
         item.source = 'manual';
         body = { ok: true, snapshot };
       }
-      else if (url.pathname.includes('reconcil') || url.pathname.includes('execution-events')) body = { ok: true, snapshot };
+      else if (url.pathname === '/api/execution-events' || url.pathname === '/api/reconcile') {
+        assert.equal(request.postDataJSON().display_only, true);
+        body = { ok: true, snapshot: {
+          ...snapshot,
+          reconciliation: {
+            accounts: [{}],
+            summary: { account_count: 1, error_count: Number(failAccountRead), api_required_count: 0, last_run: '2026-11-30T00:00:00Z' },
+          },
+        } };
+      }
       else if (url.pathname.includes('validation')) body = { ok: true, validation: { ok: true, candidates: [] } };
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     });
     await page.goto(origin);
     await page.getByRole('heading', { name: '시작 점검', exact: true }).waitFor();
-    const navLabels = ['시작 점검', '운용 전략', '실거래 운용', '실시간 감시', '계좌·잔고', '주문·체결', '작업 상태', '작업 기록', '설정'];
+    const startupPanel = page.getByRole('region', { name: '시작 점검', exact: true });
+    await page.getByRole('heading', { name: '설정·진단', exact: true }).waitFor();
+    assert.equal(await page.getByRole('tab', { name: '프로그램 진단' }).getAttribute('aria-selected'), 'true');
+    const retry = startupPanel.getByRole('button', { name: '다시 점검' });
+    await startupPanel.getByText(/기본 준비 완료 · 4\/4단계 완료/).waitFor();
+    await page.screenshot({ path: resolve(output, `startup-diagnostics-${theme}-${viewport.width}.png`) });
+    const priorRequests = report.apiRequests.length;
+    failAccountRead = viewport.width === 1920;
+    const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/reconcile');
+    await retry.click();
+    await page.getByRole('tab', { name: '연결·설정' }).click();
+    await refreshed;
+    assert.equal(await page.getByRole('tab', { name: '연결·설정' }).getAttribute('aria-selected'), 'true');
+    assert.equal(await startupPanel.count(), 0);
+    const retryPaths = report.apiRequests.slice(priorRequests).map(request => request.path);
+    assert.ok(retryPaths.includes('/api/snapshot') && retryPaths.includes('/api/ui-settings'));
+    assert.ok(!report.apiRequests.filter(request => request.viewport === viewport.width).some(request => request.path === '/api/preflight'));
+    await page.getByRole('tab', { name: '프로그램 진단' }).click();
+    if (failAccountRead) {
+      await startupPanel.getByText(/확인 필요 · 3\/4단계 완료/).waitFor();
+      failAccountRead = false;
+      await startupPanel.getByRole('button', { name: '초기 계좌·잔고 조회 다시 조회' }).click();
+    }
+    await startupPanel.getByText(/기본 준비 완료 · 4\/4단계 완료/).waitFor();
+    report.views.push({ viewport: viewport.width, label: '프로그램 진단', rechecked: true, accountRetryExercised: viewport.width === 1920 });
+    const navLabels = ['실거래 점검', '운용 전략', '실거래 운용', '실시간 감시', '계좌·잔고', '주문·체결', '작업 상태', '작업 기록', '설정·진단'];
     assert.deepEqual(await page.locator('.nav-list .nav-item').allTextContents().then((items) => items.map((text) => text.trim())), navLabels);
-    for (const label of (process.env.CARD_ACCENT_ONLY === '1' ? ['시작 점검'] : [...navLabels, '주문 연결 시험'])) {
+    for (const label of (process.env.CARD_ACCENT_ONLY === '1' ? ['실거래 점검'] : [...navLabels, '주문 연결 시험'])) {
       const parent = label === '주문 연결 시험' ? '실거래 운용' : label;
       await page.locator('.nav-list').getByRole('button', { name: parent, exact: true }).click();
       if (parent !== label) await page.getByRole('tab', { name: label, exact: true }).click();
       await page.getByRole('heading', { name: label, exact: true }).waitFor();
+      if (label === '실거래 점검') {
+        await page.getByRole('button', { name: /시작 점검·실행 엔진 기술 근거/ }).click();
+        await page.getByRole('button', { name: '새 시작 점검 실행', exact: true }).waitFor();
+        assert.equal(await startupPanel.count(), 0);
+        await page.getByRole('button', { name: /시작 점검·실행 엔진 기술 근거/ }).click();
+      }
       await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
       assert.equal(await page.locator('.nav-list [aria-current="page"]').textContent().then((value) => value.trim()), parent);
       assert.equal(await page.getByText('TradingView 추가 분석·차트', { exact: true }).count(), 0);
@@ -189,7 +231,7 @@ try {
         report.views.push({ viewport: viewport.width, label, overflow });
         continue;
       }
-      if(process.env.CARD_ACCENT_REVIEW==='1' && label==='시작 점검') {
+      if(process.env.CARD_ACCENT_REVIEW==='1' && label==='실거래 점검') {
     await page.evaluate(theme=>{document.documentElement.dataset.uiTheme=theme;},theme);
         report.selectedCards??=[];report.selectedCards.push(...await verifySelectedCards(page,'button.doctor-card','Live 점검 선택 카드'));
         await page.screenshot({path:resolve(output,`selected-doctor-${theme}-${viewport.width}.png`)});
@@ -310,12 +352,13 @@ try {
           assert.ok(new Set(report.styles.at(-1).logs.map(log=>log.background)).size>=3,'info/warning/error retain distinct semantic colors');
           await page.screenshot({path:resolve(output,`restored-logs-${theme}-${viewport.width}.png`)});
         }
-        if(label==='설정') {
+        if(label==='설정·진단') {
+          await page.getByRole('tab', { name: '연결·설정' }).click();
           await page.getByRole('button',{name:/화면·레이아웃·Telegram/}).click();
           report.styles.push(await probeRestoredUi(page,`${label} / 화면 설정`));
           await page.screenshot({path:resolve(output,`restored-settings-${theme}-${viewport.width}.png`)});
           if(process.env.SURFACE_POLISH_REVIEW==='1'){
-            const openPanel=async()=>{await page.locator('.nav-list').getByRole('button',{name:'설정',exact:true}).click();if(!await page.locator('.ts-appearance-settings').count())await page.getByRole('button',{name:/화면·레이아웃·Telegram/}).click();};
+            const openPanel=async()=>{await page.locator('.nav-list').getByRole('button',{name:'설정·진단',exact:true}).click();await page.getByRole('tab',{name:'연결·설정',exact:true}).click();if(!await page.locator('.ts-appearance-settings').count())await page.getByRole('button',{name:/화면·레이아웃·Telegram/}).click();};
             report.appearance??=[];report.appearance.push(...await verifyAppearancePolish(page,'Live 화면 테마',theme,openPanel));
             await page.screenshot({path:resolve(output,`polished-settings-${theme}-${viewport.width}.png`)});
           }

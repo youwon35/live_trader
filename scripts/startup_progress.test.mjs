@@ -19,6 +19,12 @@ test('a failed read remains incomplete until its own successful retry; invalid c
  state=done(state,'accounts',300);assert.equal(startupView(state).ready,true);
  assert.equal(startupTransition(state,{type:'fail',id:'connection',at:500}),state);
 });
+test('a manual recheck starts a fresh set of observations', () => {
+ const complete = done(done(done(done(startupInitial(), 'connection'), 'preferences'), 'strategies'), 'accounts');
+ const rechecked = startupTransition(complete, { type: 'restart' });
+ assert.deepEqual(rechecked, startupInitial());
+ assert.equal(startupView(startupTransition(rechecked, { type: 'fail', id: 'connection', at: 800 })).failed, true);
+});
 test('completed account reads do not grant reconciliation approval or infer deposits from historical differences',()=>{
  const summary={account_count:4,error_count:0,api_required_count:0,last_run:'2026-10-30T00:00:00Z',mismatch_count:5,status:'mismatch'};
  const accounts=Array.from({length:4},()=>({status:"mismatch"}));
@@ -38,10 +44,10 @@ const Component=box.exports.default;
 test('actual startup component exposes truthful progress and explicit execution boundary',()=>{
  const view={...startupView(startupInitial()),elapsedSeconds:12};
  const html=renderToStaticMarkup(React.createElement(Component,{view}));
- assert.match(html,/value="0"/);assert.match(html,/0\/4단계 완료/);assert.match(html,/12초 경과/);assert.match(html,/아래 실거래 시작 점검을 실행하세요/);
+ assert.match(html,/value="0"/);assert.match(html,/0\/4단계 완료/);assert.match(html,/12초 경과/);assert.match(html,/주문을 시작하기 위한 확인은 ‘실거래 점검’에서 진행합니다/);
  let state=done(done(done(done(startupInitial(),'accounts'),'connection'),'preferences'),'strategies');
- const ready=renderToStaticMarkup(React.createElement(Component,{view:{...startupView(state),elapsedSeconds:15}}));
- assert.match(ready,/초기 점검 완료/);assert.match(ready,/value="100"/);assert.match(ready,/4\/4단계 완료/);assert.doesNotMatch(ready,/100%/);assert.match(ready,/aria-expanded="false"/);assert.doesNotMatch(ready,/<ol>/);
+ const ready=renderToStaticMarkup(React.createElement(Component,{view:{...startupView(state),elapsedSeconds:15},onRecheck() {}}));
+ assert.match(ready,/기본 준비 완료/);assert.match(ready,/value="100"/);assert.match(ready,/4\/4단계 완료/);assert.match(ready,/다시 점검/);assert.match(ready,/<ol>/);
 });
 test('actual App wiring observes existing reads without adding broker polling or mutating authority',()=>{
  const app=readFileSync(new URL('../src/App.jsx',import.meta.url),'utf8');
@@ -51,7 +57,8 @@ test('actual App wiring observes existing reads without adding broker polling or
  assert.match(app,/startup\.finish\("accounts", startupRead\.ok, startupRead\.detail, startupRead\)/);
  assert.match(app,/startup\.finish\("preferences", true/);
  assert.match(app,/startupStrategyObservation\(next\)/);
- assert.match(app,/selectedNav === "overview" && <StartupProgress[^\n]+onNavigate=\{navigateWorkspace\}/);
+ assert.match(app,/startupContent=\{showingProgramDiagnostics && <StartupProgress[\s\S]+?onNavigate=\{navigateWorkspace\}/);
+ assert.match(app,/if \(selectedNav === LIVE_STARTUP_ROUTE\) \{\s+return renderPage\(startupContent\)/);
  assert.match(app,/onRetryAccounts=\{snapshot\.api_connected \? refreshBrokerAccounts : undefined\}/);
  assert.match(app,/startupAccountReadRef\.current\(snapshot\.api_connected === true, refreshBrokerAccounts\)/);
  assert.doesNotMatch(jsx,/\/api\/|fetch\(|startShortLive|onStart|onConfirm|killSwitch/);

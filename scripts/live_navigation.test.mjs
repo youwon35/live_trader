@@ -1,14 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { LIVE_WORKSPACE_ROUTE_IDS, liveNavigationRoot, liveNavigationRoute, liveSectionTabs } from '../src/liveNavigation.js';
+import { LIVE_STARTUP_ROUTE, LIVE_WORKSPACE_ROUTE_IDS, liveNavigationRoot, liveNavigationRoute, liveSectionTabs } from '../src/liveNavigation.js';
 
 test('every old stored or diagnostic route remains addressable', () => {
-  const legacy = ['overview', 'gate', 'functional-test', 'risk', 'automation', 'accounts', 'orders', 'incidents', 'audit', 'settings'];
-  assert.deepEqual([...LIVE_WORKSPACE_ROUTE_IDS].filter(id => id !== "monitor"), legacy);
+  const legacy = ['overview', 'gate', 'functional-test', 'monitor', 'risk', 'automation', 'accounts', 'orders', 'progress', 'incidents', 'audit', 'settings'];
+  assert.deepEqual([...LIVE_WORKSPACE_ROUTE_IDS].filter(id => id !== LIVE_STARTUP_ROUTE), legacy);
   assert.equal(liveNavigationRoot("monitor"), "monitor");
   assert.equal(liveNavigationRoute("monitor"), "monitor");
   for (const route of legacy) assert.equal(liveNavigationRoute(route), route);
   assert.equal(liveNavigationRoute('unknown'), 'overview');
+});
+
+test('program diagnostics is grouped under settings while the live preflight keeps its route', () => {
+  assert.equal(liveNavigationRoot(LIVE_STARTUP_ROUTE), 'settings');
+  assert.equal(liveNavigationRoute(LIVE_STARTUP_ROUTE), LIVE_STARTUP_ROUTE);
+  assert.deepEqual(liveSectionTabs(LIVE_STARTUP_ROUTE), [
+    { id: 'settings', label: '연결·설정' },
+    { id: LIVE_STARTUP_ROUTE, label: '프로그램 진단' },
+  ]);
+  assert.equal(liveNavigationRoot('overview'), 'overview');
 });
 
 test('risk keeps its action tabs and both record routes share a single workspace', () => {

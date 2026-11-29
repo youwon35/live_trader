@@ -13,6 +13,7 @@ export const startupInitial = () => ({
 });
 
 export function startupTransition(state, event) {
+  if (event?.type === "restart") return startupInitial();
   if (!Number.isFinite(event?.at) || event.at < 0 || !STARTUP_STEPS.some(row => row.id === event.id)) return state;
   const previous = state.steps[event.id];
   if (previous.status === "done" || (state.completedAt !== null && previous.status !== "review")) return state;

@@ -101,6 +101,7 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
  const page=await context.newPage();page.on('pageerror',error=>report.errors.push(error.message));
  await page.goto(origin);await page.getByRole('heading',{name:'시작 점검',exact:true}).waitFor();await page.evaluate(theme=>document.documentElement.dataset.uiTheme=theme,theme);
  const nav=async label=>{await page.locator('.nav-list').getByRole('button',{name:label,exact:true}).click();await page.getByRole('heading',{name:label,exact:true}).waitFor();};
+ await nav('실거래 점검');
  const capture=async label=>{if(label==='capital')await page.getByLabel('금액 한도 미리보기').scrollIntoViewIfNeeded();await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false,`${label} overflow`);report.views.push({width,theme,label});await page.screenshot({path:resolve(output,`${label}-${theme}-${width}.png`),fullPage:false});};
  await page.locator('.live-environment-identity select').selectOption('fixture-deployment');
  await page.getByLabel('직전 시작 점검과 비교').locator('.operator-inline-toggle').first().click();

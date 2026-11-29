@@ -19,7 +19,7 @@ test("operator navigation follows the live decision sequence", () => {
   const navigation = between(appSource, "const navItems = [", "const pageProfiles =");
   const labels = [...navigation.matchAll(/\{ id: "[^"]+", label: "([^"]+)"/g)].map((match) => match[1]);
   assert.deepEqual(labels, [
-    "시작 점검",
+    "실거래 점검",
     "운용 전략",
     "실거래 운용",
     "실시간 감시",
@@ -27,7 +27,7 @@ test("operator navigation follows the live decision sequence", () => {
     "주문·체결",
     "작업 상태",
     "작업 기록",
-    "설정",
+    "설정·진단",
   ]);
 
   const groups = between(appSource, "const navGroups = [", "function formatKeyValueMap");
@@ -40,7 +40,7 @@ test("operator navigation follows the live decision sequence", () => {
 });
 
 test("merged sections preserve old routes and keep broker testing separate from promotion", () => {
-  assert.match(appSource, /const \[selectedNav, setSelectedNav\] = useState\("overview"\)/);
+  assert.match(appSource, /const \[selectedNav, setSelectedNav\] = useState\(LIVE_STARTUP_ROUTE\)/);
   assert.doesNotMatch(appSource, /readGuidedFlowStep/);
   assert.match(appSource, /const route = liveNavigationRoute\(navId\)/);
   assert.match(appSource, /liveSectionTabs\(selectedNav\)/);

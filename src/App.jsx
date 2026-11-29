@@ -114,7 +114,7 @@ import { createVisibleStatusPoll } from "./visibleStatusPoll.js";
 import { executionApprovalLabel, strategyLifecycleRank } from "../../../packages/design/strategy-progress.js";
 import { readArtifactLifecycle } from "../../../packages/design/artifact-lifecycle.js";
 import { buildLiveStrategyProgress, liveDeploymentLifecycleLabel, liveStrategyLifecycleStage, liveStrategyValidationStage, liveStrategyPhaseFilter, liveStrategyPhaseId, liveStrategyPhaseLabel, liveStrategyPhaseOptions, liveStrategyProgressLabel, liveRuntimeModeLabel } from "./strategyProgressDisplay.js";
-import { liveNavigationRoot, liveNavigationRoute, liveSectionTabs } from "./liveNavigation.js";
+import { LIVE_STARTUP_ROUTE, liveNavigationRoot, liveNavigationRoute, liveSectionTabs } from "./liveNavigation.js";
 import { liveReconciliationDisplay, liveExecutionDisplay, liveLedgerDisplay, liveReconciliationIssues, liveBrokerBalanceDisplay } from "./liveReconciliationDisplay.js";
 import {
   buildRetryMatrix,
@@ -199,7 +199,7 @@ const ToggleSwitch = createToggleSwitch(React);
 const FunctionalTestWorkspace = React.lazy(() => import("./FunctionalTestWorkspace"));
 const ShortLiveTestPanel = React.lazy(() => import("./ShortLiveTestPanel.jsx"));
 const navItems = [
-  { id: "overview", label: "시작 점검", icon: LayoutDashboard },
+  { id: "overview", label: "실거래 점검", icon: LayoutDashboard },
   { id: "gate", label: "운용 전략", icon: ListChecks },
   { id: "automation", label: "실거래 운용", icon: Power },
   { id: "monitor", label: "실시간 감시", icon: Radio },
@@ -207,17 +207,17 @@ const navItems = [
   { id: "orders", label: "주문·체결", icon: FileClock },
   { id: "progress", label: "작업 상태", icon: Clock3 },
   { id: "incidents", label: "작업 기록", icon: FileClock },
-  { id: "settings", label: "설정", icon: Settings },
+  { id: "settings", label: "설정·진단", icon: Settings, defaultRoute: LIVE_STARTUP_ROUTE },
 ];
 
 const pageProfiles = {
   progress: {
     title: "작업 상태",
-    summary: "시작 점검, 장시간 점검과 주문 연결 시험의 현재 단계를 확인합니다.",
+    summary: "실거래 시작 점검, 장시간 점검과 주문 연결 시험의 현재 단계를 확인합니다.",
     details: ["서버나 시작 준비가 제공하는 단계만 표시합니다. 일반 실거래 운용과 실시간 주문 상태는 각 화면에서 확인하세요."],
   },
   overview: {
-    title: "시작 점검",
+    title: "실거래 점검",
     eyebrow: "LIVE READINESS",
     summary: "현재 차단 사유와 다음 조치를 확인하고 전체 안전 점검을 실행합니다.",
   },
@@ -272,9 +272,13 @@ const pageProfiles = {
     summary: "대상·중요도·발생 위치·요청 식별값으로 상세 기록을 검색합니다.",
   },
   settings: {
-    title: "설정",
+    title: "설정·진단",
     eyebrow: "BROKER & RUNTIME",
     summary: "증권사·거래소의 API 설정과 화면·알림을 관리합니다.",
+  },
+  [LIVE_STARTUP_ROUTE]: {
+    title: "프로그램 진단",
+    summary: "서버 연결과 저장된 설정, 전략, 계좌·잔고 조회 결과를 확인합니다.",
   },
 };
 
@@ -1910,7 +1914,7 @@ function App() {
   const startup = useStartupProgress();
   const [preferencesAttempt, setPreferencesAttempt] = useState(0);
   const [snapshot, setSnapshot] = useState(fallbackSnapshot);
-  const [selectedNav, setSelectedNav] = useState("overview");
+  const [selectedNav, setSelectedNav] = useState(LIVE_STARTUP_ROUTE);
   const [loading, setLoading] = useState(false);
   const [snapshotRefreshing, setSnapshotRefreshing] = useState(false);
   const [connectionError, setConnectionError] = useState("");
@@ -2062,6 +2066,23 @@ function App() {
       }
     });
     return accountRefreshRequestRef.current;
+  }
+
+  async function recheckStartup() {
+    if (emergencyActionInFlightRef.current) return;
+    startup.restart();
+    setPreferencesAttempt(value => value + 1);
+    const next = await refresh();
+    if (!next) {
+      startup.finish("connection", false, "프로그램 서버 응답을 확인하지 못했습니다. 다시 읽거나 연결 상태를 확인하세요.");
+      startup.finish("strategies", false, "서버 연결 후 전략 목록을 확인할 수 있습니다.");
+      startup.finish("accounts", false, "서버 연결 후 계좌·잔고를 확인할 수 있습니다.", { route: "settings" });
+      return;
+    }
+    const result = await refreshBrokerAccounts();
+    if (result?.busy) {
+      startup.finish("accounts", false, "계좌 조회가 중단되었습니다. 다시 조회하세요.");
+    }
   }
 
   const liveRuntimeActive = Boolean(
@@ -2501,8 +2522,9 @@ function App() {
   }
 
   const selectedNavRoot = liveNavigationRoot(selectedNav);
+  const showingProgramDiagnostics = selectedNav === LIVE_STARTUP_ROUTE;
   const pageHelp = pageProfiles[selectedNav === "audit" ? "incidents" : selectedNav] ?? pageProfiles.overview;
-  const title = selectedNav === "functional-test" ? pageHelp.title : navItems.find((item) => item.id === selectedNavRoot)?.label ?? "시작 점검";
+  const title = selectedNav === "functional-test" ? pageHelp.title : navItems.find((item) => item.id === selectedNavRoot)?.label ?? pageProfiles.overview.title;
   const selectedStrategy = deploymentOptions.find((option) => option.id === selectedDeploymentId)?.strategy
     || deploymentOptions[0]?.strategy
     || null;
@@ -2542,7 +2564,7 @@ function App() {
                     key={item.id}
                     aria-current={selectedNavRoot === item.id ? "page" : undefined}
                     data-ts-selected={selectedNavRoot === item.id ? "true" : undefined}
-                    onClick={() => navigateWorkspace(item.id)}
+                    onClick={() => navigateWorkspace(item.defaultRoute ?? item.id)}
                   >
                     <Icon size={17} />
                     <span>{item.label}</span>
@@ -2643,8 +2665,7 @@ function App() {
           </div>
         </header>
 
-        {selectedNav === "overview" && <StartupProgress view={startup} onRetryConnection={refresh} onRetryPreferences={() => setPreferencesAttempt(value => value + 1)} onRetryAccounts={snapshot.api_connected ? refreshBrokerAccounts : undefined} onNavigate={navigateWorkspace} />}
-        {["functional-test", "monitor", "progress"].includes(selectedNav) ? null : (
+        {["functional-test", "monitor", "progress", LIVE_STARTUP_ROUTE].includes(selectedNav) ? null : (
           <LiveEnvironmentBar
             context={deploymentContext}
             deploymentOptions={deploymentOptions}
@@ -2677,8 +2698,8 @@ function App() {
           </section>
         )}
 
-        {selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews} onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
-        {selectedNav !== "progress" && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
+        {!showingProgramDiagnostics && selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews} onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
+        {!showingProgramDiagnostics && selectedNav !== "progress" && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
           <label>시세 준비 방법 <select value={kisInitializationMethod} onChange={(event) => { void cancelAllKisStartPreparations(); setKisInitializationMethod(event.target.value); }}>
             <option value="REVIEWED_REST">기존 분봉 자료로 준비</option><option value="PUBLIC_H0STCNT0">장중 체결 자료를 직접 모으기</option>
           </select></label>
@@ -2687,7 +2708,7 @@ function App() {
             <p>같은 정규장에서 최소 250분을 모읍니다. 오후 3시 20분 이전의 미래 5분 경계를 선택해 주세요. 준비 중 취소할 수 있으며 완료 후 별도로 계좌와 시작 여부를 확인합니다.</p>
           </>}
         </section>}
-        {selectedNav !== "progress" && <KisNativePreparationPanel views={kisPreparationViews} onCancel={(key) => { void cancelKisStartPreparation(key); }} />}
+        {!showingProgramDiagnostics && selectedNav !== "progress" && <KisNativePreparationPanel views={kisPreparationViews} onCancel={(key) => { void cancelKisStartPreparation(key); }} />}
         {selectedNav === "automation" && <TossCashOperationPanel />}
         <WorkspaceContent
           selectedNav={selectedNav}
@@ -2699,6 +2720,15 @@ function App() {
           onDeploymentSelect={selectDeploymentContext}
           onDirectStrategyConnected={selectConnectedStrategy}
           searchQuery={searchQuery}
+          startupContent={showingProgramDiagnostics && <StartupProgress
+            view={startup}
+            onRecheck={recheckStartup}
+            recheckDisabled={snapshotRefreshing || accountRefreshState.pending}
+            onRetryConnection={refresh}
+            onRetryPreferences={() => setPreferencesAttempt(value => value + 1)}
+            onRetryAccounts={snapshot.api_connected ? refreshBrokerAccounts : undefined}
+            onNavigate={navigateWorkspace}
+          />}
           kisPreparationViews={kisPreparationViews}
           marketGapContent={selectedNav === "progress" && <MarketGapPreparationPanel views={marketGapViews} onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
           onConfirm={() => runAction(() => setFlag("operator_confirmed", !snapshot.operator_confirmed))}
@@ -2886,6 +2916,7 @@ function WorkspaceContent({
   onDirectStrategyConnected,
   searchQuery,
   kisPreparationViews,
+  startupContent,
   marketGapContent,
   onConfirm,
   onDryRun,
@@ -3102,6 +3133,10 @@ function WorkspaceContent({
     return renderPage(
       <IncidentAuditWorkspace snapshot={snapshot} recordType={selectedNav} onRecordTypeChange={onNavigate} />,
     );
+  }
+
+  if (selectedNav === LIVE_STARTUP_ROUTE) {
+    return renderPage(startupContent);
   }
 
   if (selectedNav === "settings") {
@@ -4950,7 +4985,7 @@ function PageView({ selectedNav, onNavigate, snapshot, searchQuery, children }) 
 
   return (
     <section className={`page-view ${selectedNav}-view`} aria-labelledby="live-page-title">
-      {sectionTabs.length > 0 ? <NestedTabs ariaLabel={`${pageProfiles[liveNavigationRoot(selectedNav)].title} 보기`} className="live-section-tabs" variant="compact" options={sectionTabs} value={selectedNav} onChange={onNavigate} /> : null}
+      {sectionTabs.length > 0 ? <NestedTabs ariaLabel={`${pageProfiles[liveNavigationRoot(selectedNav)].title} 보기`} className="live-section-tabs" variant="compact" stretch={liveNavigationRoot(selectedNav) === "settings"} options={sectionTabs} value={selectedNav} onChange={onNavigate} /> : null}
       <SearchResultsPanel query={searchQuery} results={searchResults} onNavigate={onNavigate} />
 
       {children}

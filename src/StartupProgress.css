@@ -1,5 +1,6 @@
-.startup-progress{margin:12px 0;padding:16px 20px;background:var(--panel,#fff);border:1px solid var(--border,#dce5e7);border-radius:14px;color:var(--text,#243b45);min-width:0}
+.startup-progress{padding:16px 20px;background:var(--panel,#fff);border:1px solid var(--border,#dce5e7);border-radius:14px;color:var(--text,#243b45);min-width:0}
 .startup-progress-heading,.startup-progress li>div{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
+.startup-progress-heading h2{margin:0;font-size:1rem}
 .startup-progress-heading p,.startup-progress li p{margin:5px 0;color:var(--muted,#5b7181);font-size:13px;overflow-wrap:anywhere}
 .startup-progress progress{display:block;width:100%;height:7px;margin:12px 0;accent-color:var(--moa-status-success,#21a675)}
 .startup-progress ol{list-style:none;margin:0;padding:0;display:grid;gap:8px}

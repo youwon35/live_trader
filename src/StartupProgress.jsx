@@ -27,6 +27,11 @@ export function useStartupProgress() {
     return () => clearInterval(timer);
   }, [state.completedAt]);
 
+  const restart = useCallback(() => {
+    started.current = performance.now();
+    setNow(started.current);
+    dispatch({ type: 'restart' });
+  }, []);
   const begin = useCallback(id => dispatch({ type: 'begin', id, at: performance.now() }), []);
   const finish = useCallback((id, ok, detail, { review = false, route } = {}) => {
     dispatch({ type: ok ? review ? 'review' : 'done' : 'fail', id, detail, route, at: performance.now() });
@@ -34,31 +39,30 @@ export function useStartupProgress() {
 
   return {
     ...startupView(state),
+    restart,
     begin,
     finish,
     elapsedSeconds: Math.max(0, Math.floor(((state.completedAt ?? now) - started.current) / 1000)),
   };
 }
 
-export default function StartupProgress({ view, onRetryConnection, onRetryPreferences, onRetryAccounts, onNavigate }) {
-  const [expanded, setExpanded] = useState(false);
+export default function StartupProgress({ view, onRecheck, recheckDisabled, onRetryConnection, onRetryPreferences, onRetryAccounts, onNavigate }) {
   const retry = { connection: onRetryConnection, preferences: onRetryPreferences, accounts: onRetryAccounts };
-  const hasIssues = view.failed || view.review;
-  const showRows = !view.ready || hasIssues || expanded;
-  const title = hasIssues ? '초기 점검에 확인이 필요합니다' : view.ready ? '초기 점검 완료' : 'Live Trader 초기 점검 중';
+  const checking = view.rows.some(row => row.status === 'running' || row.status === 'pending');
+  const status = checking ? '확인 중' : view.failed || view.review ? '확인 필요' : '기본 준비 완료';
 
   return <section className={`startup-progress ${view.failed ? 'is-failed' : view.review ? 'is-review' : view.ready ? 'is-ready' : 'is-loading'}`}
-    aria-label="Live Trader 시작 Doctor">
+    aria-labelledby="live-startup-heading">
     <div className="startup-progress-heading">
       <div>
-        <strong role="status">{title}</strong>
-        <p>{view.completed}/{view.total}단계 완료 · {view.elapsedSeconds}초 경과</p>
+        <h2 id="live-startup-heading">시작 점검</h2>
+        <p role="status">{status} · {view.completed}/{view.total}단계 완료 · {view.elapsedSeconds}초 경과</p>
       </div>
-      {view.ready && !hasIssues && <button type="button" className="secondary-button"
-        aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{expanded ? '접기' : '점검 내역'}</button>}
+      {onRecheck && <button type="button" className="secondary-button"
+        disabled={checking || recheckDisabled} onClick={onRecheck}>다시 점검</button>}
     </div>
     <progress max="100" value={view.percent} aria-label="초기 점검 단계 완료율" />
-    {showRows && <ol>{view.rows.map(row => {
+    <ol>{view.rows.map(row => {
       const needsAction = row.status === 'failed' || row.status === 'review';
       const retryStep = retry[row.id];
       return <li key={row.id} data-status={row.status}>
@@ -72,7 +76,7 @@ export default function StartupProgress({ view, onRetryConnection, onRetryPrefer
         </div>
         {row.detail && <p>{row.detail}</p>}
       </li>;
-    })}</ol>}
-    <small>실거래를 시작하기 전에는 아래 실거래 시작 점검을 실행하세요.</small>
+    })}</ol>
+    <small>주문을 시작하기 위한 확인은 ‘실거래 점검’에서 진행합니다.</small>
   </section>;
 }

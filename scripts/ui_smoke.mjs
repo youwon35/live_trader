@@ -9,7 +9,7 @@ const viewports = [
   { name: "compact-desktop", width: 1280, height: 800, desktopScale: 1 },
 ];
 const tabs = [
-  { label: "시작 점검", requiredHeadings: ["실거래 Doctor", "실거래 승인 패키지"] },
+  { label: "실거래 점검", requiredHeadings: ["실거래 Doctor", "실거래 승인 패키지"] },
   { label: "운용 전략", requiredHeadings: ["선택한 배포 전략"], forbiddenHeadings: ["승급 준비 큐", "데이터·전략 계보", "포트폴리오 Artifact"] },
   { label: "실거래 운용", requiredHeadings: ["브로커별 자동화", "Runtime 구성 요소", "Live Watchdog"] },
   { label: "한도·안전장치", parent: "실거래 운용", requiredHeadings: ["현재 리스크 사용량", "운영 차단 설정"] },
@@ -18,7 +18,12 @@ const tabs = [
   { label: "작업 기록", requiredHeadings: ["감사 기록"], forbiddenHeadings: ["운영 사고"] },
   { label: "기술 로그", parent: "작업 기록", recordType: "audit", requiredHeadings: ["기술 로그"] },
   {
-    label: "설정",
+    label: "설정·진단",
+    requiredHeadings: ["시작 점검"],
+  },
+  {
+    label: "연결·설정",
+    parent: "설정·진단",
     requiredHeadings: ["브로커 실계좌 연결", "설정·Runtime 자체 검사"],
     forbiddenHeadings: ["Secret 보호 상태", "브로커 Capability", "어댑터 인터페이스 계약", "브로커 준비 항목"],
   },
@@ -68,6 +73,7 @@ try {
       issues.push(`${viewport.name}: navigation must contain exactly the 8 operational menus (${normalizedNavigationLabels.join(", ")})`);
     }
 
+    await page.locator(".nav-list").getByRole("button", { name: "실거래 점검", exact: true }).click();
     const environmentBar = page.locator('[aria-label="LIVE 환경 및 안전 상태"]');
     if (await environmentBar.count() !== 1 || !await environmentBar.isVisible()) {
       issues.push(`${viewport.name}: persistent LIVE environment bar is missing`);
@@ -160,7 +166,7 @@ try {
       }
 
       const currentPageTitle = (await page.locator(".topbar-title-block h1").textContent())?.trim();
-      if (currentPageTitle !== tab.label) {
+      if (currentPageTitle !== (tab.label === "연결·설정" ? tab.parent : tab.label)) {
         issues.push(`${viewport.name}/${tab.label}: topbar title is '${currentPageTitle || "missing"}'`);
       }
       if (tab.label === "계좌·잔고") {
@@ -195,7 +201,7 @@ try {
         }
       }
 
-      if (tab.label === "시작 점검" && await page.getByText("포지션·계좌 대조 요약", { exact: true }).count()) {
+      if (tab.label === "실거래 점검" && await page.getByText("포지션·계좌 대조 요약", { exact: true }).count()) {
         issues.push(`${viewport.name}/${tab.label}: legacy reconciliation summary is still visible`);
       }
       if (tab.label === "계좌·잔고") {
