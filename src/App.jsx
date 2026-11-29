@@ -3060,10 +3060,16 @@ function WorkspaceContent({
   }
 
   if (selectedNav === "accounts") {
+    const observation = accountObservationView(snapshot, accountRefreshState, accountNowMs);
     return renderPage(
       <section className="accounts-page-layout ts-layout-stack">
-        <CompactDisclosure title="계좌 조회·대조 상세" description="마지막 조회와 거래소 잔고·주문·체결·원장의 대조 결과를 확인합니다." className="account-observation-disclosure">
-          <AccountRefreshStatus snapshot={snapshot} state={accountRefreshState} nowMs={accountNowMs} />
+        <CompactDisclosure
+          title="계좌 조회·대조 상세"
+          description="마지막 조회와 거래소 잔고·주문·체결·원장의 대조 결과를 확인합니다."
+          className="account-observation-disclosure"
+          badge={<StatusPill tone={statusTone(observation.tone)}>{observation.label}</StatusPill>}
+        >
+          <AccountRefreshStatus observation={observation} state={accountRefreshState} />
           <CoordinationRetirementNote snapshot={snapshot} />
           <ThreeWayReconciliationPanel snapshot={snapshot} accountRefreshState={accountRefreshState} nowMs={accountNowMs} onReview={onReconciliationReview} />
         </CompactDisclosure>
@@ -3074,7 +3080,7 @@ function WorkspaceContent({
           positions={snapshot.positions ?? []}
           reconciledAt={snapshot.reconciliation?.summary?.last_run}
           refreshDisabled={snapshot.api_connected !== true || accountRefreshState.pending}
-          observation={accountObservationView(snapshot, accountRefreshState, accountNowMs)}
+          observation={observation}
           nowMs={accountNowMs}
         />
         <TossConnectionCheck onSave={onEnvSettings} />
@@ -3396,8 +3402,7 @@ function accountObservationTime(value) {
   return Number.isFinite(stamp) ? new Date(stamp).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" }) : "미확인";
 }
 
-function AccountRefreshStatus({ snapshot, state, nowMs }) {
-  const view = accountObservationView(snapshot, state, nowMs);
+function AccountRefreshStatus({ observation: view, state }) {
   return <section className="panel account-refresh-status" aria-label="계좌 갱신 상태" aria-busy={state.pending}>
     <AccountObservationLine label="계좌 갱신" tone={statusTone(view.tone)} value={view.label}
       detail={`최근 전체 조회 성공 ${state.lastSuccessAt ? accountObservationTime(state.lastSuccessAt) : "이 화면에서 확인된 성공 없음"} · 계좌 관측 ${accountObservationTime(view.observedAt)}`} />
