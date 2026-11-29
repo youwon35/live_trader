@@ -266,8 +266,17 @@ class PaperCandidateInboxTests(unittest.TestCase):
         self.assertEqual(file_bytes(self.root), before)
 
     def test_root_resolution_respects_appdata_and_returns_structured_failure(self):
-        with patch.dict(service.os.environ, {"APPDATA": str(self.root)}, clear=True), patch.object(service, "artifact_read_roots", return_value=[]), patch.object(Path, "home", side_effect=RuntimeError("home unavailable")):
-            self.assertEqual(service.configured_artifact_roots(), [(self.root / "trading_programs" / "strategies").resolve()])
+        primary = self.root / "primary"
+        workspace = self.root / "workspace"
+        roaming = (self.root / "trading_programs" / "strategies").resolve()
+        environment = {"APPDATA": str(self.root), "TRADING_SYSTEM_ARTIFACT_ROOT": str(primary)}
+        primary.mkdir()
+        with patch.dict(service.os.environ, environment, clear=True), patch.object(service, "TRADING_SYSTEM_ROOT", workspace), patch.object(Path, "home", side_effect=RuntimeError("home unavailable")):
+            self.assertEqual(service.configured_artifact_roots(), [primary, workspace / "packages" / "strategy-core", roaming])
+            (primary / ".strategy-catalog-reset").touch()
+            self.assertEqual(service.configured_artifact_roots(), [primary])
+            with patch.dict(service.os.environ, {"LIVE_TRADER_STRATEGY_ARTIFACT_DIR": str(roaming)}):
+                self.assertEqual(service.configured_artifact_roots(), [roaming])
         with patch.object(service, "configured_artifact_roots", side_effect=RuntimeError("root unavailable")):
             self.assertFalse(service.list_paper_candidates()["ok"])
 

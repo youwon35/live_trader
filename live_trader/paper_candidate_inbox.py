@@ -40,10 +40,7 @@ def configured_artifact_roots() -> list[Path]:
         for key in ("LIVE_TRADER_STRATEGY_ARTIFACT_DIR", "TRADER_STRATEGY_ARTIFACT_DIR")
         for part in os.environ.get(key, "").split(os.pathsep) if part.strip()
     ]
-    roots = configured or [
-        *artifact_read_roots(TRADING_SYSTEM_ROOT),
-        (Path(os.environ["APPDATA"]) if os.environ.get("APPDATA") else Path.home() / "AppData" / "Roaming") / "trading_programs" / "strategies",
-    ]
+    roots = configured or artifact_read_roots(TRADING_SYSTEM_ROOT)
     return list(dict.fromkeys(path.resolve() for path in roots))
 
 

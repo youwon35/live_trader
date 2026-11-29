@@ -581,11 +581,6 @@ def _promotion_stage_label(stage: str) -> str:
     return labels.get(str(stage or "").lower(), str(stage or "unknown"))
 
 
-def _appdata_strategy_artifact_dir() -> Path:
-    appdata = Path(os.getenv("APPDATA", Path.home() / "AppData" / "Roaming"))
-    return appdata / "trading_programs" / "strategies"
-
-
 def _env_paths(*keys: str) -> list[Path]:
     paths: list[Path] = []
     for key in keys:
@@ -631,10 +626,7 @@ def strategy_artifact_dirs() -> list[Path]:
                 # UI snapshot made a read-only /api/snapshot take several
                 # seconds and occasionally exceed the frontend health timeout.
                 _ARTIFACT_MIGRATION_KEY = migration_key
-    return _dedupe_paths(
-        artifact_read_roots(TRADING_SYSTEM_ROOT)
-        + [_appdata_strategy_artifact_dir()]
-    )
+    return artifact_read_roots(TRADING_SYSTEM_ROOT)
 
 
 def strategy_plugin_dirs() -> list[Path]:
