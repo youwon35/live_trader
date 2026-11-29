@@ -65,6 +65,12 @@
 .live-monitor-diagnostics > summary:focus-visible { outline: 2px solid var(--monitor-accent); outline-offset: 4px; }
 .live-monitor-diagnostics[open] > summary { margin-bottom: 10px; }
 .live-monitor .monitor-market-table .live-monitor-signal { display: inline-block; white-space: nowrap; }
+.monitor-strategy-column { min-width: 0; }
+.monitor-progress-table { min-width: 420px; }
+.monitor-progress-table thead th { background: var(--panel-secondary, var(--panel)); white-space: nowrap; }
+.monitor-progress-table tbody th { color: var(--text); font-weight: 650; }
+.monitor-progress-table tbody td { vertical-align: middle; }
+.monitor-progress-table tbody td:nth-last-child(-n+3) { text-align: end; font-variant-numeric: tabular-nums; }
 .live-monitor-calculation { margin-top: 8px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
 
 

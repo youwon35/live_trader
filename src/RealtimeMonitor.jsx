@@ -85,13 +85,20 @@ export default function RealtimeMonitor({ snapshot, fresh, pollError, receivedAt
     {view.feeds.length > 0 && <div className="live-monitor-feed-strip" aria-label="시세 수신 관측">{view.feeds.map((row,index)=><div key={`${row.route}:${index}`}><strong>{monitorRoute(row.route)}</strong><span>{view.terminal ? '종료 당시 기록' : !view.responseCurrent ? '현재 미확인' : row.disconnected ? '연결 소켓 없음' : row.delayed ? '프레임 수신 지연' : row.allRecent ? '최근 프레임 수신' : '수신 시각 미확인'}</span><small>마지막 프레임 {date(row.lastFrameAt)}</small></div>)}<p>서버가 처리한 공개 시세 프레임의 원래 수신 시각입니다. 프레임 수신은 봉 평가나 체결 성공을 뜻하지 않습니다.</p></div>}
     </details>
     <div className="monitor-main-grid"><div><MonitorEquityChart history={snapshot?.runtime?.equityHistory || []} routes={[...new Set(view.strategies.map(row=>row.route).filter(Boolean))]}/></div><section className="monitor-strategy-column">      <div className="live-monitor-section-heading"><h3>전략별 진행</h3><span>{view.strategies.length}개 전략</span></div>
-      {view.strategies.length === 0 ? <p className="live-monitor-empty">실행을 시작하면 선택한 전략의 진행이 표시됩니다.</p> : <div className="live-monitor-strategies">{view.strategies.map((row,index)=><article key={row.selectionKey || index}>
-        <div><strong>{row.symbol || '종목 미확인'} <small>{row.timeframe}</small></strong><span>{monitorRoute(row.route)} · {row.pluginId || row.label || '전략 미확인'}</span></div>
-        <b className={`live-monitor-signal signal-${row.signal}`}>{signalLabel(row.signal)}</b>
-        {!view.terminal && <small>{historyReadinessLabel(snapshot?.runtime?.historyObservations, row, now)}</small>}
-        <ol aria-label={`${row.symbol} 진행 횟수`}><li><span>봉 평가</span><strong>{number(row.decisionCount)}</strong></li><li><span>주문 시도</span><strong>{number(row.orderAttemptCount)}</strong></li><li><span>체결 관측</span><strong>{number(row.fillObservationCount)}</strong></li></ol>
-        <small>{view.terminal ? row.decisionCount === 0 ? '종료 전 완성봉 평가 기록이 없습니다.' : '종료 당시 마지막 평가 기록입니다.' : row.decisionCount === 0 ? '첫 완성봉 평가를 기다립니다.' : row.signal === 'HOLD' ? '최근 평가는 유지 신호입니다. 조건이 충족돼야 주문합니다.' : '최근 신호입니다. 주문과 체결은 위 횟수로 따로 확인하세요.'}{!view.responseCurrent && ' · 마지막 수신값'}</small>
-      </article>)}</div>}
+      {view.strategies.length === 0 ? <p className="live-monitor-empty">실행을 시작하면 선택한 전략의 진행이 표시됩니다.</p> :
+        <div className="monitor-table-scroll" role="region" aria-label="전략별 진행 표" tabIndex={0}>
+          <table className="monitor-market-table monitor-progress-table" aria-label="전략별 진행 목록">
+            <thead><tr><th scope="col">종목 · 전략</th><th scope="col">최근 평가</th><th scope="col">봉 평가</th><th scope="col">주문 시도</th><th scope="col">체결 관측</th></tr></thead>
+            <tbody>{view.strategies.map((row, index) => <tr key={row.selectionKey || index}>
+              <th scope="row">{row.symbol || '종목 미확인'} {row.timeframe}<small>{monitorRoute(row.route)} · {row.pluginId || row.label || '전략 미확인'}</small></th>
+              <td><span className={`live-monitor-signal signal-${row.signal}`}>{signalLabel(row.signal)}</span>
+                {!view.terminal && <small>{historyReadinessLabel(snapshot?.runtime?.historyObservations, row, now)}</small>}
+                <small>{view.terminal ? row.decisionCount === 0 ? '종료 전 완성봉 평가 기록이 없습니다.' : '종료 당시 마지막 평가 기록입니다.' : row.decisionCount === 0 ? '첫 완성봉 평가를 기다립니다.' : row.signal === 'HOLD' ? '최근 평가는 유지 신호입니다. 조건이 충족돼야 주문합니다.' : '최근 신호입니다.'}{!view.responseCurrent && ' · 마지막 수신값'}</small>
+              </td>
+              <td>{number(row.decisionCount)}</td><td>{number(row.orderAttemptCount)}</td><td>{number(row.fillObservationCount)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>}
 </section></div>
     <div className="live-monitor-columns"><div className="live-monitor-primary">
       <div className="live-monitor-section-heading"><h3>감시 종목과 포지션</h3><span>이번 시험 원장 기준</span></div>

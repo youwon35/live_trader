@@ -381,19 +381,36 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
       {(timeframeFilter === "1h" || selectedCandidates.some((row) => row.timeframes.includes("1h"))) && <div className="short-live-hourly-guide"><strong>1시간봉은 첫 완성봉을 받은 뒤 평가합니다</strong></div>}
       <p>신규 기능시험 후보는 배정된 소액 시험 자금의 100%를 사용합니다. 원래 5% 후보는 5% 그대로 적용합니다. 복수 전략은 배정 자금을 나누며 거래소별 총 10만원 한도는 유지합니다.</p>
       <p className="short-live-catalog-count">{catalogReady ? `현재 목록 ${visibleCandidates.length}개 / 전체 ${snapshot.catalog.length}개` : "전략 목록 미확인"} · 선택 {selection.length}개{hiddenSelectionCount > 0 ? ` · 필터 밖 선택 ${hiddenSelectionCount}개` : ""}</p>
-      <div className="short-live-catalog" aria-label="짧은 시험 후보 목록">
+      <div className="short-live-catalog" role="region" aria-label="짧은 시험 후보 목록" tabIndex={0}>
         {!catalogReady && <p>{catalogLoading ? "전략 원본 목록을 읽고 있습니다. 실행 상태는 별도로 계속 확인합니다." : "전략 목록을 확인하지 못했습니다. 목록을 다시 확인해야 준비할 수 있습니다."}</p>}
         {catalogReady && visibleCandidates.length === 0 && <p>이 조건에 정확히 연결된 후보가 없습니다. 다른 시간봉을 통과한 결과로 대체하지 않습니다.</p>}
-        {visibleCandidates.map((row) => <label key={row.selectionKey} className={`short-live-candidate ${selection.includes(row.selectionKey) ? "is-selected" : ""}`}>
-          <input type="checkbox" checked={selection.includes(row.selectionKey)} disabled={locked} onChange={() => changeSelection(row.selectionKey)} aria-label={`시험 대상 ${row.label}`} />
-          <span><strong>{row.label}</strong><span className="short-live-meta">{SHORT_LIVE_ROUTES.find((route) => route.id === row.route)?.label || row.route} · {row.timeframe} · {kindLabel(row.kind)} · 전략 {row.strategyCount}개{row.distinctPluginCount !== null ? ` · 플러그인 ${row.distinctPluginCount}종` : ""}</span>
-            {shortLiveIsBoundedCandidate(row) && <span className="short-live-profile-badge">소액 배정금 100% 후보</span>}
-            <span className="short-live-meta">{row.symbols.join(" · ") || "종목 미확인"} · {compactHash(row.kind === "portfolio" ? row.portfolioFileSha256 : row.artifactFileSha256)}</span>
-            <span className="short-live-meta">진입 비중: {row.positionSizePercents.length ? `배정 자금 ${row.positionSizePercents.map((percent) => `${percent}%`).join(" / ")}` : "원본 비중 미확인"}{row.sourcePositionSizeWasDefaulted ? " · 원래 모델의 기본 비중" : ""}</span>
-            <span>{row.evidenceMeaning}</span><span className="short-live-candidate-state">{row.supported && row.available ? "준비 검사 대상" : "현재 시작 차단 · 준비 검사에서 사유 확인"}</span>
-            {row.blockers.length > 0 && <span className="short-live-meta">{row.blockers.map(shortLiveBlockerLabel).join(" · ")}</span>}
-          </span>
-        </label>)}
+        {visibleCandidates.length > 0 &&
+          <table className="short-live-candidate-table" aria-label="짧은 시험 후보">
+            <thead><tr><th scope="col">선택</th><th scope="col">후보 · 종목</th><th scope="col">거래 경로 · 구성</th><th scope="col">준비 상태</th></tr></thead>
+            <tbody>{visibleCandidates.map((row, index) => {
+              const checked = selection.includes(row.selectionKey);
+              const inputId = `short-live-candidate-${index}`;
+              return <tr key={row.selectionKey} className={checked ? "is-selected" : undefined}>
+                <td><input id={inputId} type="checkbox" checked={checked} disabled={locked} onChange={() => changeSelection(row.selectionKey)} aria-label={`시험 대상 ${row.label}`} /></td>
+                <th scope="row">
+                  <label htmlFor={inputId}>{row.label}</label>
+                  <small className="short-live-meta">{row.symbols.join(" · ") || "종목 미확인"} · {compactHash(row.kind === "portfolio" ? row.portfolioFileSha256 : row.artifactFileSha256)}</small>
+                </th>
+                <td>
+                  {SHORT_LIVE_ROUTES.find((route) => route.id === row.route)?.label || row.route} · {row.timeframe} · {kindLabel(row.kind)}
+                  <small className="short-live-meta">전략 {row.strategyCount}개{row.distinctPluginCount !== null ? ` · 플러그인 ${row.distinctPluginCount}종` : ""}</small>
+                  {shortLiveIsBoundedCandidate(row) && <span className="short-live-profile-badge">소액 배정금 100% 후보</span>}
+                  <small className="short-live-meta">진입 비중: {row.positionSizePercents.length ? `배정 자금 ${row.positionSizePercents.map((percent) => `${percent}%`).join(" / ")}` : "원본 비중 미확인"}{row.sourcePositionSizeWasDefaulted ? " · 원래 모델의 기본 비중" : ""}</small>
+                </td>
+                <td>
+                  <strong className="short-live-candidate-state">{row.supported && row.available ? "준비 검사 대상" : "현재 시작 차단 · 준비 검사에서 사유 확인"}</strong>
+                  <small className="short-live-meta">{row.evidenceMeaning}</small>
+                  {row.blockers.length > 0 && <small className="short-live-meta">{row.blockers.map(shortLiveBlockerLabel).join(" · ")}</small>}
+                </td>
+              </tr>;
+            })}</tbody>
+          </table>
+        }
       </div>
       <div className="short-live-selection" aria-label="선택한 시험 범위">
         <div className="short-live-heading"><strong>선택한 시험 범위 · {selection.length}개</strong>{selection.length > 0 && <button type="button" className="secondary-button" disabled={locked} onClick={() => { setSelection([]); setPreparedSelection(""); setMessage(""); }}>선택 모두 해제</button>}</div>
