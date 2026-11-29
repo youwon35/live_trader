@@ -1,3 +1,4 @@
+import appIcon from "../assets/app-icon.svg";
 import { runDoctorChecks, DOCTOR_CHECK_LABELS, doctorCategorySummary, doctorHistoryPresentation, launchConditionPresentation, deploymentMetadataLabel, diagnosticSafetyContext, preflightCheckPresentation, ordinarySafetyPresentation } from "./diagnosticPresentation.js";
 import RuntimeBatchLauncher from "./RuntimeBatchLauncher.jsx";
 import { FeatureHelp } from "./FeatureHelp.jsx";
@@ -2543,7 +2544,7 @@ function App() {
       <aside className="sidebar">
         <div className="brand-block" aria-label="Live Trader">
           <div className="brand-mark">
-            <Radio size={19} />
+            <img src={appIcon} alt="" width="32" height="32" />
           </div>
           <div>
             <strong>Live Trader</strong>

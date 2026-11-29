@@ -68,9 +68,6 @@ Assert-NativeCommandSucceeded "frontend build"
 node ..\scripts\desktop_scale_click_contract.mjs --app live_trader --app-root $PWD
 Assert-NativeCommandSucceeded "desktop scale/click contract"
 
-.\.venv\Scripts\python.exe tools\create_icon.py
-Assert-NativeCommandSucceeded "desktop icon generation"
-
 $liveTraderRunning = @(Get-Process -Name "LiveTrader" -ErrorAction SilentlyContinue).Count -gt 0
 $distName = if ($PendingOnly -or $liveTraderRunning) { "release_pending" } else { "release" }
 $workName = if ($PendingOnly -or $liveTraderRunning) { "build_pending" } else { "build" }
