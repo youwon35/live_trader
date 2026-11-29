@@ -5545,14 +5545,14 @@ function UnattendedSoakReportCard({ report }) {
       <div className="unattended-soak-progress" aria-label={`Soak 진행률 ${progress.toFixed(0)}%`}>
         <i style={{ width: `${progress}%` }} />
       </div>
-      <div className="unattended-soak-metrics">
-        <div><span>진행</span><strong>{progress.toFixed(0)}%</strong><em>{Math.round(durationSeconds / 60)} / {Math.round(targetDurationSeconds / 60) || "-"}분</em></div>
-        <div><span>상태 신호 간격</span><strong>{Number(heartbeat.maxGapSeconds || 0).toFixed(1)}초</strong><em>{Number(heartbeat.gapCount || 0)}건 · 기준 {Number(heartbeat.limitSeconds || 0)}초</em></div>
-        <div><span>재연결 / 오류</span><strong>{Number(counts.reconnectCount || 0)} / {Number(counts.errorCount || 0)}</strong><em>차단 {Number(counts.blockCount || 0)}건</em></div>
-        <div><span>봉 / 판단 / 체결</span><strong>{Number(counts.barCount || 0)} / {Number(counts.decisionCount || 0)} / {Number(counts.fillCount || 0)}</strong><em>실주문 {Number(counts.realOrderCount || 0)}건</em></div>
-        <div><span>최대 CPU</span><strong>{Number(resources.peakProcessCpuPercent || 0).toFixed(1)}%</strong><em>프로세스 기준</em></div>
-        <div><span>최대 메모리</span><strong>{formatProcessMemory(resources.peakProcessMemoryBytes)}</strong><em>프로세스 RSS</em></div>
-      </div>
+      <dl className="live-diagnostic-readings" aria-label="장시간 점검 측정값">
+        <div><dt>진행</dt><dd><strong>{progress.toFixed(0)}%</strong><small>{Math.round(durationSeconds / 60)} / {Math.round(targetDurationSeconds / 60) || "-"}분</small></dd></div>
+        <div><dt>상태 신호 간격</dt><dd><strong>{Number(heartbeat.maxGapSeconds || 0).toFixed(1)}초</strong><small>{Number(heartbeat.gapCount || 0)}건 · 기준 {Number(heartbeat.limitSeconds || 0)}초</small></dd></div>
+        <div><dt>재연결 / 오류</dt><dd><strong>{Number(counts.reconnectCount || 0)} / {Number(counts.errorCount || 0)}</strong><small>차단 {Number(counts.blockCount || 0)}건</small></dd></div>
+        <div><dt>봉 / 판단 / 체결</dt><dd><strong>{Number(counts.barCount || 0)} / {Number(counts.decisionCount || 0)} / {Number(counts.fillCount || 0)}</strong><small>실주문 {Number(counts.realOrderCount || 0)}건</small></dd></div>
+        <div><dt>최대 CPU</dt><dd><strong>{Number(resources.peakProcessCpuPercent || 0).toFixed(1)}%</strong><small>프로세스 기준</small></dd></div>
+        <div><dt>최대 메모리</dt><dd><strong>{formatProcessMemory(resources.peakProcessMemoryBytes)}</strong><small>프로세스 RSS</small></dd></div>
+      </dl>
       <div className="unattended-soak-footer">
         <span>
           {status === "IDLE"
@@ -6289,11 +6289,11 @@ function LaunchReportPanel({ report, observed = false, onNavigate, snapshot = {}
         <ShieldAlert size={18} />
         <div><strong>{view.label}</strong><span>{view.detail}</span></div>
       </div>
-      <MetricGrid className="metric-grid">
-        {items.map(item => <MetricCard className="metric-card" key={item.label} label={item.label}
-          tone={item.tone} value={item.value == null ? "미확인" : `${item.value}건`}
-          detail="아래 세부 조건 기준" detailClassName={`summary-state ${item.tone}`} />)}
-      </MetricGrid>
+      <dl className="live-diagnostic-readings" aria-label="시작 조건 요약">
+        {items.map(({ label, tone, value }) => (
+          <div key={label}><dt>{label}</dt><dd className={`summary-state ${tone}`}>{value == null ? "미확인" : `${value}건`}</dd></div>
+        ))}
+      </dl>
       {view.conditions.length ? <div className="launch-condition-list">{view.conditions.map((condition,index)=><article key={`${condition.label}-${index}`}>
         <strong className={`summary-state ${condition.tone}`}>{condition.label} · {condition.statusLabel}</strong>
         <p>{condition.detail}</p>

@@ -1707,9 +1707,7 @@ button {
 
 .unattended-soak-heading span,
 .unattended-soak-footer span,
-.unattended-soak-footer code,
-.unattended-soak-metrics span,
-.unattended-soak-metrics em {
+.unattended-soak-footer code {
   overflow: hidden;
   color: var(--text-muted);
   font-size: var(--font-size-caption);
@@ -1734,26 +1732,36 @@ button {
   transition: width 250ms ease;
 }
 
-.unattended-soak-metrics {
+.live-diagnostic-readings {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  align-items: baseline;
+  column-gap: 18px;
+  margin: 0;
 }
 
-.unattended-soak-metrics > div {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-  padding: 9px;
-  background: color-mix(in srgb, var(--panel) 76%, transparent);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+.live-diagnostic-readings > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
 }
 
-.unattended-soak-metrics strong {
-  color: var(--text);
-  font-size: var(--font-size-small);
+.live-diagnostic-readings dd {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  margin: 0;
   font-variant-numeric: tabular-nums;
+}
+
+.live-diagnostic-readings dt,
+.live-diagnostic-readings small {
+  color: var(--text-muted);
 }
 
 .unattended-soak-footer code {
@@ -4580,9 +4588,6 @@ body {
   }
 
   .promotion-readiness-row,
-  .unattended-soak-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 
   .promotion-readiness-action {
     grid-column: auto;
@@ -4669,7 +4674,6 @@ body {
   }
 
   .promotion-readiness-row,
-  .unattended-soak-metrics,
   .closed-bar-countdown > div {
     grid-template-columns: 1fr;
     align-items: start;
@@ -7169,15 +7173,13 @@ body {
 }
 
 .automation-mode-grid,
-.automation-metrics,
-.unattended-soak-metrics {
+.automation-metrics {
   gap: 6px;
 }
 
 .automation-metrics div,
 .adapter-preview,
-.automation-step,
-.unattended-soak-metrics > div {
+.automation-step {
   gap: 3px;
   padding: 7px 8px;
 }
@@ -9145,7 +9147,6 @@ body {
 .launch-report-panel .launch-lock[data-tone="success"] { background: var(--success-surface); }
 .launch-condition-list { margin-top: 12px; }
 
-.launch-report-panel .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
 :root[data-program="live-trader"] .live-safety-hierarchy {
   display: flex;
