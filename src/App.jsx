@@ -519,7 +519,6 @@ function SafetyConfirmationModal({ challenge, onResolve, onEmergencyKill }) {
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    const previouslyFocused = document.activeElement;
     const keepFocusInside = (event) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -546,12 +545,7 @@ function SafetyConfirmationModal({ challenge, onResolve, onEmergencyKill }) {
       }
     };
     dialog?.addEventListener("keydown", keepFocusInside);
-    return () => {
-      dialog?.removeEventListener("keydown", keepFocusInside);
-      if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) {
-        previouslyFocused.focus();
-      }
-    };
+    return () => dialog?.removeEventListener("keydown", keepFocusInside);
   }, []);
 
   useEffect(() => {
@@ -1947,6 +1941,8 @@ function App() {
   if (!startupAccountReadRef.current) startupAccountReadRef.current = createStartupAccountRead();
   const snapshotSafetyEpochRef = useRef(0);
   const emergencyActionInFlightRef = useRef("");
+  const emergencyStopButtonRef = useRef(null);
+  const safetyConfirmationReturnFocusRef = useRef(null);
   const safetyConfirmationResolverRef = useRef(null);
   const accountRefreshCoordinatorRef = useRef(null);
   if (!accountRefreshCoordinatorRef.current) {
@@ -1975,6 +1971,10 @@ function App() {
 
   useEffect(() => {
     const unregister = registerSafetyConfirmationPresenter((challenge) => new Promise((resolve) => {
+      const focusTarget = emergencyActionInFlightRef.current === "release"
+        ? emergencyStopButtonRef.current
+        : document.activeElement;
+      safetyConfirmationReturnFocusRef.current = focusTarget instanceof HTMLElement ? focusTarget : null;
       safetyConfirmationResolverRef.current = {
         challengeId: challenge.challengeId,
         resolve,
@@ -1988,6 +1988,15 @@ function App() {
       if (pending) pending.resolve({ confirmed: false });
     };
   }, []);
+
+  useEffect(() => {
+    if (safetyConfirmation || emergencyAction) return;
+    const target = safetyConfirmationReturnFocusRef.current;
+    safetyConfirmationReturnFocusRef.current = null;
+    if (target?.isConnected && document.activeElement === document.body) {
+      target.focus({ preventScroll: true });
+    }
+  }, [safetyConfirmation, emergencyAction]);
 
   function resolveSafetyConfirmation(challengeId, decision) {
     const pending = safetyConfirmationResolverRef.current;
@@ -2636,6 +2645,7 @@ function App() {
               className={`danger-button emergency-stop-button ${snapshot.kill_switch ? "active" : ""}`}
               aria-busy={emergencyAction ? "true" : "false"}
               disabled={Boolean(emergencyAction)}
+              ref={emergencyStopButtonRef}
               type="button"
               onClick={() =>
                 snapshot.kill_switch && snapshot.api_connected
