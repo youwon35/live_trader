@@ -13,12 +13,23 @@
   min-width: 0;
 }
 :root[data-program="live-trader"] :is(
-  .doctor-hero, .live-environment-bar, .automation-metrics > div,
+  .doctor-hero, .automation-metrics > div,
   .automation-step, .order-empty-detail, .short-live-fixture
 ) {
   border-radius: var(--moa-card-radius);
   background-color: var(--moa-soft);
   border-color: var(--border);
+}
+:root[data-program="live-trader"] .live-environment-bar {
+  background: var(--panel);
+  border-color: var(--border);
+  border-radius: var(--moa-card-radius);
+}
+:root[data-program="live-trader"] .live-environment-badge {
+  color: var(--moa-structural-ink);
+  background: var(--moa-accent-soft);
+  border-color: var(--border);
+  font-weight: 700;
 }
 :root[data-program="live-trader"] :is(
   .automation-card-head > strong, .doctor-detail-panel h3,
