@@ -137,6 +137,7 @@ import {
 import { buildOrderCsvRows, ORDER_CSV_COLUMNS } from "./orderCsv";
 import { createActionButton } from "../../../packages/design/action-button.js";
 import { createAllocationWorkspace } from "../../../packages/design/allocation-workspace.js";
+import { createSharedFxReferencePanel } from "../../../packages/design/shared-fx-reference.js";
 import { liveAllocationAccounts } from "./accountAllocation.js";
 import { createAppearanceSettingsPanel } from "../../../packages/design/appearance-settings-panel.js";
 import {
@@ -183,6 +184,7 @@ import {
 const ActionButton = createActionButton(React);
 const AppearanceSettingsPanel = createAppearanceSettingsPanel(React);
 const AllocationWorkspace = createAllocationWorkspace(React);
+const SharedFxReferencePanel = createSharedFxReferencePanel(React);
 const MasterDetailLog = createMasterDetailLog(React);
 const StatusPill = createStatusPill(React);
 const TelegramConnectionStatus = createTelegramConnectionStatus(React);
@@ -2949,6 +2951,7 @@ function WorkspaceContent({
           refreshDisabled={snapshot.api_connected !== true || accountRefreshState.pending}
           observation={observation}
           nowMs={accountNowMs}
+          sharedFxReference={snapshot.shared_fx_reference}
         />
         <TossConnectionCheck onSave={onEnvSettings} />
       </section>,
@@ -6142,8 +6145,17 @@ function UnifiedBrokerAccountPanel({
   refreshDisabled,
   observation,
   nowMs,
+  sharedFxReference,
 }) {
   const allocationAccounts = useMemo(() => liveAllocationAccounts(accounts, positions, { nowMs, preserveObserved: true }), [accounts, positions, nowMs]);
+  const observedCash = observation.fresh && observation.tone !== "info" ? accounts.flatMap((account, index) => {
+    const age = nowMs - Date.parse(account.observed_at);
+    const maximumAge = account.observation_max_age_seconds;
+    return account.lookup_status === "success" && account.account_observation_fresh === true
+      && age >= 0 && Number.isFinite(maximumAge) && maximumAge > 0 && age <= maximumAge * 1000
+      && account.valuation_basis !== "buying_power_only" && Number.isFinite(account.broker_cash_value)
+      ? [{ id: index, label: account.broker_name, currency: account.currency, amount: account.broker_cash_value }] : [];
+  }) : [];
   return (
     <>
       {observation.connected ? <AllocationWorkspace accounts={allocationAccounts} groupBy="account"
@@ -6154,6 +6166,8 @@ function UnifiedBrokerAccountPanel({
         : <section className="panel account-values-unavailable"><PanelHeader title="내 실계좌 구성" />
           <p>연결 응답이 없어 현재 자산과 보유 건수를 확인할 수 없습니다. 잔고 0 또는 보유 없음으로 간주하지 않습니다.</p>
         </section>}
+      <SharedFxReferencePanel snapshot={sharedFxReference} balances={observedCash} title="공유 환율·원화 참고 환산"
+        note="계좌에서 확인한 외화 현금의 참고 환산입니다. 주문과 정산에는 각 거래처의 확인 절차를 적용합니다." />
       <div className="account-baseline-toolbar">
         <div>
           <strong>프로그램 기준 원장</strong>

@@ -7,6 +7,23 @@ from live_trader.server import LiveTraderHandler
 
 
 class FunctionalTestServerRoutesTests(unittest.TestCase):
+    def test_shared_fx_reference_does_not_change_the_underlying_live_snapshot(self) -> None:
+        handler = object.__new__(LiveTraderHandler)
+        handler.path = "/api/snapshot"
+        handler.send_json = Mock()
+        snapshot = {"positions": [], "new_entries_blocked": True}
+        quote = {"schemaVersion": "trading-system-shared-fx-v1", "quotes": {"USDT": {"rate": 1370}}}
+        with (
+            patch("live_trader.server.state.recover_durable_emergency_stop"),
+            patch("live_trader.server.state.snapshot", return_value=snapshot),
+            patch("live_trader.soak_monitor.latest_live_soak_report", return_value={}),
+            patch("live_trader.server.read_shared_fx", return_value=quote) as read_fx,
+        ):
+            handler.do_GET()
+        handler.send_json.assert_called_once_with({**snapshot, "soak_report": {}, "shared_fx_reference": quote})
+        self.assertNotIn("shared_fx_reference", snapshot)
+        read_fx.assert_called_once_with()
+
     def test_snapshot_route_uses_readiness_workspace(self) -> None:
         handler = object.__new__(LiveTraderHandler)
         handler.path = "/api/functional-test"

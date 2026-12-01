@@ -23,6 +23,7 @@ from .functional_http_session import (
 )
 from trading_runtime.artifact_metadata import ArtifactMetadataStore
 from trading_runtime.order_coordination import CoordinationError, OrderCoordinator
+from trading_runtime.shared_fx import read_shared_fx
 from trading_runtime.telegram_notifications import save_shared_telegram_settings, verify_telegram_connection
 
 
@@ -564,6 +565,7 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
                 {
                     **state.snapshot(),
                     "soak_report": latest_live_soak_report(),
+                    "shared_fx_reference": read_shared_fx(),
                 }
             )
             return
@@ -851,14 +853,16 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             self.send_json(state.run_broker_check(str(payload.get("broker_id", ""))))
             return
         if parsed.path == "/api/reconcile":
-            self.send_json(
-                state.run_reconciliation(
-                    refresh_brokers=payload.get("refresh_brokers") is not False,
-                    include_snapshot=payload.get("include_snapshot") is not False,
-                    display_only=payload.get("display_only") is True,
-                    reconcile_stopped_owners=True,
-                )
+            display_only = payload.get("display_only") is True
+            result = state.run_reconciliation(
+                refresh_brokers=payload.get("refresh_brokers") is not False,
+                include_snapshot=payload.get("include_snapshot") is not False,
+                display_only=display_only,
+                reconcile_stopped_owners=True,
             )
+            if display_only and isinstance(result.get("snapshot"), dict):
+                result = {**result, "snapshot": {**result["snapshot"], "shared_fx_reference": read_shared_fx()}}
+            self.send_json(result)
             return
         if parsed.path == "/api/program-ledger-baseline":
             # Whole-ledger replacement can hide an external transfer or
