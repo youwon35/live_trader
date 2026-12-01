@@ -8242,6 +8242,7 @@ body {
 .order-ledger-table-wrap > .ts-master-detail-log__empty {
   display: block;
   min-height: 0;
+  justify-items: start;
   padding: 0;
   text-align: start;
 }
