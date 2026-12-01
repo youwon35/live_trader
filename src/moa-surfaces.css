@@ -1,7 +1,7 @@
 /* App-specific MoA surfaces; trading handlers and semantic status colors are untouched. */
 :root[data-program="live-trader"] :is(
   .automation-card, .validation-monitor-card, .doctor-detail-panel,
-  .order-detail-section, .order-detail-summary, .live-strategy-parameter-panel,
+  .live-strategy-parameter-panel,
   .capital-rollout-summary, .preflight-scope-panel, .broker-row,
   .short-live-candidate, .short-live-futures-policy, .short-live-limit-summary > div,
   .short-live-selection, .short-live-hourly-guide, .short-live-consent
@@ -14,7 +14,7 @@
 }
 :root[data-program="live-trader"] :is(
   .doctor-hero, .automation-metrics > div,
-  .automation-step, .order-empty-detail, .short-live-fixture
+  .automation-step, .short-live-fixture
 ) {
   border-radius: var(--moa-card-radius);
   background-color: var(--moa-soft);
@@ -89,7 +89,7 @@
 :root[data-program="live-trader"] .live-monitor-equity-value > span { color: var(--text-soft); }
 @media (max-width: 900px) {
   :root[data-program="live-trader"] :is(.automation-card, .doctor-detail-panel,
-    .order-detail-section, .short-live-candidate, .short-live-selection) { padding: 14px; }
+    .short-live-candidate, .short-live-selection) { padding: 14px; }
   :root[data-program="live-trader"] .short-live-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 620px) {

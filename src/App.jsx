@@ -3340,11 +3340,27 @@ function orderStateTone(value) {
 
 function ExecutionQualitySummary({ quality }) {
   return (
-    <MetricGrid columns={3}>
-      <MetricCard label="표본" value={String(quality.sampleCount) + "건"} detail={quality.submitted ? "Broker 제출 " + quality.submitted + "건" : "Paper/Shadow/Live 표본 필요"} />
-      <MetricCard label="평균 Slippage" value={quality.averageSlippageBps == null ? "해당 없음" : quality.averageSlippageBps.toFixed(1) + " bps"} detail="기대 가격 대비" />
-      <MetricCard label="평균 거래소 지연" value={quality.averageLatencyMs == null ? "해당 없음" : quality.averageLatencyMs.toFixed(0) + " ms"} detail={"불확실 주문 " + quality.unknownSubmitResult + "건"} />
-    </MetricGrid>
+    <section className="execution-quality-panel" aria-labelledby="order-execution-quality-title">
+      <header>
+        <h3 id="order-execution-quality-title">실행 품질</h3>
+        <span>전체 주문 기준{quality.submitted > 0 && <> · 브로커 제출 {quality.submitted.toLocaleString()}건</>}</span>
+      </header>
+      <dl>
+        <div><dt>표본</dt><dd>{quality.sampleCount.toLocaleString()}건</dd></div>
+        <div>
+          <dt title="예상 가격 대비 실제 체결가 차이">평균 체결가 차이</dt>
+          <dd>{quality.averageSlippageBps == null ? "미집계" : quality.averageSlippageBps.toFixed(1) + " bps"}</dd>
+        </div>
+        <div>
+          <dt>평균 거래소 응답 지연</dt>
+          <dd>{quality.averageLatencyMs == null ? "미집계" : quality.averageLatencyMs.toFixed(0) + " ms"}</dd>
+        </div>
+        <div>
+          <dt>접수 결과 불확실</dt>
+          <dd className={quality.unknownSubmitResult > 0 ? "is-warning" : undefined}>{quality.unknownSubmitResult.toLocaleString()}건</dd>
+        </div>
+      </dl>
+    </section>
   );
 }
 
@@ -3417,12 +3433,26 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
     const exportRows = buildOrderCsvRows(visibleOrderRows, context.id, formatAuditTime);
     downloadCsv(ORDER_CSV_COLUMNS, exportRows, `live-trader-orders-${dateStamp()}.csv`);
   };
+  const orderTableHeading = (
+    <thead>
+      <tr>
+        <th scope="col">시각</th>
+        <th scope="col">거래소</th>
+        <th scope="col">주문 / 앱 주문 번호</th>
+        <th scope="col">운용 배포</th>
+        <th scope="col">종목</th>
+        <th scope="col">상태</th>
+      </tr>
+    </thead>
+  );
+  const recentEventsTitle = orders.length ? "최근 체결 이벤트" : "주문과 연결되지 않은 체결 이벤트";
   return (
     <section className="order-execution-layout ts-layout-stack">
       <section className="panel order-ledger-panel">
         <PanelHeader title="주문 상태 원장" />
+        <ExecutionQualitySummary quality={quality} />
         <MasterDetailLog
-          className="order-ledger-workspace"
+          className={selected ? "order-ledger-workspace" : "order-ledger-workspace is-empty"}
           classes={{
             detail: "order-workspace-detail",
             detailPane: "order-ledger-detail-pane",
@@ -3431,25 +3461,15 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
           detailAriaLabel="선택한 주문 상세"
           detailHeader={selected ? (
             <span>{selected.order_id || selected.client_order_id || "주문"} · {selected.symbol || "-"}</span>
-          ) : "주문 상세"}
-          emptyDetail={(
-            <div className="order-empty-detail order-empty-detail--compact">
-              <EmptyRow text="검색 조건에 맞는 주문이 없습니다. 새 주문이 기록되면 식별자·타임라인·체결을 함께 표시합니다." />
-              <section className="order-detail-section execution-quality-panel">
-                <header><h4>실행 품질</h4><span>전체 주문 기준</span></header>
-                <ExecutionQualitySummary quality={quality} />
-              </section>
-              {events.length > 0 && (
-                <CompactDisclosure title="주문과 연결되지 않은 체결 Event" badge={`${events.length}건`}>
-                  <ExecutionEventTable events={events} label="주문과 연결되지 않은 체결" />
-                </CompactDisclosure>
-              )}
-            </div>
-          )}
+          ) : undefined}
           emptyList={(
-            <table aria-label="주문 상태 원장 목록" className="data-table order-ledger-table" role="grid">
-              <thead><tr><th>시각</th><th>거래소</th><th>주문 / <span>앱 주문 번호</span></th><th>운용 배포</th><th>심볼</th><th>상태</th></tr></thead>
-              <tbody><tr><td colSpan="6"><EmptyRow text="검색 조건에 맞는 주문이 없습니다." /></td></tr></tbody>
+            <table aria-label="주문 상태 원장 목록" className="order-ledger-table" role="grid">
+              {orderTableHeading}
+              <tbody>
+                <tr><td className="order-ledger-empty-message" colSpan={6}>
+                  {orders.length ? "검색 조건에 맞는 주문이 없습니다." : "기록된 주문이 없습니다."}
+                </td></tr>
+              </tbody>
             </table>
           )}
           getItemKey={(row) => row.key}
@@ -3497,16 +3517,12 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
                     ? <ExecutionEventTable events={orderEvents} label="선택한 주문의 체결 원장" />
                     : <EmptyRow text="선택한 주문에 연결된 체결이 없습니다." />}
                 </section>
-                <section className="order-detail-section execution-quality-panel">
-                  <header><h4>실행 품질</h4><span>전체 주문 기준</span></header>
-                  <ExecutionQualitySummary quality={quality} />
-                </section>
               </>
             );
           }}
           renderList={({ items, selectedKey, getItemProps }) => (
-            <table aria-label="주문 상태 원장 목록" className="data-table order-ledger-table" role="grid">
-              <thead><tr><th>시각</th><th>거래소</th><th>주문 / <span>앱 주문 번호</span></th><th>운용 배포</th><th>심볼</th><th>상태</th></tr></thead>
+            <table aria-label="주문 상태 원장 목록" className="order-ledger-table" role="grid">
+              {orderTableHeading}
               <tbody>
                 {items.map((row, index) => (
                   <tr {...getItemProps(row, index, { className: selectedKey === row.key ? "is-selected" : "" })} key={row.key}>
@@ -3529,7 +3545,7 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
                   aria-label="주문 검색"
                   value={query}
                   onChange={(event) => setQuery(event.currentTarget.value)}
-                  placeholder="주문/Client Order ID, deployment, 심볼, 상태 검색"
+                  placeholder="주문 번호, 배포, 종목, 상태 검색"
                 />
                 <Search size={18} />
               </label>
@@ -3550,6 +3566,11 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
           )}
           toolbarAriaLabel="주문 검색 및 필터"
         />
+        {!selected && events.length > 0 && (
+          <CompactDisclosure title={recentEventsTitle} badge={`${events.length}건`}>
+            <ExecutionEventTable events={events} label={recentEventsTitle} />
+          </CompactDisclosure>
+        )}
       </section>
     </section>
   );
