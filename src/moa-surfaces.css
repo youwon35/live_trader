@@ -1,6 +1,6 @@
 /* App-specific MoA surfaces; trading handlers and semantic status colors are untouched. */
 :root[data-program="live-trader"] :is(
-  .automation-card, .validation-monitor-card, .doctor-detail-panel,
+  .automation-card, .validation-monitor-card,
   .live-strategy-parameter-panel,
   .capital-rollout-summary, .preflight-scope-panel, .broker-row,
   .short-live-candidate, .short-live-futures-policy, .short-live-limit-summary > div,
@@ -32,7 +32,7 @@
   font-weight: 700;
 }
 :root[data-program="live-trader"] :is(
-  .automation-card-head > strong, .doctor-detail-panel h3,
+  .automation-card-head > strong,
   .order-detail-section h3, .short-live-workspace h2, .short-live-workspace h3
 ) {
   color: var(--moa-structural-ink);
@@ -88,7 +88,7 @@
 :root[data-program="live-trader"] .live-monitor-duration > div,
 :root[data-program="live-trader"] .live-monitor-equity-value > span { color: var(--text-soft); }
 @media (max-width: 900px) {
-  :root[data-program="live-trader"] :is(.automation-card, .doctor-detail-panel,
+  :root[data-program="live-trader"] :is(.automation-card,
     .short-live-candidate, .short-live-selection) { padding: 14px; }
   :root[data-program="live-trader"] .short-live-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

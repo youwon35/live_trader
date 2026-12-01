@@ -5,13 +5,6 @@
 .settings-summary-grid.ts-panel-grid--two { grid-template-columns: minmax(0, 1fr); }
 .appearance-panel .custom-accent-label { display: grid; }
 
-/* A selected diagnostic is a choice; its separate status badge keeps the tone. */
-@layer interface-polish {
-button.doctor-card[data-ts-selected="true"] :is(.ts-status-card__title, .ts-status-card__detail) {
-  color: var(--ts-selection-contrast, #ffffff) !important;
-}
-}
-
 /* Separate the broker field sections, saving row, and in-field helper control. */
 .live-connection-fields-disclosure > .ts-disclosure-body {
   display: grid;

@@ -1,4 +1,4 @@
-import { verifyAppearancePolish, verifySelectedCards } from './surface_polish_probe.mjs';
+import { verifyAppearancePolish } from './surface_polish_probe.mjs';
 // Offline production-bundle regression. Never starts Python or reads account state.
 // All API responses are intercepted in the browser; the static server rejects /api/.
 import assert from 'node:assert/strict';
@@ -237,7 +237,18 @@ try {
       }
       if(process.env.CARD_ACCENT_REVIEW==='1' && label==='실거래 점검') {
     await page.evaluate(theme=>{document.documentElement.dataset.uiTheme=theme;},theme);
-        report.selectedCards??=[];report.selectedCards.push(...await verifySelectedCards(page,'button.doctor-card','Live 점검 선택 카드'));
+        const checks = page.getByRole('table', { name: '실거래 시작 점검 항목' });
+        const choices = checks.getByRole('button');
+        assert.ok(await choices.count() >= 2);
+        const statuses = await checks.locator('.status-pill').allTextContents();
+        for (let index = 0; index < 2; index++) {
+          await choices.nth(index).focus();
+          await page.keyboard.press('Enter');
+          assert.equal(await choices.nth(index).getAttribute('aria-pressed'), 'true');
+          assert.equal(await choices.nth(1 - index).getAttribute('aria-pressed'), 'false');
+          assert.equal(await page.getByRole('table', { name: '선택한 점검 상세' }).count(), 1);
+          assert.deepEqual(await checks.locator('.status-pill').allTextContents(), statuses);
+        }
         await page.screenshot({path:resolve(output,`selected-doctor-${theme}-${viewport.width}.png`)});
       }
       if (label === '운용 전략') {

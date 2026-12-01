@@ -170,7 +170,6 @@ import {
   createMetricCard,
   createMetricGrid,
   createPanelHeader,
-  createStatusCard,
   createStatusRow,
   createToggleSwitch,
   semanticSurfaceProps,
@@ -194,7 +193,6 @@ const MetricCard = createMetricCard(React);
 const MetricGrid = createMetricGrid(React);
 const NestedTabs = createNestedTabs(React);
 const PanelHeader = createPanelHeader(React);
-const StatusCard = createStatusCard(React);
 const SharedStatusRow = createStatusRow(React);
 const ToggleSwitch = createToggleSwitch(React);
 const FunctionalTestWorkspace = React.lazy(() => import("./FunctionalTestWorkspace"));
@@ -3247,17 +3245,26 @@ function RuntimeComponentStatusPanel({ snapshot = {} }) {
   const rows = [
     { label: "시장 데이터", status: runtimeRunning ? "pass" : activeLive ? "fail" : "na", value: runtimeRunning ? "실행 중" : activeLive ? "중지됨" : "해당 없음", detail: runtimeRunning ? "선택 배포의 feed heartbeat를 감시합니다." : "MONITOR 대기 중에는 활성 feed 경로가 없습니다." },
     { label: "시세 봉 생성", status: runtimeRunning ? "pass" : activeLive ? "fail" : "na", value: runtimeRunning ? "실행 중" : activeLive ? "중지됨" : "해당 없음", detail: "완료 봉 경계와 중복 bar 처리를 런타임별로 추적합니다." },
-    { label: "전략 평가", status: runtimeRunning ? "pass" : "na", value: runtimeRunning ? "RUNNING" : "대기", detail: `마지막 평가 ${snapshot.strategy_runner?.last_run || "미실행"}` },
-    { label: "Portfolio Engine", status: runtimeRunning ? "pass" : "na", value: runtimeRunning ? "RUNNING" : "대기", detail: "전략 Sleeve를 계좌 Net Target으로 합산합니다." },
-    { label: "Risk Gateway", status: snapshot.api_connected ? "pass" : "fail", value: snapshot.api_connected ? "ENFORCING" : "확인 불가", detail: "주문 전 최종 위험 증가·Reduce-only 정책을 적용합니다." },
-    { label: "주문 전송", status: orderRoute ? "pass" : "na", value: orderRoute ? "ENABLED" : "BLOCKED", detail: orderRoute ? "주문마다 계좌·배포·승인과 위험 한도를 다시 검사합니다." : execution.detail },
-    { label: "Broker Event", status: connectedStreams ? "pass" : activeLive ? "fail" : "na", value: connectedStreams ? `${connectedStreams} CONNECTED` : activeLive ? "DISCONNECTED" : "해당 없음", detail: "사설 주문·체결 이벤트와 REST Snapshot을 함께 대조합니다." },
+    { label: "전략 평가", status: runtimeRunning ? "pass" : "na", value: runtimeRunning ? "실행 중" : "대기", detail: `마지막 평가 ${snapshot.strategy_runner?.last_run || "미실행"}` },
+    { label: "Portfolio Engine", status: runtimeRunning ? "pass" : "na", value: runtimeRunning ? "실행 중" : "대기", detail: "전략 Sleeve를 계좌 Net Target으로 합산합니다." },
+    { label: "Risk Gateway", status: snapshot.api_connected ? "pass" : "fail", value: snapshot.api_connected ? "적용 중" : "확인 불가", detail: "주문 전 최종 위험 증가·Reduce-only 정책을 적용합니다." },
+    { label: "주문 전송", status: orderRoute ? "pass" : "na", value: orderRoute ? "활성" : "차단", detail: orderRoute ? "주문마다 계좌·배포·승인과 위험 한도를 다시 검사합니다." : execution.detail },
+    { label: "Broker Event", status: connectedStreams ? "pass" : activeLive ? "fail" : "na", value: connectedStreams ? `${connectedStreams}개 연결` : activeLive ? "연결 끊김" : "해당 없음", detail: "사설 주문·체결 이벤트와 REST Snapshot을 함께 대조합니다." },
   ];
   return (
     <section className="panel runtime-component-panel">
       <PanelHeader title="실행 구성 요소" />
-      <div className="runtime-component-list">
-        {rows.map((row) => <StatusRow key={row.label} label={row.label} status={row.status} value={row.value} detail={row.detail} />)}
+      <div className="live-diagnostic-table-wrap">
+        <table className="live-diagnostic-table" aria-label="실행 구성 요소">
+          <thead><tr><th scope="col">구성 요소</th><th scope="col" className="live-diagnostic-status">상태</th><th scope="col">확인 결과</th></tr></thead>
+          <tbody>{rows.map((row) => (
+            <tr key={row.label}>
+              <th scope="row">{row.label}</th>
+              <td className="live-diagnostic-status"><StatusPill tone={statusTone(row.status)}>{row.value}</StatusPill></td>
+              <td>{row.detail}</td>
+            </tr>
+          ))}</tbody>
+        </table>
       </div>
     </section>
   );
@@ -3652,13 +3659,13 @@ function IncidentAuditWorkspace({ snapshot, recordType, onRecordTypeChange }) {
         title={technical ? "기술 로그" : "감사 기록"}
       />
       {!technical && snapshot.doctor_diagnostics?.latest && (
-        <DoctorHistoryPanel diagnostics={snapshot.doctor_diagnostics} />
+        <DoctorHistoryPanel diagnostics={snapshot.doctor_diagnostics} onNavigate={onRecordTypeChange} />
       )}
     </section>
   );
 }
 
-function DoctorHistoryPanel({ diagnostics = {} }) {
+function DoctorHistoryPanel({ diagnostics = {}, onNavigate }) {
   const record = doctorHistoryPresentation(diagnostics);
   const date = Date.parse(record.timestamp);
   const recordedAt = Number.isFinite(date) ? new Date(date).toLocaleString("ko-KR") : "미실행";
@@ -3668,15 +3675,21 @@ function DoctorHistoryPanel({ diagnostics = {} }) {
       <p>{record.detail}</p>
       {record.exists ? <details className="doctor-history-record">
         <summary>{record.label} · 세부 기록 보기</summary>
-        <div className="compact-list">
-          {record.issues.map((issue, index) => <article className="doctor-record-issue" key={`${issue.issue_code}-${index}`}>
-            <strong>{issue.problem}</strong>
-            {issue.evidence ? <p>{typeof issue.evidence === "string" ? issue.evidence : "상세 진단 근거가 기록되어 있습니다."}</p> : null}
-            <p>{issue.remediation}</p>
-            <button className="text-button" type="button" onClick={() => onNavigate(issue.related_tab || "overview")}>관련 항목 보기</button>
-          </article>)}
-          {!record.issues.length && <EmptyRow text="기록 당시 미충족 항목이 없었습니다. 현재 실행 준비는 별도 점검합니다." />}
-        </div>
+        {record.issues.length ? <div className="live-diagnostic-table-wrap">
+          <table className="live-diagnostic-table live-diagnostic-history-table" aria-label="기록된 일반 운용 진단">
+            <thead><tr><th scope="col">기록 항목</th><th scope="col">확인 근거</th><th scope="col">당시 조치</th></tr></thead>
+            <tbody>{record.issues.map((issue, index) => (
+              <tr key={`${issue.issue_code}-${index}`}>
+                <th scope="row">{issue.problem}</th>
+                <td>{typeof issue.evidence === "string" ? issue.evidence || "—" : issue.evidence ? "상세 진단 근거가 기록되어 있습니다." : "—"}</td>
+                <td>
+                  <div>{issue.remediation}</div>
+                  {onNavigate && <button className="text-button" type="button" onClick={() => onNavigate(issue.related_tab || "overview")}>관련 항목 보기</button>}
+                </td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div> : <EmptyRow text="기록 당시 미충족 항목이 없었습니다. 현재 실행 준비는 별도 점검합니다." />}
       </details> : <EmptyRow text="저장된 일반 운용 진단이 없습니다." />}
     </section>
   );
@@ -4605,7 +4618,6 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
   const categorySummary = doctorCategorySummary(items);
   const problemCount = items.filter((item) => item.tone !== "success").length;
   const failCount = items.filter((item) => item.tone === "danger").length;
-  const warnCount = items.filter((item) => item.tone === "warning").length;
   const visibleItems = items.filter((item) => item.tone !== "success");
   const selectedItem = visibleItems.find((item) => item.id === selectedDoctorId) ?? visibleItems[0] ?? null;
 
@@ -4624,7 +4636,6 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
       <PanelHeader title="실거래 시작 점검" />
       <div className="doctor-hero">
         <div>
-          <span>점검 결과</span>
           <strong role="status">{running ? "새 점검 진행 중" : failed.length ? "일부 점검 응답 확인 필요" : hasRun ? categorySummary.label : "일반 운용 점검 대기"}</strong>
           <p>{running ? DOCTOR_CHECK_LABELS[progress.step] : failed.length ? failed.join(", ") : hasRun ? categorySummary.detail : "계좌/API 연결과 일반 운용의 실행 조건을 분야별로 확인합니다. 주문 연결 시험은 해당 탭에서 별도로 준비하세요."}</p>
         </div>
@@ -4640,47 +4651,50 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
           variant="primary"
         />
       </div>
-      {!running && <div className="doctor-grid">
-        {visibleItems.map((item) => (
-          <StatusCard
-            className={`doctor-card ${item.tone} ${selectedItem?.id === item.id ? "selected" : ""}`}
-            data-ts-selected={selectedItem?.id === item.id ? "true" : undefined}
-            badge={<StatusPill tone={item.tone}>{item.status}</StatusPill>}
-            key={item.id}
-            type="button"
-            as="button"
-            tone={item.tone}
-            leading={<span className="doctor-step">{item.index}</span>}
-            title={item.title}
-            detail={item.detail}
-            onClick={() => setSelectedDoctorId(item.id)}
-          />
-        ))}
-        {!visibleItems.length && <EmptyRow text="현재 표시할 Hard Stop 또는 Warning이 없습니다." />}
-      </div>}
+      {!running && (visibleItems.length ? (
+        <div className="live-diagnostic-table-wrap doctor-check-table-wrap">
+          <table className="live-diagnostic-table" aria-label="실거래 시작 점검 항목">
+            <thead><tr><th scope="col">점검 항목</th><th scope="col" className="live-diagnostic-status">상태</th><th scope="col">확인 결과</th></tr></thead>
+            <tbody>{visibleItems.map((item) => {
+              const selected = selectedItem?.id === item.id;
+              return (
+                <tr className={selected ? "is-selected" : undefined} key={item.id}>
+                  <th scope="row"><button
+                    className="doctor-category-button"
+                    type="button"
+                    aria-controls="pretrade-doctor-detail"
+                    aria-pressed={selected}
+                    onClick={() => setSelectedDoctorId(item.id)}
+                  >{item.title}</button></th>
+                  <td className="live-diagnostic-status"><StatusPill tone={item.tone}>{item.status}</StatusPill></td>
+                  <td>{item.detail}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        </div>
+      ) : <EmptyRow text="현재 표시할 차단·주의 항목이 없습니다." />)}
       {!running && selectedItem && (
-        <div className="doctor-detail-panel">
+        <section className="doctor-detail-panel" id="pretrade-doctor-detail" aria-labelledby="pretrade-doctor-detail-title">
           <div className="doctor-detail-head">
-            <div>
-              <span>상세 점검</span>
-              <strong>{selectedItem.title}</strong>
-            </div>
+            <h3 id="pretrade-doctor-detail-title">{selectedItem.title} 상세</h3>
             <button className="mini-button" type="button" onClick={() => onNavigate(selectedItem.targetNav)}>
               관련 탭 열기
             </button>
           </div>
-          <div className="doctor-detail-list">
-            {selectedItem.details.map((detail) => (
-              <SharedStatusRow
-                className={`doctor-detail-row ${detail.tone}`}
-                tone={detail.tone}
-                key={`${selectedItem.id}-${detail.label}-${detail.value}`}
-                title={detail.label}
-                detail={detail.value}
-              />
-            ))}
+          <div className="live-diagnostic-table-wrap">
+            <table className="live-diagnostic-table" aria-label="선택한 점검 상세">
+              <thead><tr><th scope="col">항목</th><th scope="col" className="live-diagnostic-status">상태</th><th scope="col">확인 결과</th></tr></thead>
+              <tbody>{selectedItem.details.map((detail, index) => (
+                <tr key={`${selectedItem.id}-${detail.label}-${index}`}>
+                  <th scope="row">{detail.label}</th>
+                  <td className="live-diagnostic-status"><StatusPill tone={detail.tone}>{detail.status}</StatusPill></td>
+                  <td>{detail.value}</td>
+                </tr>
+              ))}</tbody>
+            </table>
           </div>
-        </div>
+        </section>
       )}
     </section>
   );
@@ -6230,30 +6244,54 @@ function OperationsReportPanel({ report }) {
 
 function LaunchReportPanel({ report, observed = false, onNavigate, snapshot = {} }) {
   const view = launchConditionPresentation(report, observed, diagnosticSafetyContext(snapshot));
-  const items = [
-    { label: "미충족 시작 조건", value: view.blocked, tone: view.blocked ? "danger" : view.known ? "success" : "warning" },
-    { label: "검토할 조건", value: view.warnings, tone: view.warnings ? "warning" : view.known ? "success" : "warning" },
-  ];
   return (
     <section className="panel launch-report-panel">
       <PanelHeader title="일반 운용 · 조건별 진단" subtitle={`현재 저장 자료 기준 · 실제 시작 점검 이력 ${report.last_run || "미실행"}`} />
       <div {...semanticSurfaceProps(view.tone, "launch-lock")}>
-        <ShieldAlert size={18} />
-        <div><strong>{view.label}</strong><span>{view.detail}</span></div>
+        <ShieldAlert size={17} aria-hidden="true" />
+        <div>
+          <div className="launch-report-summary">
+            <strong>{view.label}</strong>
+            {view.blocked > 0 && <span>검토할 조건 {view.warnings}건</span>}
+          </div>
+          <span>{view.detail}</span>
+        </div>
       </div>
-      <dl className="live-diagnostic-readings" aria-label="시작 조건 요약">
-        {items.map(({ label, tone, value }) => (
-          <div key={label}><dt>{label}</dt><dd className={`summary-state ${tone}`}>{value == null ? "미확인" : `${value}건`}</dd></div>
-        ))}
-      </dl>
-      {view.conditions.length ? <div className="launch-condition-list">{view.conditions.map((condition,index)=><article key={`${condition.label}-${index}`}>
-        <strong className={`summary-state ${condition.tone}`}>{condition.label} · {condition.statusLabel}</strong>
-        <p>{condition.detail}</p>
-        {condition.meaning && <p className="diagnostic-explanation">{condition.meaning}</p>}
-        {condition.action && <p className="diagnostic-action"><strong>확인할 일</strong> · {condition.action}</p>}
-        {condition.destination && onNavigate && <button type="button" className="secondary-button" onClick={()=>onNavigate(condition.destination)}>관련 화면 열기</button>}
-      </article>)}</div> : null}
-      {view.standbyInformation.length > 0 && <details className="doctor-history-record"><summary>일반 운용 시작 전 기본 상태 {view.informationCount}건 · 주문 연결 시험과 별도</summary>{view.standbyInformation.map(row=><p key={row.sourceLabel}><strong>{row.label}</strong> · {row.detail}</p>)}</details>}
+      {view.conditions.length > 0 && <div className="live-diagnostic-table-wrap">
+        <table className="live-diagnostic-table" aria-label="일반 운용 시작 조건">
+          <thead><tr><th scope="col">시작 조건</th><th scope="col" className="live-diagnostic-status">상태</th><th scope="col">확인 결과</th></tr></thead>
+          <tbody>{view.conditions.map((condition, index) => (
+            <tr key={`${condition.label}-${index}`}>
+              <th scope="row">{condition.label}</th>
+              <td className="live-diagnostic-status"><StatusPill tone={condition.tone}>{condition.statusLabel}</StatusPill></td>
+              <td>
+                <div>{condition.detail}</div>
+                {(condition.meaning || condition.action || (condition.destination && onNavigate)) && (
+                  <details className="launch-condition-details">
+                    <summary>확인할 일</summary>
+                    {condition.meaning && <p>{condition.meaning}</p>}
+                    {condition.action && <p>{condition.action}</p>}
+                    {condition.destination && onNavigate && <button type="button" className="mini-button" onClick={() => onNavigate(condition.destination)}>관련 화면 열기</button>}
+                  </details>
+                )}
+              </td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>}
+      {view.standbyInformation.length > 0 && (
+        <details className="doctor-history-record">
+          <summary>일반 운용 시작 전 기본 상태 {view.informationCount}건 · 주문 연결 시험과 별도</summary>
+          <div className="live-diagnostic-table-wrap">
+            <table className="live-diagnostic-table" aria-label="일반 운용 시작 전 기본 상태">
+              <thead><tr><th scope="col">항목</th><th scope="col">현재 상태 안내</th></tr></thead>
+              <tbody>{view.standbyInformation.map((row, index) => (
+                <tr key={`${row.sourceLabel}-${index}`}><th scope="row">{row.label}</th><td>{row.detail}</td></tr>
+              ))}</tbody>
+            </table>
+          </div>
+        </details>
+      )}
       {onNavigate ? <div className="panel-action-line"><button className="secondary-button" type="button" onClick={()=>onNavigate("functional-test")}>주문 연결 시험 준비로 이동</button></div> : null}
     </section>
   );
