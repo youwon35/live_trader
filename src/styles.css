@@ -3124,11 +3124,6 @@ body {
   border-radius: 6px;
 }
 
-.search-box:focus-within {
-  border-color: rgba(47, 128, 237, 0.7);
-  box-shadow: 0 0 0 2px rgba(47, 128, 237, 0.12);
-}
-
 .icon-button,
 .layout-mode-button,
 .layout-reset-button,

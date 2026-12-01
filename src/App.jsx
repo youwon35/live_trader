@@ -3666,7 +3666,7 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
           selectedKey={selectedOrderKey}
           toolbar={(
             <div className="order-ledger-toolbar">
-              <label className="search-box order-ledger-search">
+              <label className="search-box order-ledger-search ts-input-frame">
                 <input
                   aria-label="주문 검색"
                   value={query}
@@ -6893,7 +6893,7 @@ function AuditPanel({
               <option value="incidents">감사 기록</option>
               <option value="audit">기술 로그</option>
             </select>
-            <label className="search-box logs-search">
+            <label className="search-box logs-search ts-input-frame">
               <input aria-label={`${title} 검색`} value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder="메시지, scope, 작업명 검색" />
               <Search size={18} />
             </label>
