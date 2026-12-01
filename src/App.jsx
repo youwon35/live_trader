@@ -2569,14 +2569,16 @@ function App() {
                 const Icon = item.icon;
                 return (
                   <button
+                    aria-label={item.label}
                     className={`nav-item ${selectedNavRoot === item.id ? "active" : ""}`}
                     type="button"
                     key={item.id}
                     aria-current={selectedNavRoot === item.id ? "page" : undefined}
                     data-ts-selected={selectedNavRoot === item.id ? "true" : undefined}
                     onClick={() => navigateWorkspace(item.defaultRoute ?? item.id)}
+                    title={item.label}
                   >
-                    <Icon size={17} />
+                    <Icon size={17} aria-hidden="true" />
                     <span>{item.label}</span>
                   </button>
                 );
