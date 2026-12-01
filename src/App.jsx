@@ -23,7 +23,7 @@ import MarketGapPreparationPanel from "./MarketGapPreparationPanel.jsx";
 import OperationalChecklistPanel from "./OperationalChecklistPanel";
 import { ordinaryExecutionView, recordedReconciliation, verifiedCanaryExecution } from "./executionAvailability.js";
 import * as React from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   BadgeCheck,
   Bell,
@@ -2535,51 +2535,6 @@ function App() {
           </div>
         </header>
 
-        {["functional-test", "monitor", "progress", LIVE_STARTUP_ROUTE].includes(selectedNav) ? null : (
-          <LiveEnvironmentBar
-            context={deploymentContext}
-            deploymentOptions={deploymentOptions}
-            onSelect={selectDeploymentContext}
-            snapshot={snapshot}
-          />
-        )}
-
-        {(connectionError || error) && snapshot.api_connected === false && (
-          <section className="api-connection-banner ts-text-region" role="alert">
-            <Network size={18} />
-            <div>
-              <strong>현재 운용 상태를 확인할 수 없습니다. 연결이 끊겨도 진행 중인 거래가 계속될 수 있습니다.</strong>
-              <span>
-                {connectionError || error} · {snapshot.emergency_stop?.active
-                  ? snapshot.emergency_stop?.durable
-                    ? "독립 Kill 래치는 내구 저장된 상태입니다."
-                    : "독립 Kill은 Fail-Closed지만 내구 저장을 확인해야 합니다."
-                  : snapshot.emergency_stop?.available
-                    ? snapshot.emergency_stop?.status_available
-                      ? "독립 Kill 래치는 현재 해제 상태이며 Kill 실행 경로는 사용 가능합니다."
-                      : "독립 Kill 상태는 확인하지 못했지만 Kill 실행 경로는 사용 가능합니다."
-                    : "독립 Kill은 데스크톱 앱에서만 실행할 수 있습니다."}
-              </span>
-            </div>
-            <button className="mini-button" type="button" disabled={loading || snapshotRefreshing || accountRefreshState.pending} aria-busy={snapshotRefreshing || accountRefreshState.pending} onClick={refresh}>
-              <RefreshCcw size={14} />
-              {snapshotRefreshing ? "연결 확인 중…" : accountRefreshState.pending ? "계좌 조회 완료 대기…" : "다시 연결"}
-            </button>
-          </section>
-        )}
-
-        {!showingProgramDiagnostics && selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews} onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
-        {!showingProgramDiagnostics && selectedNav !== "progress" && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
-          <label>시세 준비 방법 <select value={kisInitializationMethod} onChange={(event) => { void cancelAllKisStartPreparations(); setKisInitializationMethod(event.target.value); }}>
-            <option value="REVIEWED_REST">기존 분봉 자료로 준비</option><option value="PUBLIC_H0STCNT0">장중 체결 자료를 직접 모으기</option>
-          </select></label>
-          {kisInitializationMethod === "PUBLIC_H0STCNT0" && <>
-            <label>수집 종료 시각 <input type="datetime-local" step="300" value={kisInitializationCutoff} onChange={(event) => { void cancelAllKisStartPreparations(); setKisInitializationCutoff(event.target.value); }} /></label>
-            <p>같은 정규장에서 최소 250분을 모읍니다. 오후 3시 20분 이전의 미래 5분 경계를 선택해 주세요. 준비 중 취소할 수 있으며 완료 후 별도로 계좌와 시작 여부를 확인합니다.</p>
-          </>}
-        </section>}
-        {!showingProgramDiagnostics && selectedNav !== "progress" && <KisNativePreparationPanel views={kisPreparationViews} onCancel={(key) => { void cancelKisStartPreparation(key); }} />}
-        {selectedNav === "automation" && <TossCashOperationPanel />}
         <WorkspaceContent
           selectedNav={selectedNav}
           onNavigate={navigateWorkspace}
@@ -2590,6 +2545,54 @@ function App() {
           onDeploymentSelect={selectDeploymentContext}
           onDirectStrategyConnected={selectConnectedStrategy}
           searchQuery={searchQuery}
+          pageContext={(
+            <>
+              {["functional-test", "monitor", "progress", LIVE_STARTUP_ROUTE].includes(selectedNav) ? null : (
+                <LiveEnvironmentBar
+                  context={deploymentContext}
+                  deploymentOptions={deploymentOptions}
+                  onSelect={selectDeploymentContext}
+                  snapshot={snapshot}
+                />
+              )}
+
+              {(connectionError || error) && snapshot.api_connected === false && (
+                <section className="api-connection-banner ts-text-region" role="alert">
+                  <Network size={18} />
+                  <div>
+                    <strong>현재 운용 상태를 확인할 수 없습니다. 연결이 끊겨도 진행 중인 거래가 계속될 수 있습니다.</strong>
+                    <span>
+                      {connectionError || error} · {snapshot.emergency_stop?.active
+                        ? snapshot.emergency_stop?.durable
+                          ? "독립 Kill 래치는 내구 저장된 상태입니다."
+                          : "독립 Kill은 Fail-Closed지만 내구 저장을 확인해야 합니다."
+                        : snapshot.emergency_stop?.available
+                          ? snapshot.emergency_stop?.status_available
+                            ? "독립 Kill 래치는 현재 해제 상태이며 Kill 실행 경로는 사용 가능합니다."
+                            : "독립 Kill 상태는 확인하지 못했지만 Kill 실행 경로는 사용 가능합니다."
+                          : "독립 Kill은 데스크톱 앱에서만 실행할 수 있습니다."}
+                    </span>
+                  </div>
+                  <button className="mini-button" type="button" disabled={loading || snapshotRefreshing || accountRefreshState.pending} aria-busy={snapshotRefreshing || accountRefreshState.pending} onClick={refresh}>
+                    <RefreshCcw size={14} />
+                    {snapshotRefreshing ? "연결 확인 중…" : accountRefreshState.pending ? "계좌 조회 완료 대기…" : "다시 연결"}
+                  </button>
+                </section>
+              )}
+
+              {!showingProgramDiagnostics && selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews} onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
+              {!showingProgramDiagnostics && selectedNav !== "progress" && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
+                <label>시세 준비 방법 <select value={kisInitializationMethod} onChange={(event) => { void cancelAllKisStartPreparations(); setKisInitializationMethod(event.target.value); }}>
+                  <option value="REVIEWED_REST">기존 분봉 자료로 준비</option><option value="PUBLIC_H0STCNT0">장중 체결 자료를 직접 모으기</option>
+                </select></label>
+                {kisInitializationMethod === "PUBLIC_H0STCNT0" && <>
+                  <label>수집 종료 시각 <input type="datetime-local" step="300" value={kisInitializationCutoff} onChange={(event) => { void cancelAllKisStartPreparations(); setKisInitializationCutoff(event.target.value); }} /></label>
+                  <p>같은 정규장에서 최소 250분을 모읍니다. 오후 3시 20분 이전의 미래 5분 경계를 선택해 주세요. 준비 중 취소할 수 있으며 완료 후 별도로 계좌와 시작 여부를 확인합니다.</p>
+                </>}
+              </section>}
+              {!showingProgramDiagnostics && selectedNav !== "progress" && <KisNativePreparationPanel views={kisPreparationViews} onCancel={(key) => { void cancelKisStartPreparation(key); }} />}
+            </>
+          )}
           startupContent={showingProgramDiagnostics && <StartupProgress
             view={startup}
             onRecheck={recheckStartup}
@@ -2787,6 +2790,7 @@ function WorkspaceContent({
   searchQuery,
   kisPreparationViews,
   startupContent,
+  pageContext,
   marketGapContent,
   onConfirm,
   onDryRun,
@@ -2831,6 +2835,7 @@ function WorkspaceContent({
   // Hiding the screen never starts, stops, or duplicates a trading runtime.
   const renderPage = (content) => (
     <PageView selectedNav={selectedNav} onNavigate={onNavigate} snapshot={snapshot} searchQuery={searchQuery}>
+      {pageContext}
       {(monitorVisited || monitoringPage) && <div hidden={!monitoringPage}>
         <React.Suspense fallback={<section className="panel" role="status">실시간 감시 화면을 불러오는 중입니다.</section>}>
           <ShortLiveTestPanel activeView={monitoringPage} viewMode={selectedNav === "monitor" ? "monitor" : "setup"} operationalSnapshot={snapshot}
@@ -2838,8 +2843,9 @@ function WorkspaceContent({
             onOpenExecution={() => onNavigate("automation")} legacyWorkspace={<FunctionalTestWorkspace snapshot={snapshot} />} />
         </React.Suspense>
       </div>}
-      <div hidden={selectedNav !== "automation"}><RuntimeBatchLauncher options={batchOptions} onStartMember={onRuntimeStart} onOpenMonitor={() => onNavigate("monitor")} /></div>
       {!monitoringPage && content}
+      <div hidden={selectedNav !== "automation"}><RuntimeBatchLauncher options={batchOptions} onStartMember={onRuntimeStart} onOpenMonitor={() => onNavigate("monitor")} /></div>
+      {selectedNav === "automation" && <TossCashOperationPanel />}
     </PageView>
   );
 
@@ -4877,13 +4883,18 @@ function buildDoctorItems(snapshot = {}, selectedDeploymentId = "", now = Date.n
 }
 
 function PageView({ selectedNav, onNavigate, snapshot, searchQuery, children }) {
+  const pageRef = useRef(null);
+  useLayoutEffect(() => {
+    if (pageRef.current) pageRef.current.scrollTop = 0;
+  }, [selectedNav]);
+
   const searchResults = useMemo(() => buildSearchResults(snapshot, searchQuery), [snapshot, searchQuery]);
   const navigationRoot = liveNavigationRoot(selectedNav);
   const isSettings = navigationRoot === "settings";
   const sectionTabs = liveSectionTabs(selectedNav);
 
   return (
-    <section className={`page-view ${selectedNav}-view`} aria-labelledby="live-page-title">
+    <section ref={pageRef} tabIndex={0} className={`page-view ${selectedNav}-view`} aria-labelledby="live-page-title">
       {sectionTabs.length > 0 ? <NestedTabs ariaLabel={`${pageProfiles[navigationRoot].title} 보기`} className="live-section-tabs" variant={isSettings ? "cards" : "compact"} options={sectionTabs} value={selectedNav} onChange={onNavigate} /> : null}
       <SearchResultsPanel query={searchQuery} results={searchResults} onNavigate={onNavigate} />
 
