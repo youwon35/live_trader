@@ -137,7 +137,6 @@ import {
 import { buildOrderCsvRows, ORDER_CSV_COLUMNS } from "./orderCsv";
 import { createActionButton } from "../../../packages/design/action-button.js";
 import { createAllocationWorkspace } from "../../../packages/design/allocation-workspace.js";
-import { applySelectionAccent } from "../../../packages/design/selection-accent.js";
 import { liveAllocationAccounts } from "./accountAllocation.js";
 import { createAppearanceSettingsPanel } from "../../../packages/design/appearance-settings-panel.js";
 import {
@@ -175,7 +174,6 @@ import {
   createToggleSwitch,
   semanticSurfaceProps,
 } from "../../../packages/design/ui-primitives.js";
-import designTokens from "../../../packages/design/design_tokens.json";
 import {
   createStrategySearchPreset,
   mergeStrategySearchPresets,
@@ -386,7 +384,6 @@ const PANEL_POSITION_STORAGE_KEY = "live-trader.panelPositions.v1";
 const LAYOUT_MODE_STORAGE_KEY = "live-trader.layoutMode.v1";
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "live-trader.sidebarCollapsed.v1";
 const APPEARANCE_STORAGE_KEY = "live-trader.appearance.v1";
-const STOCK_ACCENT_BASELINE_STORAGE_KEY = "live-trader.stockAccentBaseline.v1";
 const NOTIFICATION_ACK_STORAGE_KEY = "live-trader.notifications.ack.v1";
 const LEGACY_THEME_STORAGE_KEY = "live-trader.ui-theme.v1";
 const STRATEGY_SAVED_SEARCHES_KEY = "live-trader.strategySavedSearches.v1";
@@ -762,107 +759,10 @@ function persistUiSettings(partial = {}) {
   return saveUiSettings(payload).catch(() => null);
 }
 
-const accentPalettes = Object.fromEntries(
-  Object.entries(designTokens.accent?.palettes ?? {}).map(([id, palette]) => [
-    id,
-    {
-      ...palette,
-      label: palette.labelKo ?? palette.label ?? id,
-    },
-  ]),
-);
-const fallbackAccentId = designTokens.accent?.default ?? "blue";
-const fallbackAccentSwatch = accentPalettes[fallbackAccentId]?.swatch ?? "#2f80ed";
-const STOCK_CURRENT_ACCENT = "#8fa7c1";
-
-function normalizeHexColor(value, fallback = fallbackAccentSwatch) {
-  const text = String(value || "").trim();
-  const shortMatch = text.match(/^#?([0-9a-f]{3})$/i);
-  if (shortMatch) {
-    return `#${shortMatch[1]
-      .split("")
-      .map((char) => `${char}${char}`)
-      .join("")}`.toLowerCase();
-  }
-  const match = text.match(/^#?([0-9a-f]{6})$/i);
-  return match ? `#${match[1]}`.toLowerCase() : fallback;
-}
-
-function hexToRgb(hex) {
-  const normalized = normalizeHexColor(hex);
-  return {
-    r: parseInt(normalized.slice(1, 3), 16),
-    g: parseInt(normalized.slice(3, 5), 16),
-    b: parseInt(normalized.slice(5, 7), 16),
-  };
-}
-
-function relativeLuminanceChannel(value) {
-  const channel = value / 255;
-  return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-}
-
-function accentContrastText(color) {
-  const { r, g, b } = hexToRgb(color);
-  const luminance =
-    0.2126 * relativeLuminanceChannel(r) +
-    0.7152 * relativeLuminanceChannel(g) +
-    0.0722 * relativeLuminanceChannel(b);
-  return luminance >= 0.45 ? "#0f172a" : "#ffffff";
-}
-
-function accentColorForContrast(accent, customAccent) {
-  if (accent === "custom") return normalizeHexColor(customAccent);
-  return normalizeHexColor(accentPalettes[accent]?.swatch ?? fallbackAccentSwatch, fallbackAccentSwatch);
-}
-
-function customAccentVars(color) {
-  const primary = normalizeHexColor(color);
-  const { r, g, b } = hexToRgb(primary);
-  return {
-    "--custom-accent": primary,
-    "--primary": primary,
-    "--primary-hover": `color-mix(in srgb, ${primary} 70%, #000000)`,
-    "--primary-border": `color-mix(in srgb, ${primary} 76%, #ffffff)`,
-    "--command-primary-background": `color-mix(in srgb, ${primary} 42%, #07111f)`,
-    "--command-primary-hover-background": `color-mix(in srgb, ${primary} 34%, #07111f)`,
-    "--command-primary-border": `color-mix(in srgb, ${primary} 82%, #ffffff)`,
-    "--icon-blue": `color-mix(in srgb, ${primary} 68%, #ffffff)`,
-    "--secondary": `color-mix(in srgb, ${primary} 48%, #55d6be)`,
-    "--primary-gradient": primary,
-    "--progress-gradient": primary,
-    "--focus-primary": `0 0 0 3px rgba(${r}, ${g}, ${b}, 0.2)`,
-  };
-}
-
-const customAccentVarNames = Object.keys(customAccentVars(fallbackAccentSwatch));
-
 const appearanceThemeOptions = [
   { id: "dark", label: "다크", icon: Moon },
   { id: "light", label: "화이트", icon: Sun },
 ];
-
-const defaultAppearance = {
-  theme: "dark",
-  accent: "custom",
-  customAccent: STOCK_CURRENT_ACCENT,
-};
-
-function stockAccentBaselinePending() {
-  try {
-    return window.localStorage.getItem(STOCK_ACCENT_BASELINE_STORAGE_KEY) !== "applied";
-  } catch {
-    return true;
-  }
-}
-
-function markStockAccentBaselineApplied() {
-  try {
-    window.localStorage.setItem(STOCK_ACCENT_BASELINE_STORAGE_KEY, "applied");
-  } catch {
-    // Storage-restricted runtimes still receive the baseline for this session.
-  }
-}
 
 function readStoredMap(key) {
   try {
@@ -927,14 +827,8 @@ function applyLayoutMode(mode) {
   return nextMode;
 }
 
-function normalizeAppearance(appearance = {}) {
-  const legacyAccentSwatch = accentPalettes[appearance.accent]?.swatch ?? fallbackAccentSwatch;
-  const accent = appearance.accent === "custom" || accentPalettes[appearance.accent] ? appearance.accent : defaultAppearance.accent;
-  return {
-    theme: appearance.theme === "light" ? "light" : "dark",
-    accent,
-    customAccent: normalizeHexColor(appearance.customAccent, legacyAccentSwatch),
-  };
+function normalizeAppearance(appearance) {
+  return { theme: appearance?.theme === "light" ? "light" : "dark" };
 }
 
 function settingsBooleanValue(value, fallback = false) {
@@ -947,38 +841,15 @@ function settingsBooleanValue(value, fallback = false) {
   return fallback;
 }
 
-function applyCustomAccent(root, appearance) {
-  if (appearance.accent !== "custom") {
-    customAccentVarNames.forEach((name) => root.style.removeProperty(name));
-    return;
-  }
-  Object.entries(customAccentVars(appearance.customAccent)).forEach(([name, value]) => {
-    root.style.setProperty(name, value);
-  });
-}
-
-function applyAccentContrast(root, appearance) {
-  const contrast = accentContrastText(accentColorForContrast(appearance.accent, appearance.customAccent));
-  root.style.setProperty("--accent-contrast-text", contrast);
-  root.style.setProperty("--command-button-primary-text", contrast);
-}
-
 function readAppearance() {
   try {
     const raw = window.localStorage.getItem(APPEARANCE_STORAGE_KEY);
     const storedAppearance = raw
       ? JSON.parse(raw)
       : { theme: window.localStorage.getItem(LEGACY_THEME_STORAGE_KEY) };
-    if (stockAccentBaselinePending()) {
-      return normalizeAppearance({
-        ...storedAppearance,
-        accent: "custom",
-        customAccent: STOCK_CURRENT_ACCENT,
-      });
-    }
     return normalizeAppearance(storedAppearance);
   } catch {
-    return defaultAppearance;
+    return normalizeAppearance();
   }
 }
 
@@ -987,10 +858,6 @@ function applyAppearance(appearance) {
   try {
     const root = document.documentElement;
     root.dataset.uiTheme = nextAppearance.theme;
-    root.dataset.accent = nextAppearance.accent;
-    applyCustomAccent(root, nextAppearance);
-    applyAccentContrast(root, nextAppearance);
-    applySelectionAccent(root, accentColorForContrast(nextAppearance.accent, nextAppearance.customAccent));
   } catch {
     // Appearance remains in React state if document access is unavailable.
   }
@@ -1019,7 +886,6 @@ function restoreUiSettings(settings = {}) {
   }
   if (settings.layoutMode) applyLayoutMode(settings.layoutMode);
   if (typeof settings.sidebarCollapsed === "boolean") saveSidebarCollapsed(settings.sidebarCollapsed);
-  if (settings.appearance) applyAppearance(settings.appearance);
 }
 
 function normalizeSearchText(value) {
@@ -2142,19 +2008,9 @@ function App() {
           startup.finish("preferences", false, "저장된 화면 설정 응답을 확인하지 못했습니다.");
           return;
         }
-        const applyStockAccentBaseline = stockAccentBaselinePending();
         restoreUiSettings(result.settings);
         const savedAppearance = result.settings.appearance ?? readAppearance();
-        const restoredAppearance = applyAppearance(
-          applyStockAccentBaseline
-            ? { ...savedAppearance, accent: "custom", customAccent: STOCK_CURRENT_ACCENT }
-            : savedAppearance,
-        );
-        if (applyStockAccentBaseline) {
-          persistUiSettings({ appearance: restoredAppearance }).then((saved) => {
-            if (saved) markStockAccentBaselineApplied();
-          });
-        }
+        const restoredAppearance = applyAppearance(savedAppearance);
         setAppearance(restoredAppearance);
         setLayoutMode(readLayoutMode());
         setSidebarCollapsed(readSidebarCollapsed());
@@ -2303,7 +2159,6 @@ function App() {
   function updateAppearance(partial) {
     setAppearance((current) => {
       const next = applyAppearance({ ...current, ...partial });
-      markStockAccentBaselineApplied();
       persistUiSettings({ appearance: next });
       return next;
     });
@@ -5135,9 +4990,7 @@ function AppearanceControlPanel({ appearance, updateAppearance, layoutMode, chan
 
   return (
     <AppearanceSettingsPanel
-      accent={appearance.accent}
       className="appearance-panel"
-      customAccent={appearance.customAccent}
       headerIcon={Palette}
       layoutEditIcon={Unlock}
       layoutEditing={isLayoutEditing}
@@ -5148,8 +5001,6 @@ function AppearanceControlPanel({ appearance, updateAppearance, layoutMode, chan
         label: option.label,
         value: option.id,
       }))}
-      onAccentChange={(accent) => updateAppearance({ accent })}
-      onCustomAccentChange={(customAccent) => updateAppearance({ accent: "custom", customAccent })}
       onLayoutEditingChange={(editing) => changeLayoutMode(editing ? "edit" : "locked")}
       onModeChange={(theme) => updateAppearance({ theme })}
       onResetLayout={resetWorkspaceLayout}

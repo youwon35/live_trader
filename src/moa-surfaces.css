@@ -48,8 +48,8 @@
 :root[data-program="live-trader"] .short-live-workspace h2 { font-size: 20px; }
 :root[data-program="live-trader"] .short-live-workspace h3 { font-size: 16px; }
 :root[data-program="live-trader"] .short-live-candidate.is-selected {
-  border-color: var(--ts-selection-accent, var(--primary));
-  box-shadow: inset 0 0 0 1px var(--ts-selection-accent, var(--primary));
+  border-color: var(--primary);
+  box-shadow: inset 0 0 0 1px var(--primary);
 }
 :root[data-program="live-trader"] .live-monitor {
   --monitor-accent: var(--moa-accent);
