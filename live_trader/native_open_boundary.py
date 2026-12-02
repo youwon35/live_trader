@@ -16,8 +16,8 @@ def _time(value):
     if value.tzinfo is None:raise ValueError("BOUNDARY_TIME_TIMEZONE_REQUIRED")
     return value
 
-def decision_payload(decision,spec,deployment_id):
-    declared = []
+def decision_payload(decision,spec,deployment_id,*, portfolio_timing=None):
+    declared = [] if portfolio_timing is None else [portfolio_timing]
     for container in (spec.parameters, spec.artifact.get("executionPolicy") or {}, spec.artifact.get("portfolioExecutionPolicy") or {}):
         if container.get("executionTiming") is not None:
             declared.append(container["executionTiming"])

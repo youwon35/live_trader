@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from trading_runtime.artifact_governance import DeploymentStore, artifact_reference, stable_sha256
-from trading_runtime.portfolio_runtime import load_portfolio_runtime, portfolio_execution_policy_blocker
+from trading_runtime.portfolio_runtime import load_portfolio_runtime
 from trading_runtime.strategy_runtime_eligibility import require_backtester_qualification
 from trading_runtime.strategy_source_binding import canonical_source_parameters
 from . import paper_candidate_inbox as files
@@ -103,7 +103,8 @@ def _catalog(root):
     for row in rows:
         route_blocker = direct_account_route_blocker(row["members"][0]["brokerId"])
         policy = (row["portfolio"] or {}).get("executionPolicy") or {}
-        model_blocker = portfolio_execution_policy_blocker(policy, consumer="Live Trader")
+        from .native_shared_cash_rebalance import live_shared_cash_execution_blocker
+        model_blocker = live_shared_cash_execution_blocker(policy)
         row["blockReason"] = route_blocker or model_blocker or row["researchBlocker"]
         row["identity"] = {"schemaVersion": SCHEMA,
                            "strategyArtifact": artifact_reference(row["strategy"]),

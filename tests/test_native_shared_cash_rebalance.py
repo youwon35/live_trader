@@ -1,0 +1,296 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import importlib
+from pathlib import Path
+import socket
+import sys
+from tempfile import TemporaryDirectory
+from threading import RLock
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import test_native_spot_quantity as fixture
+from trading_runtime.continuous_runtime import (
+    ClosedBar, OpenBoundary, PortfolioRuntimeEngine, RuntimeStrategySpec, StrategyBarDecision,
+)
+from trading_runtime.portfolio_runtime import required_warmup_bars
+
+
+PACKAGE = fixture.PACKAGE
+controller_module = importlib.import_module(PACKAGE + ".continuous_live")
+rebalance = importlib.import_module(PACKAGE + ".native_shared_cash_rebalance")
+NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
+
+
+def specs(minimum_cash_weight=0, *, fractional=False, timeframe="1d", fee_percent=0, slippage_percent=0):
+    weight = (1 - minimum_cash_weight) / 2
+    policy = {
+        "model": "target-weight-diff-orders", "feePercent": fee_percent, "slippagePercent": slippage_percent,
+        "sharedCash": {"schemaVersion": "shared-cash-rebalance-v1", "schedule": "daily",
+                       "orderTiming": "next-open", "strategyMode": "multi", "baseCurrency": "USDT",
+                       "timeframe": timeframe, "targetVolatility": 0, "minimumCashWeight": minimum_cash_weight,
+                       "weights": {"a": weight, "b": weight}, "positionFractions": {"a": 1, "b": 1}},
+    }
+    return tuple(RuntimeStrategySpec(
+        "two-crypto", "f" * 64, key, key, key * 64, "ma_cross", f"BINANCE:{symbol}", symbol, timeframe,
+        "binance", "binance", target_weight=weight, parameters={} if fractional else {"executionTiming": "next-open"},
+        artifact={"portfolioExecutionPolicy": policy,
+                  **({} if fractional else {"executionSizing": fixture.sizing(symbol=symbol, baseCurrency=asset, minNotional="1")})},
+    ) for key, symbol, asset in (("a", "BTCUSDT", "BTC"), ("b", "ETHUSDT", "ETH")))
+
+
+def candle(spec, boundary, price):
+    start = boundary - timedelta(days=1) if spec.timeframe == "1d" else boundary - timedelta(minutes=1)
+    observed = boundary + timedelta(milliseconds=50)
+    return ClosedBar(
+        spec.instrument_id, spec.symbol, spec.provider, spec.timeframe, start.isoformat(), boundary.isoformat(),
+        price, price, price, price, 100, received_time=observed.isoformat(), source_provider=spec.provider,
+    )
+
+
+def opening(spec, boundary, price):
+    return OpenBoundary(
+        spec.instrument_id, spec.symbol, spec.provider, spec.timeframe, boundary.isoformat(), price,
+        (boundary + timedelta(milliseconds=100)).isoformat(), spec.strategy_instance_id,
+        spec.strategy_instance_id * 64, "BINANCE_WEBSOCKET", True,
+    )
+
+
+def projection(boundary, a, b, cash, **extra):
+    return {
+        "deploymentId": "fixture-deployment", "portfolioHash": "f" * 64, "quoteCurrency": "USDT",
+        "equityScope": "OWNED_DEPLOYMENT_ONLY", "accountKnown": True, "accountFresh": True,
+        "accountFingerprint": "1" * 64, "capitalScopeHash": "2" * 64, "reconciliationRequired": False,
+        "ownedPositions": {"a": a, "b": b}, "ownedCash": cash, "availableCash": cash,
+        "asOf": (boundary + timedelta(milliseconds=300)).isoformat(), **extra,
+    }
+
+
+def proof(plan, status, quantity, proceeds):
+    return {"status": status, "filledQuantity": quantity, "netProceeds": proceeds,
+            "evaluationKey": plan.observation.evidence["a"]["evaluationKey"]}
+
+
+class NativeSharedCashRebalanceTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(socket, "socket", side_effect=AssertionError("transport forbidden")))
+        fake_state = SimpleNamespace(
+            STATE={"strategy_runner": {}}, append_audit=Mock(), snapshot=dict, RUNTIME_MODE_LOCK=RLock(),
+            FUNCTIONAL_TEST_EXECUTION_PURPOSE="FUNCTIONAL_TEST",
+        )
+        self.enterContext(patch.dict(sys.modules, {PACKAGE + ".state": fake_state}))
+        self.enterContext(patch.object(fixture.package, "state", fake_state, create=True))
+        self.clock = SimpleNamespace(now=lambda *args: NOW + timedelta(seconds=1))
+        self.enterContext(patch.object(controller_module, "datetime", self.clock))
+        self.specs = specs()
+        self.make_runtime(self.specs)
+
+    def make_runtime(self, members):
+        controller = controller_module.LiveContinuousController(fixture.APP)
+        controller.profile_id = "crypto"
+        controller.portfolio_id = "two-crypto"
+        controller.deployment_id = "fixture-deployment"
+        controller._configure_native_shared_cash_monitor(members)
+        self.assertIsNotNone(controller._native_shared_cash_monitor, controller._native_shared_cash_issue)
+        self.signals = {}
+
+        def decision(spec, bar, history):
+            return StrategyBarDecision(
+                spec.strategy_instance_id, spec.strategy_id, self.signals[spec.strategy_instance_id],
+                "isolated confirmed signal", bar, self.engine._evaluation_key(spec, bar),
+                {"positionQuantity": 0},
+            )
+
+        self.monitor = controller._native_shared_cash_monitor
+        self.controller = controller
+        self.controller._submit_cycle_intent = Mock(side_effect=AssertionError("unexpected submit"))
+        self.engine = PortfolioRuntimeEngine(
+            members, mode="MONITOR", evaluator=decision, cycle_handler=controller._handle_cycle_locked,
+            open_boundary_handler=controller._handle_native_open_boundary,
+        )
+        for spec in members:
+            count = required_warmup_bars(spec)
+            interval = timedelta(days=1) if spec.timeframe == "1d" else timedelta(minutes=1)
+            history = (candle(spec, NOW - interval * steps, 100) for steps in range(count, 0, -1))
+            self.engine.seed_history(spec.strategy_instance_id, history)
+        self.controller.supervisor = SimpleNamespace(engine=self.engine)
+
+    def synchronized_day(self, instant, signals, first_price, second_price, *, expect_rebalance=True):
+        self.clock.now = lambda *args: instant + timedelta(seconds=1)
+        self.signals = dict(zip(("a", "b"), signals))
+        first, second = self.engine.specs
+        self.engine.ingest_closed_bar(candle(first, instant, first_price))
+        pending = self.engine.ingest_open_boundary(opening(first, instant, first_price))["sharedCashRebalance"]
+        self.assertEqual(("WAITING_SYNCHRONIZED_OPEN", 1), (pending["status"], pending["observedMembers"]))
+        self.engine.ingest_closed_bar(candle(second, instant, second_price))
+        result = self.engine.ingest_open_boundary(opening(second, instant, second_price))
+        self.assertFalse(result["orderAuthorityGranted"])
+        self.assertFalse(result["sharedCashRebalance"]["orderAuthorityGranted"])
+        expected = "SYNCHRONIZED_OBSERVATION" if expect_rebalance else "SYNCHRONIZED_NO_REBALANCE"
+        self.assertEqual(expected, result["sharedCashRebalance"]["status"])
+        return self.monitor.latest_observation
+
+    def test_native_cycle_consumes_hold_at_next_daily_open(self):
+        initial = self.synchronized_day(NOW, ("BUY", "BUY"), 100, 100)
+        before = projection(NOW, "0", "0", "1000")
+        first_plan = initial.plan(before, now=self.clock.now())
+        self.assertEqual(first_plan.reductions, {})
+        first_buys = first_plan.increases(before, terminal_reductions={}, now=self.clock.now())
+        self.assertEqual({k: Decimal(v["quantity"]) for k, v in first_buys.items()}, {"a": 5, "b": 5})
+
+        next_day = NOW + timedelta(days=1)
+        daily = self.synchronized_day(next_day, ("HOLD", "HOLD"), 200, 100)
+        before = projection(next_day, "5", "5", "0")
+        plan = daily.plan(before, now=self.clock.now())
+        self.assertEqual((daily.reason, plan.equity, plan.targets), ("daily", 1500, {"a": 750, "b": 750}))
+        self.assertEqual(Decimal(plan.reductions["a"]["quantity"]), Decimal("1.25"))
+        after = projection(next_day, "3.75", "5", "250")
+        buy = plan.increases(after, terminal_reductions={"a": proof(plan, "FILLED", "1.25", "250")}, now=self.clock.now())
+        self.assertEqual(Decimal(buy["b"]["quantity"]), Decimal("2.5"))
+        self.assertEqual(Decimal("5") + Decimal(buy["b"]["quantity"]), Decimal("7.5"))
+        self.controller._submit_cycle_intent.assert_not_called()
+
+    def test_partial_terminal_sale_caps_buys_by_confirmed_cash(self):
+        self.synchronized_day(NOW, ("BUY", "BUY"), 100, 100)
+        next_day = NOW + timedelta(days=1)
+        daily = self.synchronized_day(next_day, ("HOLD", "HOLD"), 200, 100)
+        before = projection(next_day, "5", "5", "0")
+        plan = daily.plan(before, now=self.clock.now())
+        after = projection(next_day, "4.5", "5", "100")
+        buy = plan.increases(after, terminal_reductions={"a": proof(plan, "CANCELED", "0.5", "100")}, now=self.clock.now())
+        self.assertEqual({"b"}, set(buy))
+        self.assertEqual(Decimal(buy["b"]["quantity"]), Decimal("1"))
+        for terminal in ({}, {"a": proof(plan, "PARTIALLY_FILLED", "0.5", "100")}, {"a": proof(plan, "FILLED", "0.5", "100")},
+                         {"a": {**proof(plan, "CANCELED", "0.5", "100"), "evaluationKey": "other"}}):
+            with self.subTest(terminal=terminal), self.assertRaises(ValueError):
+                plan.increases(after, terminal_reductions=terminal, now=self.clock.now())
+        with self.assertRaisesRegex(ValueError, "정산액"):
+            plan.increases({**after, "ownedCash": "200", "availableCash": "200"},
+                           terminal_reductions={"a": proof(plan, "CANCELED", "0.5", "100")}, now=self.clock.now())
+        with self.assertRaisesRegex(ValueError, "대조"):
+            plan.increases({**after, "reconciliationRequired": True},
+                           terminal_reductions={"a": proof(plan, "CANCELED", "0.5", "100")}, now=self.clock.now())
+        with self.assertRaisesRegex(ValueError, "관측 시각"):
+            plan.increases(after, terminal_reductions={"a": proof(plan, "CANCELED", "0.5", "100")},
+                           now=next_day + timedelta(seconds=31))
+
+    def test_buy_hold_stays_cash_and_sell_buy_respects_minimum_reserve(self):
+        self.make_runtime(specs(0.2))
+        first = self.synchronized_day(NOW, ("BUY", "HOLD"), 100, 100)
+        before = projection(NOW, "0", "0", "1000")
+        plan = first.plan(before, now=self.clock.now())
+        self.assertEqual(plan.targets, {"a": 400.0, "b": 0.0})
+        buys = plan.increases(before, terminal_reductions={}, now=self.clock.now())
+        self.assertEqual(set(buys), {"a"})
+        self.assertEqual(Decimal(buys["a"]["quantity"]), Decimal("4"))
+        next_day = NOW + timedelta(days=1)
+        rotated = self.synchronized_day(next_day, ("SELL", "BUY"), 100, 100)
+        before = projection(next_day, "8", "0", "200")
+        plan = rotated.plan(before, now=self.clock.now())
+        self.assertEqual(plan.targets, {"a": 0.0, "b": 400.0})
+        after = projection(next_day, "7", "0", "300")
+        buys = plan.increases(after, terminal_reductions={"a": proof(plan, "CANCELED", "1", "100")}, now=self.clock.now())
+        self.assertEqual(Decimal(buys["b"]["totalSpend"]), Decimal("100"))
+
+    def test_stale_or_mismatched_open_and_live_route_cannot_submit(self):
+        self.signals = {"a": "BUY", "b": "BUY"}
+        first, second = self.engine.specs
+        self.engine.ingest_closed_bar(candle(first, NOW, 100))
+        pending = self.controller._handle_native_open_boundary(opening(first, NOW, 100))
+        self.assertEqual(pending["sharedCashRebalance"]["status"], "WAITING_SYNCHRONIZED_OPEN")
+        self.engine.ingest_closed_bar(candle(second, NOW, 100))
+        self.clock.now = lambda *args: NOW + timedelta(seconds=31)
+        stale = self.controller._handle_native_open_boundary(opening(second, NOW, 100))
+        self.assertEqual(stale["sharedCashRebalance"]["status"], "UNVERIFIED_OPEN")
+        self.assertIsNone(self.monitor.latest_observation)
+        self.controller.mode = "SMALL_LIVE"
+        denied = self.controller._handle_native_open_boundary(opening(first, NOW, 100))
+        self.assertEqual(denied["action"], "SHARED_CASH_DISPATCH_BLOCKED")
+        self.assertFalse(self.controller._spec_mode_allowed(first, "SMALL_LIVE"))
+        self.controller._submit_cycle_intent.assert_not_called()
+
+    def test_same_symbol_and_wrong_quote_are_rejected_before_monitoring(self):
+        first, second = self.specs
+        with self.assertRaisesRegex(ValueError, "서로 다른 종목"):
+            rebalance.NativeSharedCashMonitor((first, replace(second, symbol=first.symbol)), "fixture-deployment")
+        wrong = {**second.artifact, "executionSizing": fixture.sizing(symbol="ETHUSDC", quoteCurrency="USDC")}
+        with self.assertRaisesRegex(ValueError, "동일 결제 통화"):
+            rebalance.NativeSharedCashMonitor((first, replace(second, symbol="ETHUSDC", instrument_id="BINANCE:ETHUSDC", artifact=wrong)),
+                                              "fixture-deployment")
+        with self.assertRaisesRegex(ValueError, "봉 주기"):
+            rebalance.NativeSharedCashMonitor(tuple(replace(spec, timeframe="1m") for spec in self.specs),
+                                              "fixture-deployment")
+
+    def test_exported_fractional_shape_uses_sealed_policy_and_distinct_model(self):
+        self.make_runtime(specs(fractional=True, fee_percent=0.1, slippage_percent=0.2))
+        opening = self.synchronized_day(NOW, ("BUY", "BUY"), 100, 100)
+        before = projection(NOW, "0", "0", "1000")
+        plan = opening.plan(before, now=self.clock.now())
+        buys = plan.increases(before, terminal_reductions={}, now=self.clock.now())
+        self.assertEqual("FRACTIONAL_RESEARCH_PROJECTION", self.monitor.status["quantityModel"])
+        for model in buys.values():
+            self.assertEqual("FRACTIONAL_RESEARCH_PROJECTION", model["quantityModel"])
+            self.assertAlmostEqual(float(model["quantity"]), 500 / 1.001 / 100.2)
+            self.assertLessEqual(Decimal(model["totalSpend"]), Decimal(500))
+            self.assertFalse(model["orderAuthorityGranted"])
+        self.controller._submit_cycle_intent.assert_not_called()
+
+    def test_repeated_signal_in_same_utc_day_does_not_repeat_rebalance(self):
+        self.make_runtime(specs(fractional=True, timeframe="1m"))
+        first = self.synchronized_day(NOW, ("BUY", "HOLD"), 100, 100)
+        unchanged = self.synchronized_day(NOW + timedelta(minutes=1), ("BUY", "HOLD"), 101, 99,
+                                          expect_rebalance=False)
+        self.assertIs(first, unchanged)
+        revised = self.synchronized_day(NOW + timedelta(minutes=2), ("HOLD", "BUY"), 102, 98)
+        self.assertEqual(revised.desired, {"a": True, "b": True})
+
+    def test_early_native_open_is_buffered_until_its_own_predecessor(self):
+        first, second = self.engine.specs
+        self.signals = {"a": "BUY", "b": "BUY"}
+        early = self.controller._handle_native_open_boundary(opening(first, NOW, 100))
+        self.assertEqual(early["sharedCashRebalance"]["status"], "WAITING_VERIFIED_PREDECESSOR")
+        self.engine.ingest_closed_bar(candle(second, NOW, 100))
+        second_open = self.engine.ingest_open_boundary(opening(second, NOW, 100))
+        self.assertEqual(second_open["sharedCashRebalance"]["status"], "WAITING_VERIFIED_PREDECESSOR")
+        self.assertIsNone(self.monitor.latest_observation)
+        self.engine.ingest_closed_bar(candle(first, NOW, 100))
+        self.assertEqual(self.monitor.status["status"], "SYNCHRONIZED_OBSERVATION")
+        self.assertEqual(self.monitor.status["targetSymbols"], {"a": "BTCUSDT", "b": "ETHUSDT"})
+        self.controller._submit_cycle_intent.assert_not_called()
+
+    def test_unbound_monitor_start_configures_read_only_shared_cash_without_deployment(self):
+        members = specs(fractional=True)
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / "sealed_portfolio.json"
+        source.touch()
+        loaded = SimpleNamespace(
+            path=source, specs=members, portfolio_id=members[0].portfolio_id, portfolio_hash=members[0].portfolio_hash,
+            payload={"executionPolicy": members[0].artifact["portfolioExecutionPolicy"]},
+        )
+        manager = controller_module.LiveContinuousRuntimeManager(root, scope_resolver=lambda **scope: None)
+        observer = manager.controllers["crypto"]
+        supervisor = Mock()
+        supervisor.snapshot.return_value = {"phase": "RUNNING", "running": True}
+        self.enterContext(patch.object(observer, "_select_runtime_portfolio", return_value={"source_path": str(source)}))
+        self.enterContext(patch.object(observer, "_loaded_portfolio_lineage_blocker", return_value=""))
+        self.enterContext(patch.object(observer, "_matches_profile", return_value=True))
+        self.enterContext(patch.object(observer, "_dispatch_status", return_value={"reconciliationRequired": False}))
+        self.enterContext(patch.object(observer, "_ensure_native_runtime", side_effect=AssertionError("private native read")))
+        self.enterContext(patch.object(controller_module, "load_portfolio_runtime_path", return_value=loaded))
+        self.enterContext(patch.object(controller_module, "feeds_for_specs", return_value=[]))
+        self.enterContext(patch.object(controller_module, "ContinuousRuntimeSupervisor", return_value=supervisor))
+        self.enterContext(patch(PACKAGE + ".live_stock_profile_history.seed_profile_history", return_value=0))
+        opened = manager.start("crypto", "MONITOR")
+        self.assertTrue(opened["ok"], opened)
+        self.assertEqual(opened["runtime"]["deploymentId"], "")
+        self.assertEqual(opened["runtime"]["portfolioId"], members[0].portfolio_id)
+        self.assertEqual(opened["runtime"]["sharedCashRebalance"],
+                         {"status": "WAITING_SYNCHRONIZED_OPEN", "orderAuthorityGranted": False})
+        self.assertFalse(manager._writer_leases)
+        supervisor.start.assert_called_once_with()
+
+
+if __name__ == "__main__":
+    unittest.main()

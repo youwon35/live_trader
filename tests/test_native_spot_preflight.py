@@ -109,12 +109,18 @@ class NativePreflightTests(unittest.TestCase):
             native = MagicMock()
             native.deployment_id = "requested-deployment"
             engine = MagicMock()
+            engine.native_initialization = None
             engine.transition_mode.return_value = None
             engine.seed_history.return_value = 0
             supervisor = MagicMock()
             supervisor.snapshot.return_value = {"phase": "RUNNING", "running": True}
             feed = MagicMock()
             feed.provider_id = source.provider
+            # This fixture is a leaf, so feed traversal must not synthesize
+            # nested wrapper mocks through dynamic attributes.
+            feed._feed = None
+            feed.feeds = None
+            feed.subscriptions = ()
             feed.warmup.return_value = []
             with (
                 patch.object(controller, "_dispatch_status", return_value={"reconciliationRequired": False}),
@@ -408,6 +414,7 @@ class NativePreflightTests(unittest.TestCase):
         for selected in (s,other):
             contexts[selected.strategy_instance_id]={"deploymentId":"deployment","sourceArtifactHash":SHA,"portfolioHash":PH,"strategyInstanceId":selected.strategy_instance_id,"quoteCurrency":"USDT","equityScope":"OWNED_DEPLOYMENT_ONLY","deploymentEquity":"1000","availableCash":"1000","accountKnown":True,"accountFresh":True,"asOf":observed_receipt["asOf"],"actualFeeRate":observed_receipt["feeRate"],"notionalReferencePrice":observed_receipt["marketReference"]["price"],"currentQuantityContract":observed_receipt["currentQuantityContract"],"nativeMarketObservation":observed_receipt,"ownedPositions":{"member":"0","member2":"0"},"accountFingerprint":"a"*64,"capitalScopeHash":"b"*64}
         fake=types.ModuleType(P+".state");fake.STATE={"strategy_runner":{},"risk_settings":{"strategy_capital_limit_krw":1000},"dry_run":True};fake.append_audit=Mock();fake.asset_from_symbol=lambda symbol,**route:"CRYPTO";fake.FUNCTIONAL_TEST_EXECUTION_PURPOSE="FUNCTIONAL_TEST"
+        fake.safe_float = lambda value, default=0: float(value) if value is not None else default
         with patch.dict(sys.modules,{P+".state":fake}),patch.object(package,"state",fake,create=True):
             module=importlib.import_module(P+".continuous_live");controller=module.LiveContinuousController(self.root);controller.mode="SMALL_LIVE";controller.profile_id="crypto";controller.deployment_id="deployment";controller.portfolio_id="portfolio";controller.strategy_ids=(s.strategy_id,);controller.allowed_symbols=(s.symbol,);controller.supervisor=types.SimpleNamespace(engine=types.SimpleNamespace(specs=(s,other)));controller.native_context_provider=lambda selected,*args:contexts[selected.strategy_instance_id]
             controller._dispatcher=Mock(return_value=contextlib.nullcontext());captured=[]
@@ -453,6 +460,7 @@ class NativePreflightTests(unittest.TestCase):
         s=spec();d,a,scope=deployment(s);reader=Reader(s);runtime=runtime_module.NativeSpotRuntime(self.root,"deployment",(s,),reader=reader,roots=[],deployment_reader=lambda *args:d,dispatch_reader=lambda:[])
         runtime.initialize_at_reviewed_manual_start()
         fake=types.ModuleType(P+".state");fake.STATE={"strategy_runner":{},"risk_settings":{"strategy_capital_limit_krw":1000},"dry_run":True};fake.append_audit=Mock();fake.asset_from_symbol=lambda symbol,**route:"CRYPTO";fake.FUNCTIONAL_TEST_EXECUTION_PURPOSE="FUNCTIONAL_TEST"
+        fake.safe_float = lambda value, default=0: float(value) if value is not None else default
         with patch.dict(sys.modules,{P+".state":fake}),patch.object(package,"state",fake,create=True):
             module=importlib.import_module(P+".continuous_live");controller=module.LiveContinuousController(self.root);controller.mode="SMALL_LIVE";controller.profile_id="crypto";controller.deployment_id="deployment";controller.requested_strategy_id=s.strategy_id;controller.strategy_ids=(s.strategy_id,);controller.allowed_symbols=(s.symbol,);controller.supervisor=types.SimpleNamespace(engine=types.SimpleNamespace(specs=(s,)));controller.native_context_provider=runtime.context
             controller._dispatcher=Mock(return_value=contextlib.nullcontext());captured=[]

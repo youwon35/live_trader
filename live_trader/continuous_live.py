@@ -26,10 +26,13 @@ from trading_runtime import (
     load_portfolio_runtime_path,
     required_warmup_bars,
 )
-from trading_runtime.portfolio_runtime import portfolio_execution_policy_blocker
-
 from .order_management import OrderIntent
 from .continuous_dispatch import ContinuousDispatcher
+from .native_shared_cash_rebalance import (
+    NativeSharedCashMonitor,
+    is_shared_cash_portfolio,
+    live_shared_cash_execution_blocker,
+)
 from .portfolio_execution import (
     LIVE_PORTFOLIO_PLAN_SCHEMA,
     ExecutionSyncReport,
@@ -71,6 +74,8 @@ class LiveContinuousController:
         self.native_context_provider = None
         self._native_boundary_receipt = None
         self._native_runtime = None
+        self._native_shared_cash_monitor = None
+        self._native_shared_cash_issue = ""
         self._native_kis_marks = {}
         self.runtime_scope = None
         self._prepared_native_context = None
@@ -384,9 +389,7 @@ class LiveContinuousController:
                 else:
                     loaded = load_portfolio_runtime_path(source_path)
                 if normalized_mode != "MONITOR":
-                    policy_blocker = portfolio_execution_policy_blocker(
-                        loaded.payload.get("executionPolicy") or {}, consumer="Live Trader"
-                    )
+                    policy_blocker = live_shared_cash_execution_blocker(loaded.payload.get("executionPolicy") or {})
                     if policy_blocker:
                         return {"ok": False, "reason": policy_blocker, "snapshot": state.snapshot()}
                 if requested_portfolio and loaded.portfolio_id != requested_portfolio:
@@ -629,6 +632,7 @@ class LiveContinuousController:
             self.portfolio_path = source_path
             self.deployment_id = requested_deployment
             self.portfolio_id = runtime_id if loaded is not None else ""
+            self._configure_native_shared_cash_monitor(specs)
             self.requested_strategy_id = requested_strategy or (
                 specs[0].strategy_id if len(specs) == 1 else ""
             )
@@ -814,6 +818,11 @@ class LiveContinuousController:
             "startedAt": "", "stoppedAt": "", "lastHeartbeat": "", "lastDataAt": "", "lastError": "",
             "reconnectCount": 0, "feedErrors": {}, "feeds": [], "engine": {},
         }
+        shared_cash = None
+        if self._native_shared_cash_monitor is not None:
+            shared_cash = dict(self._native_shared_cash_monitor.status)
+        elif self._native_shared_cash_issue:
+            shared_cash = {"status": "BLOCKED", "reason": self._native_shared_cash_issue, "orderAuthorityGranted": False}
         return {
             **base,
             "profileId": self.profile_id,
@@ -827,6 +836,7 @@ class LiveContinuousController:
             "strategyIds": list(self.strategy_ids),
             "allowedSymbols": list(self.allowed_symbols),
             "executionPurpose": self.execution_purpose,
+            **({"sharedCashRebalance": shared_cash} if shared_cash is not None else {}),
             "promotionEligible": (
                 False
                 if self.execution_purpose == "FUNCTIONAL_TEST"
@@ -1718,9 +1728,10 @@ class LiveContinuousController:
     def _spec_mode_allowed(spec: Any, mode: str, deployment_id: str = "") -> bool:
         if mode == "MONITOR":
             return True
-        from trading_runtime.portfolio_runtime import portfolio_execution_policy_blocker
+        from .native_shared_cash_rebalance import live_shared_cash_execution_blocker
+
         artifact = spec.artifact if isinstance(spec.artifact, dict) else {}
-        if portfolio_execution_policy_blocker(artifact.get("portfolioExecutionPolicy") or {}, consumer="Live Trader"):
+        if live_shared_cash_execution_blocker(artifact.get("portfolioExecutionPolicy") or {}):
             return False
         market_type = str(
             artifact.get("market_type")
@@ -2026,9 +2037,11 @@ class LiveContinuousController:
         return result
 
     def _handle_cycle_locked(self, cycle: Any) -> dict[str, Any]:
+        specs = tuple(self.supervisor.engine.specs) if self.supervisor else ()
+        if is_shared_cash_portfolio(specs):
+            return self._observe_shared_cash_cycle(cycle, specs)
         from . import state
 
-        specs = tuple(self.supervisor.engine.specs) if self.supervisor else ()
         if self._native_specs(specs) and self.mode != "MONITOR":
             if self._native_boundary_receipt is None:
                 return self._stage_native_cycle(cycle, specs)
@@ -3067,6 +3080,44 @@ class LiveContinuousController:
             self._native_boundary_queue = NativeBoundaryQueue(self.runtime_data_root / "native_next_open_intents.sqlite3")
         return self._native_boundary_queue
 
+    def _configure_native_shared_cash_monitor(self, specs):
+        self._native_shared_cash_issue = ""
+        self._native_shared_cash_monitor = None
+        if self.mode != "MONITOR" or not is_shared_cash_portfolio(specs):
+            return
+        try:
+            if any(self._market_type(spec) != "spot" or self._artifact_short_requested(spec) for spec in specs):
+                raise ValueError("공유 현금 감시는 현물 Long 전용 전략에 한해 지원합니다.")
+            self._native_shared_cash_monitor = NativeSharedCashMonitor(specs, self.deployment_id)
+        except (KeyError, TypeError, ValueError) as error:
+            self._native_shared_cash_issue = str(error)
+
+    def _observe_shared_cash_cycle(self, cycle, specs):
+        if self.mode != "MONITOR":
+            policy = next(spec.artifact["portfolioExecutionPolicy"] for spec in specs
+                          if is_shared_cash_portfolio((spec,)))
+            blocker = live_shared_cash_execution_blocker(policy)
+            return {"mode": self.mode, "profileId": self.profile_id, "results": [
+                self._portfolio_result(decision, action="BLOCKED", ok=False, reason=blocker)
+                for decision in cycle.decisions
+            ]}
+        result = self._handle_portfolio_cycle_locked(cycle, specs)
+        monitor = self._native_shared_cash_monitor
+        if monitor is None:
+            return result
+        now = datetime.now(timezone.utc)
+        for row, decision in zip(result["results"], cycle.decisions):
+            try:
+                instance = decision.strategy_instance_id
+                spec = monitor.members.get(instance)
+                if spec is None or len(self.supervisor.engine.histories.get(instance, ())) < required_warmup_bars(spec):
+                    raise ValueError("공유 현금 감시에 전략 준비용 확정봉이 더 필요합니다.")
+                row["sharedCashRebalance"] = monitor.stage(decision, now=now)
+            except (KeyError, TypeError, ValueError) as error:
+                row["sharedCashRebalance"] = "UNVERIFIED_CLOSE"
+                row["sharedCashReason"] = str(error)
+        return result
+
     def _stage_native_cycle(self, cycle, specs):
         from . import state
         results = []
@@ -3142,7 +3193,6 @@ class LiveContinuousController:
 
     def _handle_native_open_boundary(self, boundary):
         from types import SimpleNamespace
-        from . import state
         if (self.supervisor is not None and boundary.provider == boundary.source_provider == "kis"
             and boundary.attestation == "KIS_WEBSOCKET" and boundary.promotion_eligible and not boundary.recovery_only
             and any(s.instrument_id == boundary.instrument_id and s.symbol == boundary.symbol for s in self.supervisor.engine.specs)):
@@ -3154,9 +3204,21 @@ class LiveContinuousController:
             previous = self._native_kis_marks.get(key)
             if previous is None or datetime.fromisoformat(mark["observedAt"].replace("Z", "+00:00")) >= datetime.fromisoformat(previous["observedAt"].replace("Z", "+00:00")):
                 self._native_kis_marks[key] = mark
-        if self.mode == "MONITOR" or self.supervisor is None:
+        if self.supervisor is None:
             return {"ok": True, "action": "MONITOR", "orderAuthorityGranted": False}
         specs = tuple(self.supervisor.engine.specs)
+        if is_shared_cash_portfolio(specs):
+            monitor = self._native_shared_cash_monitor
+            if self.mode == "MONITOR" and monitor is not None:
+                try:
+                    observed = monitor.observe(boundary, now=datetime.now(timezone.utc))
+                except (KeyError, TypeError, ValueError) as error:
+                    observed = {"status": "UNVERIFIED_OPEN", "reason": str(error), "orderAuthorityGranted": False}
+                return {"ok": True, "action": "SHARED_CASH_OBSERVATION", "sharedCashRebalance": observed,
+                        "orderAuthorityGranted": False}
+            return {"ok": True, "action": "SHARED_CASH_DISPATCH_BLOCKED", "orderAuthorityGranted": False}
+        if self.mode == "MONITOR":
+            return {"ok": True, "action": "MONITOR", "orderAuthorityGranted": False}
         if not self._native_specs(specs):
             return {"ok": True, "action": "LEGACY_BOUNDARY_NOT_CONSUMED"}
         def prepare(payload, spec, exact):

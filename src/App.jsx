@@ -2073,6 +2073,9 @@ function App() {
   async function runRuntimeStart(profileId, mode, selectionContext = deploymentContext, batchContext = null) {
     const args = [profileId, mode, selectionContext.portfolioId, selectionContext.id, selectionContext.strategyId];
     const brokerId = String(selectionContext.brokerId || "").toLowerCase();
+    if (profileId === "crypto" && mode === "MONITOR" && args.slice(2).every((value) => value === "") && !batchContext) {
+      return runAction(() => startContinuousRuntime(...args));
+    }
     if (profileId === "crypto") {
       try {
         return await prepareMarketGapsForStart({ profile_id: profileId, mode,
@@ -5538,6 +5541,36 @@ function UnattendedSoakReportCard({ report }) {
   );
 }
 
+function RuntimeSharedCashStatus({ observation }) {
+  if (observation?.orderAuthorityGranted !== false) return null;
+  const labels = {
+    WAITING_SYNCHRONIZED_OPEN: "구성 종목의 같은 시가를 기다리는 중",
+    WAITING_VERIFIED_PREDECESSOR: "직전 확정봉 평가 대기",
+    SYNCHRONIZED_OBSERVATION: "동기화 시가 확인",
+    SYNCHRONIZED_NO_REBALANCE: "동기화 시가 확인 · 목표 상태 유지",
+    UNVERIFIED_OPEN: "시가 확인 보류",
+    ALREADY_OBSERVED: "이미 확인한 시가",
+    BLOCKED: "감시 준비 확인 필요",
+  };
+  const targets = Object.entries(observation.targetWeights || {})
+    .filter(([id, weight]) => observation.targetSymbols?.[id] && Number.isFinite(weight));
+  return (
+    <div className="runtime-shared-cash" aria-label="공유 현금 재조정 감시">
+      <span>{labels[observation.status] || "재조정 상태 확인 중"} · 읽기 전용</span>
+      {observation.opening && <small><time dateTime={observation.opening}>{observation.opening}</time></small>}
+      {observation.status === "BLOCKED" && observation.reason && <small>{observation.reason}</small>}
+      {targets.length > 0 && (
+        <details>
+          <summary>관측 시점의 목표 비중</summary>
+          <ul>{targets.map(([id, weight]) => (
+            <li key={id}>{observation.targetSymbols[id]} · {weight.toLocaleString("ko-KR", { style: "percent", maximumFractionDigits: 2 })}</li>
+          ))}</ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function AutomationLauncherPanel({
   reviewSnapshot = {},
   className = "",
@@ -5695,6 +5728,7 @@ function AutomationLauncherPanel({
             <div className="runtime-deployment-binding" key={row.runtimeId || row.deploymentId || row.profileId}>
               <strong>{row.brokerId || row.profileId} · {row.portfolioId || row.requestedStrategyId || "관찰"}</strong>
               <StatusPill tone={row.phase === "DEGRADED" ? "warning" : "success"}>{liveRuntimeModeLabel(row.mode)} · {row.phase}</StatusPill>
+              <RuntimeSharedCashStatus observation={row.sharedCashRebalance} />
               <button className="ts-action-button" type="button"
                 onClick={() => onRuntimeStop(row.profileId, row.runtimeId || "", row.deploymentId || "", row.brokerId || "")}>
                 <CircleStop size={16} /><span>이 실행 중지</span>
@@ -5736,6 +5770,13 @@ function AutomationLauncherPanel({
         variant="cards"
         value={assetTab}
       />
+      {activeProfile.id === "crypto" && executionAvailability?.monitorSupported === true
+        && !accountRuntimes.some((row) => row.profileId === "crypto") && (
+          <button className="ts-action-button" type="button"
+            onClick={() => onRuntimeStart("crypto", "MONITOR", { portfolioId: "", id: "", strategyId: "" })}>
+            <Power size={16} /><span>최근 적격 코인 포트폴리오 관찰</span>
+          </button>
+      )}
       <div
         {...semanticSurfaceProps(
           runtimeRunning ? "success" : activeProfile.ready ? "info" : "danger",
