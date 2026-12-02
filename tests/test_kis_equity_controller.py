@@ -1,5 +1,6 @@
 from copy import deepcopy
 import contextlib
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
@@ -12,6 +13,7 @@ from live_trader.continuous_live import LiveContinuousController
 from live_trader.native_order_ticket import validate_native_ticket
 from trading_runtime import OpenBoundary, ClosedBar
 from trading_runtime.realtime_feeds import KisWebSocketClosedBarFeed
+from trading_runtime.stock_session_profile import profile_for_spec, profile_hash
 import test_kis_equity_operational as fixtures
 
 
@@ -71,7 +73,6 @@ class KisEquityControllerTest(unittest.TestCase):
             with self.subTest(change=change):
                 feed.demo = change == "demo"
                 feed._websocket_owner_active = change != "no-owner"
-                from dataclasses import replace
                 if change == "old-provider-window":
                     feed._active = {("member", selected.timeframe): replace(bar, start_time=(fixtures.NOW - timedelta(minutes=5)).isoformat(), end_time=fixtures.NOW.isoformat())}
                 elif change == "rest-warmup":
@@ -83,12 +84,35 @@ class KisEquityControllerTest(unittest.TestCase):
 
     def test_monitor_observed_exact_boundary_can_mark_a_held_member_without_trading(self):
         selected, contract, context = fixtures.fixture()
-        controller = LiveContinuousController(self.root)
-        controller.supervisor = SimpleNamespace(feeds=(), engine=SimpleNamespace(specs=(selected,)))
         opening = OpenBoundary(selected.instrument_id, selected.symbol, "kis", selected.timeframe,
                                fixtures.NOW.isoformat(), 101, fixtures.NOW.isoformat(), "exact-source", "a" * 64, "KIS_WEBSOCKET", True)
-        self.assertEqual("MONITOR", controller._handle_native_open_boundary(opening)["action"])
-        self.assertEqual("101", controller._native_equity_mark(selected)["price"])
+        profile = profile_for_spec(selected)
+        tagged = replace(opening, session_profile_hash=profile_hash(profile), source_venue=profile["venue"])
+        explicit = SimpleNamespace(**{**vars(selected), "parameters": {**selected.parameters, "stockSessionProfile": profile}})
+        for spec in (selected, explicit):
+            for event in (opening, tagged):
+                with self.subTest(explicit=bool(spec.parameters.get("stockSessionProfile")), tagged=bool(event.session_profile_hash)):
+                    controller = LiveContinuousController(self.root)
+                    controller.supervisor = SimpleNamespace(feeds=(), engine=SimpleNamespace(specs=(spec,)))
+                    result = controller._handle_native_open_boundary(event)
+                    self.assertEqual("MONITOR", result["action"])
+                    self.assertFalse(result["orderAuthorityGranted"])
+                    self.assertEqual("101", controller._native_equity_mark(spec)["price"])
+
+    def test_opening_mark_rejects_other_profile_venue_phase_and_timeframe(self):
+        selected, _, _ = fixtures.fixture()
+        controller = LiveContinuousController(self.root)
+        controller.supervisor = SimpleNamespace(feeds=(), engine=SimpleNamespace(specs=(selected,)))
+        profile = profile_for_spec(selected)
+        opening = OpenBoundary(selected.instrument_id, selected.symbol, "kis", selected.timeframe,
+                               fixtures.NOW.isoformat(), 101, fixtures.NOW.isoformat(), "exact-source", "a" * 64,
+                               "KIS_WEBSOCKET", True, session_profile_hash=profile_hash(profile), source_venue=profile["venue"])
+        for change in ({"session_profile_hash": "f" * 64}, {"source_venue": "TOSS_US"},
+                       {"session": "after"}, {"timeframe": "1m"}):
+            with self.subTest(change=change):
+                controller._handle_native_open_boundary(replace(opening, **change))
+                with self.assertRaisesRegex(ValueError, "FRESH_MARK_REQUIRED"):
+                    controller._native_equity_mark(selected)
 
     def test_all_kis_venues_closed_signal_real_next_open_quantity_limit_ticket_without_order(self):
         for exchange in fixtures.service.VENUES:

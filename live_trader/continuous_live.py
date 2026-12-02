@@ -3339,16 +3339,22 @@ class LiveContinuousController:
             return 0.0  # live_quantity will block the missing exact owned scope
         return float(Decimal(str((context.get("ownedPositions") or {}).get(spec.strategy_instance_id, 0))))
 
+    @staticmethod
+    def _native_equity_mark_key(spec):
+        from trading_runtime.stock_session_profile import profile_for_spec, profile_hash
+
+        profile = profile_for_spec(spec)
+        return spec.instrument_id, spec.symbol, spec.timeframe, profile_hash(profile)
+
     def _native_equity_mark(self, spec):
         """Use fresh observed WS prints; REST/warmup histories cannot attest a mark."""
         from trading_runtime.realtime_feeds import KisWebSocketClosedBarFeed, CompositeClosedBarFeed
+        from trading_runtime.stock_session_profile import bar_matches_profile
         from .native_spot_quantity import decimal_value
 
         current = datetime.now(timezone.utc)
         candidates = []
-        from trading_runtime.stock_session_profile import profile_for_spec, profile_hash, bar_matches_profile
-        selected_hash = profile_hash(profile_for_spec(spec)) if (spec.parameters or {}).get("stockSessionProfile") is not None else None
-        cached = self._native_kis_marks.get((spec.instrument_id, spec.symbol, selected_hash))
+        cached = self._native_kis_marks.get(self._native_equity_mark_key(spec))
         if cached is not None:
             observed = datetime.fromisoformat(cached["observedAt"].replace("Z", "+00:00"))
             started = datetime.fromisoformat(cached["providerWindowStart"].replace("Z", "+00:00"))
@@ -3383,17 +3389,23 @@ class LiveContinuousController:
 
     def _handle_native_open_boundary(self, boundary):
         from types import SimpleNamespace
+        from trading_runtime.stock_session_profile import bar_matches_profile
+
         if (self.supervisor is not None and boundary.provider == boundary.source_provider == "kis"
-            and boundary.attestation == "KIS_WEBSOCKET" and boundary.promotion_eligible and not boundary.recovery_only
-            and any(s.instrument_id == boundary.instrument_id and s.symbol == boundary.symbol for s in self.supervisor.engine.specs)):
+            and boundary.attestation == "KIS_WEBSOCKET" and boundary.promotion_eligible and not boundary.recovery_only):
             mark = {"provider": "kis", "symbol": boundary.symbol, "attestation": "KIS_WEBSOCKET",
                     "observedAt": boundary.observed_time, "providerWindowStart": boundary.start_time, "price": str(boundary.open),
-                    "sessionProfileHash": getattr(boundary,"session_profile_hash",None), "session":getattr(boundary,"session",None),
-                    "sourceVenue":getattr(boundary,"source_venue",None)}
-            key = (boundary.instrument_id, boundary.symbol, getattr(boundary,"session_profile_hash",None))
-            previous = self._native_kis_marks.get(key)
-            if previous is None or datetime.fromisoformat(mark["observedAt"].replace("Z", "+00:00")) >= datetime.fromisoformat(previous["observedAt"].replace("Z", "+00:00")):
-                self._native_kis_marks[key] = mark
+                    "sessionProfileHash": boundary.session_profile_hash, "session": boundary.session,
+                    "sourceVenue": boundary.source_venue}
+            for spec in self.supervisor.engine.specs:
+                if (spec.instrument_id != boundary.instrument_id or spec.symbol != boundary.symbol
+                    or spec.timeframe != boundary.timeframe or spec.broker_id != "kis"
+                    or not bar_matches_profile(spec, boundary)):
+                    continue
+                key = self._native_equity_mark_key(spec)
+                previous = self._native_kis_marks.get(key)
+                if previous is None or datetime.fromisoformat(mark["observedAt"].replace("Z", "+00:00")) >= datetime.fromisoformat(previous["observedAt"].replace("Z", "+00:00")):
+                    self._native_kis_marks[key] = mark
         if self.supervisor is None:
             return {"ok": True, "action": "MONITOR", "orderAuthorityGranted": False}
         specs = tuple(self.supervisor.engine.specs)

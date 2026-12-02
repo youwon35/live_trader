@@ -2,11 +2,11 @@
 
 Real-money trading console for the `trading-system` workspace.
 
-`live_trader` is the final execution layer after:
+`live_trader` executes eligible Backtester strategies using published market data. It works with:
 
 - `stock_data_scraper`: market data collection and preparation
 - `backtester`: strategy research, optimization, and artifact export
-- `paper_trader`: shadow/paper validation, approval workflow, and operational safety checks
+- `paper_trader`: optional simulation and historical deployment evidence
 
 This app intentionally blocks live orders until an immutable Deployment, a fresh Preflight Snapshot, broker/account reconciliation, live strategy permissions, risk checks, and broker order adapters are ready. Enabling the real-order environment flag never submits an order by itself.
 
@@ -105,7 +105,7 @@ The selected Deployment broker's REST snapshot, private execution event state, a
 - Each Futures strategy carries an immutable, sealed execution policy (margin mode, leverage, risk per trade, and maximum exposure). A malformed policy, seal mismatch, or broker-side drift fails closed.
 - The read-only preflight simulator uses the current mark price, leverage bracket, maintenance margin, fees, funding, existing position, proposed notional, and protective-stop distance. Missing or non-finite inputs block the order.
 - Capital is promoted in stages: `CANARY` (up to 10 USDT), `SMALL` (up to 25 USDT after at least 3 verified fills), then `FULL` (after at least 20 fills, 168 hours, and a clean `PASS` soak). `PASS_WITH_WARNING` never unlocks `FULL`.
-- Dataset lineage from Scraper through Backtester and Paper is preserved and checked against the immutable revision before Live eligibility.
+- Live checks Scraper and Backtester dataset lineage against the immutable revision. Historical deployments with pinned Paper evidence also check the recorded Paper lineage.
 - Risk-increasing Futures entries remain deliberately blocked until the entry and an exchange-native reduce-only `STOP_MARKET` order can be submitted and acknowledged as one fail-closed workflow. Position-reducing orders still require broker position truth.
 
 ## Headless continuous monitor

@@ -5,6 +5,7 @@ import unittest
 import urllib.request
 from unittest.mock import patch
 
+from live_trader.functional_http_session import APP_SESSION_COOKIE, CSRF_HEADER
 from live_trader.server import bind_server
 
 
@@ -16,6 +17,7 @@ class ServerResilienceTest(unittest.TestCase):
             "live_trader.server._assert_application_instance_lease_held"
         ):
             server = bind_server("127.0.0.1", 0)
+        authority = server.functional_http_session_authority
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         entered = threading.Event()
@@ -31,7 +33,12 @@ class ServerResilienceTest(unittest.TestCase):
             request = urllib.request.Request(
                 f"http://127.0.0.1:{server.server_port}/api/execution-events",
                 data=json.dumps({"broker_id": "all"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": authority.expected_origin,
+                    "Cookie": f"{APP_SESSION_COOKIE}={authority.app_session_token}",
+                    CSRF_HEADER: authority.csrf_token,
+                },
                 method="POST",
             )
             try:

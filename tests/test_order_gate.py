@@ -27,6 +27,16 @@ from trading_runtime import (
 from test_exact_paper_live_binding import exact_evidence_for_artifact
 
 
+FAKE_KIS_ACCOUNT_ENV = {
+    "KIS_APP_KEY": "order-gate-fixture-key",
+    "KIS_APP_SECRET": "order-gate-fixture-secret",
+    "KIS_ACCOUNT_NO": "12345678-01",
+    "KIS_ACCOUNT_PRODUCT_CODE": "01",
+    "KIS_BASE_URL": "https://openapi.koreainvestment.com:9443",
+    "KIS_ENV": "real",
+}
+
+
 def change_deployment_lifecycle(store, deployment_id, action, **overrides):
     entry = store.get(deployment_id)
     _, _, _, normalized = state.find_strategy_artifact_payload(
@@ -555,7 +565,6 @@ class OrderGateTest(unittest.TestCase):
             ),
             patch.object(state, "LiveBrokerRouter", return_value=router),
             patch.object(state, "append_audit"),
-            patch.object(state, "queue_live_order_lifecycle_notification"),
             patch.object(state, "snapshot", return_value={}),
         ):
             result = state.cancel_order(order["order_id"])
@@ -1778,12 +1787,12 @@ class OrderGateTest(unittest.TestCase):
         self.assertEqual(state.STATE["mode"], "MONITOR")
         self.assertIn("경고 0개", result["reason"])
 
-    def test_automation_provider_validation_keeps_stock_route_on_kis(self) -> None:
+    def test_automation_provider_validation_rejects_crypto_for_stock_profile(self) -> None:
         result = state.set_automation_profile("stock", True, provider="binance", mode="MONITOR")
 
         self.assertFalse(result["ok"])
         self.assertEqual(state.STATE["automation"]["stock"]["provider"], "kis")
-        self.assertIn("kis만 허용", result["reason"])
+        self.assertIn("토스증권 또는 한국투자증권", result["reason"])
 
     def test_strategy_lifecycle_control_resumes_non_live_stage_without_live_permission(self) -> None:
         previous_artifact_dir = os.environ.get("LIVE_TRADER_STRATEGY_ARTIFACT_DIR")
@@ -3680,6 +3689,7 @@ class OrderGateTest(unittest.TestCase):
                 self.assertEqual("", trace_id)
                 self.assertIsNone(matched)
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_kis_poll_keeps_complete_working_order_truth_and_incomplete_poll_stales_it(self) -> None:
         official_order = {
             "broker_order_id": "KIS-WORKING-1",
@@ -3760,6 +3770,7 @@ class OrderGateTest(unittest.TestCase):
         self.assertEqual(1, stale_truth["workingOrderCount"])
         self.assertIn("pagination interrupted", stale_truth["lastError"])
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_official_unmatched_kis_working_order_blocks_functional_mutation(self) -> None:
         state.record_complete_kis_order_truth(
             {
@@ -3795,6 +3806,7 @@ class OrderGateTest(unittest.TestCase):
             assessment["blockers"],
         )
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_incomplete_paginated_kis_truth_is_fail_closed_and_preserves_last_rows(self) -> None:
         prior = {
             "broker_order_id": "KIS-PRIOR-WORKING",
@@ -3851,6 +3863,7 @@ class OrderGateTest(unittest.TestCase):
         self.assertEqual("KIS-PRIOR-WORKING", truth["workingOrders"][0]["broker_order_id"])
         self.assertIn("kis-order-truth-incomplete", truth["lastError"])
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_official_working_order_wins_over_conflicting_local_completed_state(self) -> None:
         state.STATE["orders"] = [
             {
@@ -3903,6 +3916,7 @@ class OrderGateTest(unittest.TestCase):
             assessment["kisOrderTruth"]["matchedWorkingOrderCount"],
         )
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_ambiguous_reused_odno_is_always_unmatched_and_blocks_mutation(self) -> None:
         state.STATE["orders"] = [
             {
@@ -3998,6 +4012,7 @@ class OrderGateTest(unittest.TestCase):
 
         self.assertEqual(state.open_order_count(), 3)
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_execution_event_poll_observes_snapshot_without_overwriting_program_ledger(self) -> None:
         class FakeRouter:
             def poll_execution_events(self, broker_id):
@@ -4104,6 +4119,7 @@ class OrderGateTest(unittest.TestCase):
             )
         )
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_idle_snapshot_poll_is_throttled_and_does_not_append_execution_events(self) -> None:
         class FakeRouter:
             def __init__(self):
@@ -4185,6 +4201,7 @@ class OrderGateTest(unittest.TestCase):
             second["execution_events"]["snapshot_skipped_brokers"],
         )
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_aggregate_broker_poll_runs_provider_reads_concurrently(self) -> None:
         class ConcurrentRouter:
             def __init__(self):
@@ -4310,6 +4327,7 @@ class OrderGateTest(unittest.TestCase):
         self.assertEqual("***", sample["query"]["signature"])
         self.assertIn("signature=%2A%2A%2A", sample["url"])
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_kis_poll_execution_events_returns_balance_snapshot_events(self) -> None:
         payload = {
             "output1": [
@@ -4394,6 +4412,7 @@ class OrderGateTest(unittest.TestCase):
                 )
             )
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_kis_position_snapshot_includes_read_only_overseas_balance(self) -> None:
         domestic = {
             "rt_cd": "0",
@@ -4479,6 +4498,7 @@ class OrderGateTest(unittest.TestCase):
         self.assertEqual("fk-next", second_request.query["CTX_AREA_FK200"])
         self.assertEqual("nk-next", second_request.query["CTX_AREA_NK200"])
 
+    @patch.dict(os.environ, FAKE_KIS_ACCOUNT_ENV)
     def test_kis_overseas_balance_auth_and_api_errors_remain_fail_closed(self) -> None:
         with patch(
             "live_trader.brokers.send_prepared_request",
