@@ -1,4 +1,4 @@
-"""Read-only consumption of a sealed shared-cash portfolio at exact native opens."""
+"""Observe synchronized native opens and plan shared-cash reductions and purchases."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -25,15 +25,41 @@ _NATIVE_ATTESTATION = {"binance": "BINANCE_WEBSOCKET", "upbit": "UPBIT_WEBSOCKET
 _MAX_OBSERVATION_AGE = 30
 
 
-def live_shared_cash_execution_blocker(policy):
+def live_shared_cash_execution_blocker(policy, specs=(), *, complete=True):
     try:
         supported = shared_cash_policy(policy)
     except ValueError as error:
         return str(error)
     if supported is None:
         return ""
-    return ("Live Trader의 공유 현금 재조정은 관측 모드에서 확인할 수 있습니다. "
-            "매도 종결 체결과 가용 현금을 대조한 뒤 매수로 이어지는 실주문 경로는 아직 지원하지 않습니다.")
+    declared = policy["sharedCash"]
+    hashes = declared.get("quantityContractHashes")
+    if declared.get("quantityModel") != "native-spot-quantity-v1" or not isinstance(hashes, dict):
+        return "공유 현금 실주문에는 Backtester가 봉인한 Binance 현물 수량 계약이 필요합니다."
+    if supported.base_currency != "USDT":
+        return "공유 현금 실주문은 USDT로 결제하는 Binance 현물만 지원합니다."
+    if not specs:
+        return "공유 현금 실주문의 실제 구성 전략을 확인하지 못했습니다."
+    try:
+        if complete:
+            NativeSharedCashMonitor(specs, "")
+            if set(hashes) != {spec.strategy_instance_id for spec in specs}:
+                raise ValueError("공유 현금 수량 계약의 인스턴스 구성이 변경됐습니다.")
+        for spec in specs:
+            sizing = sizing_from_artifact(spec.artifact) or {}
+            contract = sizing.get("quantityContract") or {}
+            if (spec.provider != "binance" or spec.broker_id != "binance"
+                    or spec.timeframe != supported.timeframe
+                    or contract.get("schemaVersion") != "native-spot-quantity-v1"
+                    or contract.get("provider") != "binance"
+                    or contract.get("symbol") != spec.symbol
+                    or contract.get("quoteCurrency") != supported.base_currency
+                    or hashes.get(spec.strategy_instance_id) != contract.get("contractHash")
+                    or spec.artifact.get("portfolioExecutionPolicy") != policy):
+                raise ValueError("공유 현금 실주문은 원본 수량 계약이 일치하는 Binance 현물만 지원합니다.")
+    except (KeyError, TypeError, ValueError) as error:
+        return str(error)
+    return ""
 
 
 def _time(value):
@@ -69,6 +95,7 @@ class ObservedSharedCashRebalance:
     prices: dict
     desired: dict
     evidence: dict
+    boundary_receipts: dict = field(default_factory=dict)
 
     def _projection(self, value, now):
         if not isinstance(value, Mapping):
@@ -350,9 +377,19 @@ class NativeSharedCashMonitor:
                   "boundaryHash": group.openings[key].market_data_hash}
             for key in prices
         }
+        from trading_runtime.artifact_governance import stable_sha256
+
+        boundary_receipts = {
+            key: {**group.openings[key].to_dict(),
+                  "closedBarEnd": group.decisions[key]["closedBarEnd"],
+                  "closedBarHash": stable_sha256(group.decisions[key]["closedBar"]),
+                  "evaluationKey": evidence[key]["evaluationKey"],
+                  "sourceArtifactHash": evidence[key]["sourceArtifactHash"]}
+            for key in prices
+        }
         self.latest_observation = ObservedSharedCashRebalance(
             opening, self.deployment_id, self.portfolio_hash, "signal" if signaled else "daily",
-            self.policy, self.contracts, prices, dict(self.desired), evidence,
+            self.policy, self.contracts, prices, dict(self.desired), evidence, boundary_receipts,
         )
         return self._status(
             "SYNCHRONIZED_OBSERVATION", opening=opening.isoformat(), reason=self.latest_observation.reason,

@@ -23373,8 +23373,18 @@ def live_broker_payload(
     order_type = str(metadata.get("order_type") or "LIMIT")
     broker_price = intent.reference_price
     session_fields = {}
+    shared_cash_fields = {}
     broker_exchange = str(metadata.get("exchange") or "")
-    if broker_id == "upbit":
+    if broker_id == "binance" and "shared_cash_rebalance" in metadata:
+        from .native_order_ticket import validate_native_ticket
+        ticket = validate_native_ticket(intent)
+        shared_cash_fields.update(identifier=ticket["clientOrderId"], shared_cash_order=True,
+                                  shared_cash_valid_until_ms=ticket["validUntilMs"])
+        if intent.side == "BUY":
+            amount = ticket["quoteAmount"]
+            shared_cash_fields.update(notional=amount, shared_cash_quote_amount=amount,
+                                      shared_cash_required_quote=ticket["requiredQuoteAmount"])
+    elif broker_id == "upbit":
         if order_type.lower() == "price":
             if "native_open_boundary" in metadata:
                 from .native_order_ticket import native_upbit_quote_amount
@@ -23425,6 +23435,7 @@ def live_broker_payload(
         "identifier": idempotency_key,
         "exchange": broker_exchange,
         **session_fields,
+        **shared_cash_fields,
         "position_direction": str(
             metadata.get("position_direction") or "long"
         ),
@@ -24225,6 +24236,15 @@ def dispatch_live_order_with_checkpoint(
         idempotency_key=str(order.get("idempotency_key") or ""),
     )
     broker_id = str(broker_payload["broker_id"])
+    if broker_id == "binance" and "shared_cash_rebalance" in initial_metadata:
+        shared_cash_identity_fields = (
+            "deployment_id", "strategy_instance_id", "source_artifact_hash", "portfolio_hash",
+            "native_account_fingerprint", "native_deployment_scope_hash", "shared_cash_round_id",
+            "shared_cash_intent_key", "runtime_evaluation_key",
+        )
+        order["metadata"] = {
+            key: initial_metadata.get(key) for key in shared_cash_identity_fields
+        }
     order.update(
         {
             "broker_id": broker_id,
@@ -24381,6 +24401,14 @@ def dispatch_live_order_with_checkpoint(
                 }
             )
             return False, governance_reason
+        if broker_id == "binance" and "shared_cash_rebalance" in initial_metadata:
+            session = governance_authorization.get("session") or {}
+            session_id = str(session.get("sessionId") or "")
+            if not session_id:
+                return _block_managed_order_before_dispatch(order, managed_order, "SHARED_CASH_COORDINATION_OWNER_MISSING")
+            order["coordination_owner_id"] = "live-runtime:" + session_id
+            if not PROGRAM_LEDGER.update_order_dispatch(order):
+                return _block_managed_order_before_dispatch(order, managed_order, "SHARED_CASH_COORDINATION_OWNER_CHECKPOINT_FAILED")
 
         # Re-read the shared permit, today's live activation, the current
         # Artifact/account binding, and broker-derived exposure immediately
@@ -25180,6 +25208,9 @@ def submit_order_intent(
         target_revision=target_revision,
         purpose=str(metadata.get("order_purpose") or "REBALANCE"),
     )
+    if "shared_cash_rebalance" in metadata:
+        from .native_order_ticket import shared_cash_client_order_id
+        idempotency_key = shared_cash_client_order_id(intent)
     if idempotency_key in set(STATE.get("persisted_idempotency_keys", [])):
         existing = next((item for item in STATE.get("orders", []) if item.get("idempotency_key") == idempotency_key), None)
         DECISION_TRACE_STORE.append(

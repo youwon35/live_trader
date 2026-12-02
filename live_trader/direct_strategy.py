@@ -95,17 +95,16 @@ def _catalog(root):
                 members.append(_member(original, spec.strategy_instance_id, spec.symbol, spec.timeframe, spec.broker_id, spec.parameters))
             if not members or len({item["brokerId"] for item in members}) != 1:
                 continue  # Account-scoped normal preflight cannot seal mixed-broker portfolios.
+            from .native_shared_cash_rebalance import live_shared_cash_execution_blocker
+            model_blocker = live_shared_cash_execution_blocker(portfolio.get("executionPolicy") or {}, runtime.specs)
             rows.append({"candidateId": "portfolio:" + ref["artifactId"], "name": portfolio.get("name") or ref["artifactId"],
                          "strategy": originals[0], "portfolio": portfolio, "members": members,
-                         "researchBlocker": _research_blocker(originals, portfolio)})
+                         "researchBlocker": _research_blocker(originals, portfolio), "sharedCashBlocker": model_blocker})
         except (ValueError, KeyError, TypeError, OSError):
             continue
     for row in rows:
         route_blocker = direct_account_route_blocker(row["members"][0]["brokerId"])
-        policy = (row["portfolio"] or {}).get("executionPolicy") or {}
-        from .native_shared_cash_rebalance import live_shared_cash_execution_blocker
-        model_blocker = live_shared_cash_execution_blocker(policy)
-        row["blockReason"] = route_blocker or model_blocker or row["researchBlocker"]
+        row["blockReason"] = route_blocker or row.get("sharedCashBlocker") or row["researchBlocker"]
         row["identity"] = {"schemaVersion": SCHEMA,
                            "strategyArtifact": artifact_reference(row["strategy"]),
                            "portfolioArtifact": artifact_reference(row["portfolio"]) if row["portfolio"] else {},

@@ -27,7 +27,7 @@ from trading_runtime import (
     required_warmup_bars,
 )
 from .order_management import OrderIntent
-from .continuous_dispatch import ContinuousDispatcher
+from .continuous_dispatch import ContinuousDispatcher, dispatch_authority_epoch
 from .native_shared_cash_rebalance import (
     NativeSharedCashMonitor,
     is_shared_cash_portfolio,
@@ -75,6 +75,7 @@ class LiveContinuousController:
         self._native_boundary_receipt = None
         self._native_runtime = None
         self._native_shared_cash_monitor = None
+        self._native_shared_cash_driver = None
         self._native_shared_cash_issue = ""
         self._native_kis_marks = {}
         self.runtime_scope = None
@@ -254,6 +255,9 @@ class LiveContinuousController:
                         "snapshot": state.snapshot(),
                     }
                 specs = tuple(self.supervisor.engine.specs)
+                if is_shared_cash_portfolio(specs) and normalized_mode not in {self.mode, "MONITOR"}:
+                    return {"ok": False, "reason": "공유 현금 포트폴리오의 주문 모드를 변경하려면 현재 런타임을 정지한 뒤 다시 시작하세요.",
+                            "runtime": self.snapshot(), "snapshot": state.snapshot()}
                 broker_context_blocker = self._single_broker_context_blocker(specs)
                 if broker_context_blocker:
                     return {
@@ -335,6 +339,8 @@ class LiveContinuousController:
                             "snapshot": state.snapshot(),
                         }
                     previous_mode = self.mode
+                    if normalized_mode == "MONITOR" and self._native_shared_cash_driver is not None:
+                        self._native_shared_cash_driver.stop()
                     self.mode = normalized_mode
                     self.execution_purpose = normalized_purpose
                     self.functional_test_context = (
@@ -389,7 +395,18 @@ class LiveContinuousController:
                 else:
                     loaded = load_portfolio_runtime_path(source_path)
                 if normalized_mode != "MONITOR":
-                    policy_blocker = live_shared_cash_execution_blocker(loaded.payload.get("executionPolicy") or {})
+                    policy = loaded.payload.get("executionPolicy") or {}
+                    if is_shared_cash_portfolio(loaded.specs):
+                        path = Path(source_path).resolve()
+                        roots = {Path(root).resolve() for root in state.strategy_artifact_dirs()
+                                 if path.parent == Path(root).resolve() / "portfolios"}
+                        if len(roots) != 1:
+                            return {"ok": False, "reason": "공유 현금 포트폴리오의 전략 원본 폴더를 확인하지 못했습니다.", "snapshot": state.snapshot()}
+                        try:
+                            loaded = load_portfolio_runtime_path(path, artifact_root=next(iter(roots)))
+                        except (OSError, ValueError) as error:
+                            return {"ok": False, "reason": str(error), "snapshot": state.snapshot()}
+                    policy_blocker = live_shared_cash_execution_blocker(policy, loaded.specs)
                     if policy_blocker:
                         return {"ok": False, "reason": policy_blocker, "snapshot": state.snapshot()}
                 if requested_portfolio and loaded.portfolio_id != requested_portfolio:
@@ -470,6 +487,14 @@ class LiveContinuousController:
                 }
             if self.runtime_scope is not None and any(spec.broker_id != self.runtime_scope.broker_id for spec in specs):
                 return {"ok": False, "reason": "runtime-scope-source-broker-mismatch", "snapshot": state.snapshot()}
+            shared_cash_live = normalized_mode != "MONITOR" and is_shared_cash_portfolio(specs)
+            if shared_cash_live:
+                from .native_spot_quantity import sizing_from_artifact
+                currency = sizing_from_artifact(specs[0].artifact)["quantityContract"]["quoteCurrency"]
+                if (normalized_purpose or self.runtime_scope is None
+                        or self.runtime_scope.deployment_id != requested_deployment
+                        or self.runtime_scope.capital_currency != currency):
+                    return {"ok": False, "reason": "공유 현금 주문에는 동일한 통화의 검토된 Binance 배포와 계좌 범위가 필요합니다.", "snapshot": state.snapshot()}
             if normalized_purpose == state.FUNCTIONAL_TEST_EXECUTION_PURPOSE:
                 functional_blocker = self._functional_test_spec_blocker(
                     specs,
@@ -633,6 +658,8 @@ class LiveContinuousController:
             self.deployment_id = requested_deployment
             self.portfolio_id = runtime_id if loaded is not None else ""
             self._configure_native_shared_cash_monitor(specs)
+            if shared_cash_live and self._native_shared_cash_monitor is None:
+                return {"ok": False, "reason": self._native_shared_cash_issue, "snapshot": state.snapshot()}
             self.requested_strategy_id = requested_strategy or (
                 specs[0].strategy_id if len(specs) == 1 else ""
             )
@@ -733,11 +760,15 @@ class LiveContinuousController:
                 **latency_kwargs,
                 **({"latency_diagnostics_path": latency_path} if latency_observer is not None else {}),
             )
+            if shared_cash_live:
+                self._configure_native_shared_cash_driver()
             if native_prepared_required:
                 self._prepared_native_context=prepared_native_context
                 self.supervisor.phase='PREPARED'
             else:
                 self.supervisor.start()
+                if shared_cash_live:
+                    self._native_shared_cash_driver.start()
             source_kind = "Portfolio" if loaded is not None else "Standalone Strategy"
             state.append_audit("info", "Continuous Runtime", f"{runtime_id} · {source_kind} · {normalized_profile} · {normalized_mode} 시작, {len(specs)}개 전략")
             return {"ok": True, "reason": "continuous runtime prepared; exact state start finalization required" if native_prepared_required else "continuous runtime started",
@@ -767,6 +798,8 @@ class LiveContinuousController:
         with self._lock:
             if self._prepared_native_context is not None:
                 self._prepared_native_context.revoke('controller-stop')
+            if self._native_shared_cash_driver is not None:
+                self._native_shared_cash_driver.stop()
             if self.supervisor is None:
                 self.mode = "MONITOR"
                 return {"ok": True, "reason": "continuous runtime already stopped", "runtime": self.snapshot(), "snapshot": state.snapshot()}
@@ -837,6 +870,8 @@ class LiveContinuousController:
             "allowedSymbols": list(self.allowed_symbols),
             "executionPurpose": self.execution_purpose,
             **({"sharedCashRebalance": shared_cash} if shared_cash is not None else {}),
+            **({"sharedCashExecution": dict(self._native_shared_cash_driver.status)}
+                if self._native_shared_cash_driver is not None else {}),
             "promotionEligible": (
                 False
                 if self.execution_purpose == "FUNCTIONAL_TEST"
@@ -1260,6 +1295,13 @@ class LiveContinuousController:
         from . import state
 
         if self._native_runtime is not None:
+            if self._native_shared_cash_monitor is not None:
+                # The shared-cash driver alone reconciles broker orders.
+                # Evaluating a close while holding the market-data lock reads
+                # the verified owned ledger without entering a broker call.
+                native = self._native_runtime
+                projection = native.store.project(native.scope(), {})
+                return float(Decimal(projection["ownedPositions"][spec.strategy_instance_id]))
             return self._native_owned_position(spec)
         if self.portfolio_ledger is not None and self.portfolio_execution_scope_id:
             self._sync_portfolio_execution()
@@ -1731,7 +1773,7 @@ class LiveContinuousController:
         from .native_shared_cash_rebalance import live_shared_cash_execution_blocker
 
         artifact = spec.artifact if isinstance(spec.artifact, dict) else {}
-        if live_shared_cash_execution_blocker(artifact.get("portfolioExecutionPolicy") or {}):
+        if live_shared_cash_execution_blocker(artifact.get("portfolioExecutionPolicy") or {}, (spec,), complete=False):
             return False
         market_type = str(
             artifact.get("market_type")
@@ -3081,9 +3123,12 @@ class LiveContinuousController:
         return self._native_boundary_queue
 
     def _configure_native_shared_cash_monitor(self, specs):
+        if self._native_shared_cash_driver is not None:
+            self._native_shared_cash_driver.stop()
+            self._native_shared_cash_driver = None
         self._native_shared_cash_issue = ""
         self._native_shared_cash_monitor = None
-        if self.mode != "MONITOR" or not is_shared_cash_portfolio(specs):
+        if not is_shared_cash_portfolio(specs):
             return
         try:
             if any(self._market_type(spec) != "spot" or self._artifact_short_requested(spec) for spec in specs):
@@ -3092,30 +3137,175 @@ class LiveContinuousController:
         except (KeyError, TypeError, ValueError) as error:
             self._native_shared_cash_issue = str(error)
 
+    def _configure_native_shared_cash_driver(self):
+        from . import state
+        from .native_shared_cash_runtime import SharedCashRuntimeDriver
+
+        native = self._native_runtime
+        monitor = self._native_shared_cash_monitor
+        supervisor = self.supervisor
+        scope = self.runtime_scope
+
+        def live():
+            return (self._native_shared_cash_driver is driver and self.supervisor is supervisor
+                    and supervisor.running and supervisor.phase == "RUNNING"
+                    and self.mode in {"SMALL_LIVE", "FULL_LIVE"}
+                    and not state.STATE["dry_run"])
+
+        def lookup(observation, leg):
+            spec = monitor.members[leg["memberId"]]
+            receipt = native.shared_cash_terminal_order(
+                observation, spec.strategy_instance_id, leg, idempotency_key=leg["intentKey"],
+            )
+            if receipt is not None:
+                return receipt
+            observed_at = self._dispatcher().journal.proven_never_dispatched(
+                strategy=spec.strategy_id, symbol=spec.symbol, side=leg["side"],
+                metadata={
+                    "broker_id": spec.broker_id, "portfolio_id": spec.portfolio_id, "portfolio_hash": spec.portfolio_hash,
+                    "runtime_evaluation_key": leg["evaluationKey"], "deployment_id": leg["deploymentId"],
+                    "shared_cash_round_id": leg["roundId"], "shared_cash_intent_key": leg["intentKey"],
+                    "native_account_fingerprint": leg["accountFingerprint"],
+                    "native_deployment_scope_hash": leg["capitalScopeHash"],
+                },
+            )
+            if observed_at is None:
+                return None
+            return {
+                **{key: leg[key] for key in ("intentKey", "evaluationKey", "accountFingerprint", "capitalScopeHash")},
+                "status": "REJECTED", "filledQuantity": "0", "quoteDebit": "0", "netProceeds": "0",
+                "observedAt": observed_at, "reconciled": True,
+            }
+
+        def prepare(observation, leg, projection):
+            return self._shared_cash_order_intent(
+                monitor.members[leg["memberId"]], observation, leg, projection, scope,
+            )
+
+        def submit(intent, epoch):
+            dispatcher = self._dispatcher()
+            outcomes = {}
+            with dispatcher:
+                if not live() or epoch != dispatch_authority_epoch() or intent.mode != self.mode:
+                    return {"ok": False, "reason": "SHARED_CASH_ORDER_AUTHORITY_CHANGED"}
+                queued = dispatcher.defer(intent, expected_epoch=epoch)
+                dispatcher.observe(outcomes.update)
+            return outcomes.get(queued.get("commandId"), queued)
+
+        driver = SharedCashRuntimeDriver(
+            self.runtime_data_root / "native_shared_cash_rebalances.sqlite3", self.deployment_id,
+            project=native.shared_cash_projection, lookup=lookup, prepare=prepare, submit=submit, live=live,
+        )
+        self._native_shared_cash_driver = driver
+
+    def _shared_cash_order_intent(self, spec, observation, leg, projection, scope):
+        from . import state
+        from .native_order_ticket import validate_native_ticket
+        from .native_spot_quantity import decimal_value, live_quantity
+
+        instance, side = spec.strategy_instance_id, leg["side"]
+        context = dict(projection["memberContexts"][instance][side])
+        boundary = leg["boundary"]
+        if (scope.account_fingerprint != leg["accountFingerprint"]
+                or context.get("capitalScopeHash") != leg["capitalScopeHash"]
+                or context.get("accountFingerprint") != leg["accountFingerprint"]
+                or boundary.get("evaluationKey") != leg["evaluationKey"]
+                or boundary.get("sourceArtifactHash") != spec.artifact_hash):
+            raise ValueError("SHARED_CASH_PREFLIGHT_SCOPE_CHANGED")
+        held = decimal_value(projection["ownedPositions"][instance], "owned quantity")
+        quantity = decimal_value(leg["quantity"], "planned quantity", positive=True)
+        maximum_spend = decimal_value(leg["totalSpend"], "planned spend")
+        if side == "SELL" and quantity > held:
+            raise ValueError("SHARED_CASH_REDUCTION_EXCEEDS_OWNED_POSITION")
+        if side == "BUY":
+            context["availableCash"] = str(min(
+                decimal_value(context["availableCash"], "available cash"), maximum_spend,
+            ))
+        sized = live_quantity(
+            spec, side=side, price=leg["referencePrice"], allocation_weight=observation.policy.weights[instance],
+            identity={"deploymentId": self.deployment_id}, context=context,
+            position_quantity=quantity if side == "SELL" else held,
+        )
+        if not sized or sized["status"] != "READY":
+            raise ValueError("SHARED_CASH_PREFLIGHT_QUANTITY_UNVERIFIED")
+        model = sized["modelResult"]
+        executable = decimal_value(model["quantity"], "executable quantity")
+        if ((side == "SELL" and executable != quantity)
+                or (side == "BUY" and (executable > quantity
+                    or decimal_value(model["totalSpend"], "executable spend") > maximum_spend))):
+            raise ValueError("SHARED_CASH_PREFLIGHT_EXCEEDS_DURABLE_PLAN")
+        marker = {"roundId": leg["roundId"], "intentKey": leg["intentKey"]}
+        if side == "BUY":
+            marker["quoteBudget"] = str(maximum_spend)
+        metadata = {
+            "broker_id": spec.broker_id, "market_type": "spot", "order_type": "MARKET",
+            "quote_currency": observation.policy.base_currency,
+            "portfolio_id": spec.portfolio_id, "portfolio_hash": spec.portfolio_hash,
+            "deployment_id": self.deployment_id, "runtime_scope_id": scope.runtime_id,
+            "runtimeScopeId": scope.runtime_id, "runtime_strategy_ids": list(self.strategy_ids),
+            "runtime_allowed_symbols": list(self.allowed_symbols), "strategy_instance_id": instance,
+            "instrument_id": spec.instrument_id, "source_artifact_hash": spec.artifact_hash,
+            "target_revision": int(observation.opening.timestamp()), "order_purpose": "SIGNAL",
+            "position_direction": "long", "risk_reducing": side == "SELL",
+            "expected_alpha_bps": self._numeric_parameter(spec, "expectedAlphaBps", 0),
+            "expected_cost_bps": self._numeric_parameter(spec, "expectedCostBps", 5),
+            "runtime_evaluation_key": leg["evaluationKey"], "confirmed_bar_end": boundary["closedBarEnd"],
+            "execution_timing": "next-open-boundary", "decision_price_role": "SOURCE_SLIPPAGE_ADJUSTED_EXACT_OPEN",
+            "native_open_boundary": boundary, "native_quantity_model": model, "native_quantity_status": sized["status"],
+            "native_preflight": sized["preflightBinding"], "native_account_fingerprint": leg["accountFingerprint"],
+            "native_deployment_scope_hash": leg["capitalScopeHash"], "shared_cash_rebalance": marker,
+            "shared_cash_round_id": leg["roundId"], "shared_cash_intent_key": leg["intentKey"],
+        }
+        intent = OrderIntent(
+            strategy_id=spec.strategy_id, asset=state.asset_from_symbol(spec.symbol, broker_id=spec.broker_id, provider=spec.provider),
+            symbol=spec.symbol, side=side, quantity=sized["quantityForSubmission"],
+            reference_price=float(model["fillPrice"]), mode=self.mode, reason="shared-cash-" + leg["reason"],
+            metadata=metadata,
+        )
+        intent = self._with_observed_position(intent, held, native_equity=context["deploymentEquity"])
+        validate_native_ticket(intent)
+        allowed, reason = state.runtime_market_integrity_dispatch_allowed(intent)
+        if not allowed:
+            raise ValueError(reason)
+        return intent
+
+    def _publish_shared_cash_observation(self, monitor, previous):
+        driver = self._native_shared_cash_driver
+        observation = monitor.latest_observation
+        if driver is not None and observation is not None and observation is not previous:
+            epoch = dispatch_authority_epoch()
+            self._dispatcher().after_checkpoint(lambda: driver.offer(observation, epoch))
+
     def _observe_shared_cash_cycle(self, cycle, specs):
-        if self.mode != "MONITOR":
-            policy = next(spec.artifact["portfolioExecutionPolicy"] for spec in specs
-                          if is_shared_cash_portfolio((spec,)))
-            blocker = live_shared_cash_execution_blocker(policy)
-            return {"mode": self.mode, "profileId": self.profile_id, "results": [
-                self._portfolio_result(decision, action="BLOCKED", ok=False, reason=blocker)
+        monitor = self._native_shared_cash_monitor
+        if self.mode == "MONITOR":
+            result = self._handle_portfolio_cycle_locked(cycle, specs)
+        else:
+            active = monitor is not None and self._native_shared_cash_driver is not None
+            result = {"mode": self.mode, "profileId": self.profile_id, "results": [
+                self._portfolio_result(decision, action="WAITING_SHARED_CASH" if active else "BLOCKED",
+                                       ok=active, reason="공유 현금 재조정의 동기화된 시가와 체결을 확인합니다." if active
+                                       else self._native_shared_cash_issue or "공유 현금 주문 경로가 준비되지 않았습니다.")
                 for decision in cycle.decisions
             ]}
-        result = self._handle_portfolio_cycle_locked(cycle, specs)
-        monitor = self._native_shared_cash_monitor
         if monitor is None:
             return result
+        previous = monitor.latest_observation
         now = datetime.now(timezone.utc)
         for row, decision in zip(result["results"], cycle.decisions):
             try:
                 instance = decision.strategy_instance_id
                 spec = monitor.members.get(instance)
+                blocker = self._decision_context_blocker(decision, spec)
+                if blocker:
+                    raise ValueError(blocker)
                 if spec is None or len(self.supervisor.engine.histories.get(instance, ())) < required_warmup_bars(spec):
                     raise ValueError("공유 현금 감시에 전략 준비용 확정봉이 더 필요합니다.")
                 row["sharedCashRebalance"] = monitor.stage(decision, now=now)
             except (KeyError, TypeError, ValueError) as error:
                 row["sharedCashRebalance"] = "UNVERIFIED_CLOSE"
                 row["sharedCashReason"] = str(error)
+        self._publish_shared_cash_observation(monitor, previous)
         return result
 
     def _stage_native_cycle(self, cycle, specs):
@@ -3208,15 +3398,18 @@ class LiveContinuousController:
             return {"ok": True, "action": "MONITOR", "orderAuthorityGranted": False}
         specs = tuple(self.supervisor.engine.specs)
         if is_shared_cash_portfolio(specs):
-            monitor = self._native_shared_cash_monitor
-            if self.mode == "MONITOR" and monitor is not None:
+            with self._dispatcher():
+                monitor = self._native_shared_cash_monitor
+                if monitor is None or (self.mode != "MONITOR" and self._native_shared_cash_driver is None):
+                    return {"ok": True, "action": "SHARED_CASH_DISPATCH_BLOCKED", "orderAuthorityGranted": False}
+                previous = monitor.latest_observation
                 try:
                     observed = monitor.observe(boundary, now=datetime.now(timezone.utc))
                 except (KeyError, TypeError, ValueError) as error:
                     observed = {"status": "UNVERIFIED_OPEN", "reason": str(error), "orderAuthorityGranted": False}
+                self._publish_shared_cash_observation(monitor, previous)
                 return {"ok": True, "action": "SHARED_CASH_OBSERVATION", "sharedCashRebalance": observed,
                         "orderAuthorityGranted": False}
-            return {"ok": True, "action": "SHARED_CASH_DISPATCH_BLOCKED", "orderAuthorityGranted": False}
         if self.mode == "MONITOR":
             return {"ok": True, "action": "MONITOR", "orderAuthorityGranted": False}
         if not self._native_specs(specs):

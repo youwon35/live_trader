@@ -282,6 +282,44 @@ class LiveOrderCoordination:
                 self.coordinator.release_scope(scope_key=scope["scopeKey"], owner_id=owner_id, **evidence)
         return True
 
+    def reconcile_shared_cash_order(self, dispatch, terminal_proof, account_proof, *, settings):
+        """Retire the exact order's cash reservation using independently verified cash."""
+        from .native_spot_quantity import decimal_value
+        from .verified_terminal_cache import SPOT
+
+        owner = dispatch.get("coordination_owner_id")
+        metadata = dispatch.get("metadata") or {}
+        request = dispatch.get("broker_request") or {}
+        client = request.get("identifier")
+        facts = terminal_proof.get("sharedCashTerminal") or {}
+        if (not isinstance(owner, str) or not owner.startswith("live-runtime:")
+                or not isinstance(client, str) or facts.get("clientOrderId") != client
+                or terminal_proof.get("kind") != SPOT
+                or terminal_proof.get("terminalVerified") is not True
+                or terminal_proof.get("allTradesComplete") is not True
+                or not self.coordinator.path.exists()):
+            raise CoordinationError("SHARED_CASH_COORDINATION_DISPATCH_UNPROVEN")
+        update = account_proof.get("accountUpdateMilliseconds")
+        last_trade = facts.get("lastTradeMilliseconds")
+        if (account_proof.get("quoteCurrency") != "USDT"
+                or account_proof.get("accountFingerprint") != metadata.get("native_account_fingerprint")
+                or account_proof.get("capitalScopeHash") != metadata.get("native_deployment_scope_hash")
+                or type(update) is not int or type(last_trade) is not int or not 0 <= last_trade <= update
+                or decimal_value(account_proof.get("freeQuote"), "settled free quote")
+                   < decimal_value(account_proof.get("ownedCash"), "owned cash")):
+            raise CoordinationError("SHARED_CASH_COORDINATION_SETTLEMENT_UNPROVEN")
+        item = self.coordinator.find_intent(owner_id=owner, intent_key=client)
+        if item is None:
+            raise CoordinationError("SHARED_CASH_COORDINATION_INTENT_MISSING")
+        _, _, account = self._binding("binance", settings)
+        return self.coordinator.reconcile_settled_binance_spot_order(
+            intent_id=item["intentId"], owner_id=owner, account_identity=account,
+            symbol=dispatch["symbol"], client_order_id=client,
+            broker_order_id=str(dispatch["broker_order_id"]), side=dispatch["side"],
+            terminal_status=terminal_proof["terminalStatus"], observed_at=account_proof["asOf"],
+            evidence_hash=canonical_request_hash({"terminal": terminal_proof, "account": account_proof}),
+        )
+
 
 def read_dispatch_funds(intent):
     """Explicit per-order balance read; never used by page rendering or startup."""
@@ -304,7 +342,12 @@ def read_dispatch_funds(intent):
         if len(rows) != 1 or "free" not in rows[0]:
             raise CoordinationError("COORDINATION_AVAILABLE_BALANCE_UNKNOWN")
         available = rows[0]["free"]
-        required = required if side == "BUY" else quantity
+        if side == "BUY" and intent.get("shared_cash_order") is True:
+            required = _positive(intent.get("shared_cash_required_quote"))
+            if required < notional:
+                raise CoordinationError("COORDINATION_SHARED_CASH_FEE_RESERVE_INVALID")
+        elif side != "BUY":
+            required = quantity
     elif broker == "binance-futures":
         if not symbol.endswith("USDT"):
             raise CoordinationError("COORDINATION_QUOTE_SCOPE_UNSUPPORTED")

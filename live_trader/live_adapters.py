@@ -412,19 +412,34 @@ def binance_symbol_rules(
     return dict(rules)
 
 
+def _binance_shared_cash_quote(intent: dict[str, object], side: str, order_type: str) -> str | None:
+    if "shared_cash_quote_amount" not in intent:
+        if side == "BUY" and intent.get("shared_cash_order") is True:
+            raise ValueError("SHARED_CASH_BINANCE_EXACT_QUOTE_AMOUNT_REQUIRED")
+        return None
+    amount = intent["shared_cash_quote_amount"]
+    if (side != "BUY" or order_type != "MARKET" or not isinstance(amount, str)
+            or len(amount) > 180 or re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]{1,18})?", amount) is None
+            or Decimal(amount) <= 0 or intent.get("notional") != amount
+            or any(intent.get(key) not in (None, amount) for key in ("quote_order_qty", "quoteOrderQty"))):
+        raise ValueError("SHARED_CASH_BINANCE_EXACT_QUOTE_AMOUNT_REQUIRED")
+    return amount
+
+
 def normalize_binance_spot_intent(intent: dict[str, object]) -> dict[str, object]:
     normalized = dict(intent)
     symbol = str(normalized.get("symbol") or "").strip().upper()
     side = normalize_side(normalized.get("side"))
     order_type = str(normalized.get("order_type") or "MARKET").strip().upper()
+    shared_amount = _binance_shared_cash_quote(normalized, side, order_type)
     rules = binance_symbol_rules(symbol, order_type=order_type)
-    notional = _decimal_or_zero(normalized.get("notional"))
+    notional = Decimal(shared_amount) if shared_amount is not None else _decimal_or_zero(normalized.get("notional"))
     if order_type == "MARKET" and side == "BUY" and notional > 0:
         if rules["minNotional"] > 0 and notional < rules["minNotional"]:
             raise RuntimeError(
                 f"Binance {symbol} 최소 주문금액 {rules['minNotional']} USDT 미만입니다."
             )
-        normalized["quote_order_qty"] = normalize_decimal_text(notional)
+        normalized["quote_order_qty"] = shared_amount or normalize_decimal_text(notional)
         return normalized
     quantity = _decimal_or_zero(normalized.get("quantity") or normalized.get("qty"))
     step = rules["stepSize"]
@@ -1674,17 +1689,18 @@ def build_binance_spot_order_request(intent: dict[str, object], *, test: bool = 
     base_url = env_value("BINANCE_BASE_URL") or BINANCE_BASE_URL
     symbol = str(intent.get("symbol") or "").strip().upper()
     side = normalize_side(intent.get("side"))
+    order_type = str(intent.get("order_type") or "MARKET").strip().upper()
+    shared_amount = _binance_shared_cash_quote(intent, side, order_type)
     quantity = normalize_decimal_text(intent.get("quantity") or intent.get("qty") or 0)
-    quote_order_quantity = normalize_decimal_text(
+    quote_order_quantity = shared_amount or normalize_decimal_text(
         intent.get("quote_order_qty")
         or intent.get("quoteOrderQty")
         or (
             intent.get("notional")
-            if side == "BUY" and str(intent.get("order_type") or "MARKET").strip().upper() == "MARKET"
+            if side == "BUY" and order_type == "MARKET"
             else 0
         )
     )
-    order_type = str(intent.get("order_type") or "MARKET").strip().upper()
     query: dict[str, object] = {
         "symbol": symbol,
         "side": side,
@@ -1693,7 +1709,7 @@ def build_binance_spot_order_request(intent: dict[str, object], *, test: bool = 
     uses_quote_order_quantity = (
         order_type == "MARKET"
         and side == "BUY"
-        and float(quote_order_quantity or 0) > 0
+        and (shared_amount is not None or float(quote_order_quantity or 0) > 0)
     )
     if uses_quote_order_quantity:
         query["quoteOrderQty"] = quote_order_quantity
@@ -1706,6 +1722,10 @@ def build_binance_spot_order_request(intent: dict[str, object], *, test: bool = 
         else:
             query["newClientOrderId"] = identifier
     query["timestamp"] = binance_timestamp_ms()
+    if intent.get("shared_cash_order") is True:
+        deadline = intent.get("shared_cash_valid_until_ms")
+        if type(deadline) is not int or time.time_ns() // 1_000_000 >= deadline:
+            raise ValueError("SHARED_CASH_BINANCE_ORDER_EVIDENCE_EXPIRED")
     if order_type == "LIMIT":
         query["timeInForce"] = str(intent.get("time_in_force") or "GTC")
         query["price"] = normalize_decimal_text(intent.get("price") or 0)

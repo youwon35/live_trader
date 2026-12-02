@@ -157,6 +157,7 @@ def send_binance_signed_request(
     builder: Callable[[], Any],
     *,
     futures: bool = False,
+    retry_timestamp_error: bool = True,
 ) -> dict[str, object]:
     from .short_live_order_authority import short_live_dispatch_present, validate_short_live_prepared_request
     prepared = builder()
@@ -164,9 +165,7 @@ def send_binance_signed_request(
     validate_short_live_prepared_request(prepared, consume=short_mutation)
     response = send_prepared_request(prepared)
     payload = response.get("json") if isinstance(response.get("json"), dict) else {}
-    if int(payload.get("code") or 0) == -1021:
-        if short_mutation:
-            return response  # Never replay a short-session mutation, even -1021.
+    if not short_mutation and retry_timestamp_error and int(payload.get("code") or 0) == -1021:
         refresh_binance_time_offset(futures=futures)
         response = send_prepared_request(builder())
     return response
@@ -3208,7 +3207,8 @@ class LiveBrokerRouter:
                     operation="SPOT_PLACE_ORDER"
                 ):
                     return self._coordinated_send(self._binance_coordination_intent(normalized_intent), lambda: send_binance_signed_request(
-                        lambda: build_binance_spot_order_request(normalized_intent)))
+                        lambda: build_binance_spot_order_request(normalized_intent),
+                        retry_timestamp_error=normalized_intent.get("shared_cash_order") is not True))
             except BinanceOrderAuthorityError as exc:
                 raise BrokerNotReadyError(str(exc)) from exc
         if broker_id == "binance-futures":

@@ -120,6 +120,11 @@ def observe_native_spot(reader, source, *, side, now=None):
         if len(matches)!=1:
             raise ValueError("CURRENT_SYMBOL_RULES_AMBIGUOUS")
         current = _binance_rules(source,matches[0])
+        observation = {
+            **observation,
+            "binanceQuoteOrderQtyMarketAllowed": matches[0].get("quoteOrderQtyMarketAllowed") is True,
+            "binanceQuoteAssetPrecision": matches[0].get("quoteAssetPrecision"),
+        }
         from .binance_reference_clock import observe_clock
         clock = observe_clock(reader, now=now)
         milliseconds = clock["serverTimeMilliseconds"]

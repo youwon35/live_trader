@@ -24,6 +24,19 @@ rebalance = importlib.import_module(PACKAGE + ".native_shared_cash_rebalance")
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
 
+def live_sealed_specs():
+    members = specs()
+    policy = members[0].artifact["portfolioExecutionPolicy"]
+    policy["sharedCash"].update(
+        quantityModel="native-spot-quantity-v1",
+        quantityContractHashes={
+            spec.strategy_instance_id: spec.artifact["executionSizing"]["quantityContract"]["contractHash"]
+            for spec in members
+        },
+    )
+    return members
+
+
 def specs(minimum_cash_weight=0, *, fractional=False, timeframe="1d", fee_percent=0, slippage_percent=0):
     weight = (1 - minimum_cash_weight) / 2
     policy = {
@@ -151,6 +164,176 @@ class NativeSharedCashRebalanceTests(unittest.TestCase):
         self.assertEqual(Decimal(buy["b"]["quantity"]), Decimal("2.5"))
         self.assertEqual(Decimal("5") + Decimal(buy["b"]["quantity"]), Decimal("7.5"))
         self.controller._submit_cycle_intent.assert_not_called()
+
+    def test_live_admission_checks_the_hash_and_exact_roster_of_native_source_contracts(self):
+        members = live_sealed_specs()
+        policy = members[0].artifact["portfolioExecutionPolicy"]
+        self.assertEqual(rebalance.live_shared_cash_execution_blocker(policy, members), "")
+        self.assertTrue(rebalance.live_shared_cash_execution_blocker(policy, members[:1]))
+        self.assertTrue(rebalance.live_shared_cash_execution_blocker(policy, (
+            replace(members[0], artifact={**members[0].artifact, "executionSizing": fixture.sizing(symbol="BTCUSDT", baseCurrency="BTC")}),
+            members[1],
+        )))
+        fractional = specs(fractional=True)
+        self.assertTrue(rebalance.live_shared_cash_execution_blocker(fractional[0].artifact["portfolioExecutionPolicy"], fractional))
+
+    def test_live_controller_queues_after_checkpoint_and_reconciles_partial_sale_once(self):
+        from test_native_shared_cash_dispatch import FakeBroker
+
+        self.make_runtime(live_sealed_specs())
+        controller = self.controller
+        controller.mode = "SMALL_LIVE"
+        controller.runtime_data_root = Path(self.enterContext(TemporaryDirectory()))
+        controller.runtime_scope = SimpleNamespace(account_fingerprint="1" * 64, runtime_id="runtime-fake")
+        controller.supervisor.running = True
+        controller.supervisor.phase = "RUNNING"
+        fake_state = sys.modules[PACKAGE + ".state"]
+        lock = RLock()
+        fake_state.RUNTIME_MODE_LOCK = SimpleNamespace(
+            acquire=lock.acquire, release=lock.release, owned_by_current_thread=lock._is_owned,
+        )
+        fake_state.STATE["dry_run"] = False
+        broker = FakeBroker()
+        broker.positions = ("5", "0")
+        order_legs = {}
+        terminal_ids = []
+        controller._native_runtime = SimpleNamespace(
+            shared_cash_projection=broker.project,
+            shared_cash_terminal_order=lambda observation, member_id, leg, *, idempotency_key: (
+                terminal_ids.append((member_id, idempotency_key)) or broker.lookup(observation, leg)
+            ),
+        )
+
+        def prepare(spec, observation, leg, projection, scope):
+            self.assertFalse(lock._is_owned(), "read-only preflight under checkpoint lock")
+            self.assertEqual(scope.account_fingerprint, leg["accountFingerprint"])
+            self.assertEqual(leg["boundary"]["sourceArtifactHash"], spec.artifact_hash)
+            order_legs[leg["intentKey"]] = leg
+            return controller_module.OrderIntent(
+                strategy_id=spec.strategy_id, asset="crypto", symbol=spec.symbol, side=leg["side"],
+                quantity=float(leg["quantity"]), reference_price=float(leg["fillPrice"]),
+                mode="SMALL_LIVE", reason="fake shared-cash signal", metadata={
+                    "runtime_evaluation_key": leg["evaluationKey"], "broker_id": "binance",
+                    "deployment_id": controller.deployment_id, "portfolio_id": controller.portfolio_id,
+                    "portfolio_hash": spec.portfolio_hash, "shared_cash_round_id": leg["roundId"],
+                    "shared_cash_intent_key": leg["intentKey"], "native_account_fingerprint": leg["accountFingerprint"],
+                    "native_deployment_scope_hash": leg["capitalScopeHash"],
+                },
+            )
+
+        def submit(intent):
+            self.assertFalse(lock._is_owned(), "transport under checkpoint lock")
+            leg = order_legs[intent.metadata["shared_cash_intent_key"]]
+            broker.submit(leg)
+            return {"ok": True, "order": {"order_id": leg["intentKey"], "state": "submitted"}}
+
+        self.enterContext(patch.object(controller, "_shared_cash_order_intent", side_effect=prepare))
+        self.enterContext(patch.object(controller, "_submit_deferred_intent", side_effect=submit))
+        runtime = importlib.import_module(PACKAGE + ".native_shared_cash_runtime")
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, *args):
+                return broker.now
+
+        self.enterContext(patch.object(runtime, "datetime", Clock))
+        controller._configure_native_shared_cash_driver()
+        driver = controller._native_shared_cash_driver
+        with controller._dispatcher():
+            self.synchronized_day(NOW, ("SELL", "BUY"), 200, 100)
+            self.assertEqual(driver.advance_once()["status"], "WAITING_OPEN")
+        self.assertEqual(driver.advance_once()["status"], "WAITING_SALE_TERMINAL")
+        sale, = broker.sent
+        broker.prove(sale, "PARTIALLY_FILLED", "1", "200")
+        broker.positions = ("4", "0")
+        broker.cash = "200"
+        broker.as_of = NOW + timedelta(seconds=2)
+        self.assertEqual(driver.advance_once()["status"], "WAITING_SALE_TERMINAL")
+        broker.prove(sale, "CANCELED", "1", "200", seconds=3)
+        self.assertEqual(driver.advance_once()["status"], "WAITING_SETTLED_CASH")
+        broker.as_of = NOW + timedelta(seconds=4)
+        self.assertEqual(driver.advance_once()["status"], "PURCHASES_STAGED")
+        self.assertEqual(driver.advance_once()["status"], "WAITING_ORDER_TERMINAL")
+        self.assertEqual([(leg["side"], leg["memberId"]) for leg in broker.sent], [("SELL", "a"), ("BUY", "b")])
+        self.assertEqual(Decimal(broker.sent[1]["totalSpend"]), Decimal(200))
+        self.assertEqual(driver.advance_once()["status"], "WAITING_ORDER_TERMINAL")
+        self.assertEqual(len(broker.sent), 2)
+        self.assertEqual(set(terminal_ids), {(leg["memberId"], leg["intentKey"]) for leg in broker.sent})
+
+    def test_live_ticket_limits_binance_quote_after_repricing_account_fee(self):
+        from test_native_spot_preflight import Reader, market, pre, ticket
+        from trading_runtime.artifact_governance import stable_sha256
+
+        controller = self.controller
+        controller.mode = "SMALL_LIVE"
+        fake_state = sys.modules[PACKAGE + ".state"]
+        fake_state.asset_from_symbol = lambda *args, **kwargs: "crypto"
+        fake_state.safe_float = lambda value, fallback: float(value)
+        fake_state.runtime_market_integrity_dispatch_allowed = lambda intent: (True, "")
+        spec = replace(live_sealed_specs()[1], parameters={
+            "executionTiming": "next-open", "positionSize": 100, "fee": 0.1, "slippage": 0,
+        })
+        reader = Reader(spec)
+        reader.mutations["/api/v3/exchangeInfo"] = {"symbols": [{
+            **market(spec), "quoteOrderQtyMarketAllowed": True, "quoteAssetPrecision": 8,
+        }]}
+        contract = spec.artifact["executionSizing"]["quantityContract"]
+        evidence = pre.observe_native_spot(reader, contract, side="BUY")
+        instant = datetime.now(timezone.utc) - timedelta(seconds=1)
+        observation = SimpleNamespace(
+            opening=instant, policy=rebalance.shared_cash_policy(spec.artifact["portfolioExecutionPolicy"]),
+        )
+        boundary = {
+            **opening(spec, instant, 100).to_dict(),
+            "sourceArtifactHash": spec.artifact_hash, "evaluationKey": "fake-closed-evaluation",
+            "closedBarEnd": instant.isoformat(), "closedBarHash": "c" * 64,
+        }
+        round_id = "e" * 64
+        intent_key = "sc-" + stable_sha256([round_id, spec.strategy_instance_id, "BUY"])[:32]
+        leg = {"side": "BUY", "accountFingerprint": "1" * 64, "capitalScopeHash": "2" * 64,
+               "roundId": round_id, "intentKey": intent_key, "boundary": boundary, "evaluationKey": boundary["evaluationKey"],
+               "quantity": "2", "referencePrice": "100", "totalSpend": "200", "reason": "daily"}
+        balances = projection(instant, "4", "0", "200")
+        context = {
+            **balances, "deploymentEquity": "1000", "sourceArtifactHash": spec.artifact_hash,
+            "strategyInstanceId": spec.strategy_instance_id, "nativeMarketObservation": evidence,
+            "currentQuantityContract": evidence["currentQuantityContract"],
+            "actualFeeRate": evidence["feeRate"], "asOf": evidence["asOf"],
+        }
+        actual = controller._shared_cash_order_intent(
+            spec, observation, leg, {**balances, "memberContexts": {"b": {"BUY": context}}},
+            SimpleNamespace(account_fingerprint=leg["accountFingerprint"], runtime_id="runtime-fake"),
+        )
+        order = ticket.validate_native_ticket(actual)
+        model = actual.metadata["native_quantity_model"]
+        self.assertEqual(order["clientOrderId"], intent_key)
+        self.assertLess(Decimal(str(actual.quantity)), Decimal(leg["quantity"]))
+        self.assertLessEqual(Decimal(order["quoteAmount"]) + Decimal(model["fee"]), Decimal(leg["totalSpend"]))
+
+    def test_control_revocation_proves_only_the_exact_unsent_dispatch(self):
+        dispatch = importlib.import_module(PACKAGE + ".continuous_dispatch")
+        journal = dispatch.IntentJournal(Path(self.enterContext(TemporaryDirectory())) / "continuous.sqlite3")
+        metadata = {
+            "runtime_evaluation_key": "closed-evaluation", "broker_id": "binance",
+            "deployment_id": "fixture-deployment", "portfolio_id": "two-crypto",
+            "shared_cash_round_id": "c" * 64, "shared_cash_intent_key": "sc-" + "a" * 32,
+        }
+        intent = controller_module.OrderIntent(
+            strategy_id="a", asset="crypto", symbol="BTCUSDT", side="SELL",
+            quantity=1.0, reference_price=100.0, mode="SMALL_LIVE", reason="fake", metadata=metadata,
+        )
+        old_epoch = dispatch.dispatch_authority_epoch()
+        control = dispatch.begin_control()
+        dispatch.end_control(control)
+        row = journal.enqueue(intent, expected_epoch=old_epoch)
+        self.assertIsNone(journal.claim(row["command_id"]))
+        self.assertTrue(journal.proven_never_dispatched(
+            strategy="a", symbol="BTCUSDT", side="SELL", metadata=metadata,
+        ))
+        self.assertIsNone(journal.proven_never_dispatched(
+            strategy="a", symbol="BTCUSDT", side="SELL",
+            metadata={**metadata, "shared_cash_round_id": "d" * 64},
+        ))
 
     def test_partial_terminal_sale_caps_buys_by_confirmed_cash(self):
         self.synchronized_day(NOW, ("BUY", "BUY"), 100, 100)

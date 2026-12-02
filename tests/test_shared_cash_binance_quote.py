@@ -1,0 +1,121 @@
+import ast
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_DOWN
+import importlib
+import socket
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from test_native_spot_preflight import P, SHA, Reader, base, market, pre, spec, ticket
+from trading_runtime.artifact_governance import stable_sha256
+from trading_runtime.order_management import OrderIntent
+
+
+class SharedCashBinanceQuoteTests(TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(socket, "socket", side_effect=AssertionError("network forbidden")))
+
+    def intent(self, *, allow_quote=True):
+        member = spec()
+        source = member.artifact["executionSizing"]["quantityContract"]
+        reader = Reader(member)
+        reader.mutations["/api/v3/exchangeInfo"] = {"symbols": [dict(
+            market(member), quoteOrderQtyMarketAllowed=allow_quote, quoteAssetPrecision=5,
+        )]}
+        observation = pre.observe_native_spot(reader, source, side="BUY")
+        context = {
+            **base.context(), "sourceArtifactHash": SHA, "portfolioHash": member.portfolio_hash,
+            "asOf": observation["asOf"], "currentQuantityContract": observation["currentQuantityContract"],
+            "nativeMarketObservation": observation, "actualFeeRate": observation["feeRate"],
+            "notionalReferencePrice": observation["marketReference"]["price"],
+            "accountFingerprint": "b" * 64, "capitalScopeHash": "c" * 64,
+        }
+        price = "100.123456"
+        sized = base.service.live_quantity(member, side="BUY", price=price, allocation_weight=1,
+                                           identity={"deploymentId": "deployment"}, context=context)
+        self.assertEqual(sized["status"], "READY", sized.get("reasons"))
+        model = sized["modelResult"]
+        timestamp = datetime.now(timezone.utc).isoformat()
+        round_id = "e" * 64
+        client_id = "sc-" + stable_sha256([round_id, member.strategy_instance_id, "BUY"])[:32]
+        metadata = {
+            "broker_id": "binance", "order_type": "MARKET", "deployment_id": "deployment",
+            "strategy_instance_id": member.strategy_instance_id, "source_artifact_hash": SHA,
+            "runtime_evaluation_key": "eval", "native_quantity_status": "READY", "native_quantity_model": model,
+            "native_preflight": sized["preflightBinding"],
+            "native_open_boundary": {
+                "provider": "binance", "symbol": member.symbol, "attestation": "BINANCE_WEBSOCKET",
+                "recoveryOnly": False, "promotionEligible": True, "evaluationKey": "eval",
+                "sourceArtifactHash": SHA, "rawHash": "f" * 64, "closedBarHash": "d" * 64,
+                "startTime": timestamp, "observedTime": timestamp, "open": price,
+            },
+            "shared_cash_rebalance": {"roundId": round_id, "intentKey": client_id, "quoteBudget": model["totalSpend"]},
+        }
+        return OrderIntent(member.strategy_id, "CRYPTO", member.symbol, "BUY", sized["quantityForSubmission"],
+                           float(model["fillPrice"]), "SMALL_LIVE", "fixture", metadata)
+
+    def test_market_buy_uses_exact_rounded_quote_and_round_key(self):
+        intent = self.intent()
+        function = next(node for node in ast.parse((base.APP / "live_trader/state.py").read_text(encoding="utf-8")).body
+                        if isinstance(node, ast.FunctionDef) and node.name == "live_broker_payload")
+        namespace = {"__name__": P + ".state", "__package__": P, "OrderIntent": OrderIntent, "Any": object,
+                     "safe_float": lambda value, default=0: float(value) if value is not None else default}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "<live-broker-payload>", "exec"), namespace)
+        payload = namespace[function.name](intent, idempotency_key="oms:raw:key")
+        self.assertTrue(payload["shared_cash_order"])
+        identifier = intent.metadata["shared_cash_rebalance"]["intentKey"]
+        notional = Decimal(intent.metadata["native_quantity_model"]["notional"])
+        expected = format(notional.quantize(Decimal("0.00001"), rounding=ROUND_DOWN), "f")
+        self.assertLess(Decimal(expected), notional)
+        self.assertEqual(payload["notional"], expected)
+        self.assertEqual(payload["identifier"], identifier)
+        cost = Decimal(payload["shared_cash_required_quote"])
+        self.assertGreater(cost, Decimal(expected))
+        self.assertLessEqual(cost, Decimal(intent.metadata["shared_cash_rebalance"]["quoteBudget"]))
+
+        adapters = importlib.import_module(P + ".live_adapters")
+        with patch.object(adapters, "binance_symbol_rules", return_value={"minNotional": Decimal("5")}), \
+                patch.object(adapters, "env_value", return_value="fixture"), \
+                patch.object(adapters, "binance_timestamp_ms", return_value=1000):
+            normalized = adapters.normalize_binance_spot_intent(payload)
+            request = adapters.build_binance_spot_order_request(normalized)
+        self.assertEqual(request.query["quoteOrderQty"], expected)
+        self.assertEqual(request.query["newClientOrderId"], identifier)
+        self.assertNotIn("quantity", request.query)
+        with self.assertRaisesRegex(ValueError, "EXACT_QUOTE_AMOUNT_REQUIRED"):
+            adapters.build_binance_spot_order_request({**normalized, "quoteOrderQty": "10"})
+        with patch.object(adapters, "binance_timestamp_ms", return_value=1000), \
+                self.assertRaisesRegex(ValueError, "ORDER_EVIDENCE_EXPIRED"):
+            adapters.build_binance_spot_order_request({**normalized, "shared_cash_valid_until_ms": 0})
+        brokers = importlib.import_module(P + ".brokers")
+        coordination = importlib.import_module(P + ".order_coordination")
+        with patch.object(brokers, "send_binance_signed_request", return_value={
+            "ok": True, "json": {"balances": [{"asset": "USDT", "free": str(cost)}]},
+        }):
+            funds = coordination.read_dispatch_funds(normalized)
+        self.assertEqual(funds["currency"], "USDT")
+        self.assertEqual(Decimal(funds["required"]), cost)
+        self.assertEqual(Decimal(funds["available"]), cost)
+
+    def test_changed_round_or_insufficient_budget_cannot_become_a_ticket(self):
+        high_spend = self.intent()
+        high_spend.metadata["shared_cash_rebalance"]["quoteBudget"] = "1"
+        with self.assertRaisesRegex(ValueError, "EXCEEDS_SETTLED_QUOTE_BUDGET"):
+            ticket.validate_native_ticket(high_spend)
+        other_round = self.intent()
+        other_round.metadata["shared_cash_rebalance"]["roundId"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "INTENT_IDENTITY_INVALID"):
+            ticket.validate_native_ticket(other_round)
+        with self.assertRaisesRegex(ValueError, "QUOTE_BUDGET_UNSUPPORTED"):
+            ticket.validate_native_ticket(self.intent(allow_quote=False))
+
+    def test_shared_cash_mutation_does_not_replay_timestamp_error(self):
+        brokers = importlib.import_module(P + ".brokers")
+        prepared = SimpleNamespace(method="POST")
+        rejection = {"json": {"code": -1021}}
+        with patch.object(brokers, "send_prepared_request", return_value=rejection) as send, \
+                patch.object(brokers, "refresh_binance_time_offset") as refresh:
+            self.assertEqual(brokers.send_binance_signed_request(lambda: prepared, retry_timestamp_error=False), rejection)
+        send.assert_called_once_with(prepared)
+        refresh.assert_not_called()

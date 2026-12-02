@@ -48,6 +48,15 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _command_id(strategy, symbol, side, metadata):
+    identity = {
+        "evaluation": metadata.get("runtime_evaluation_key"), "strategy": strategy,
+        "broker": metadata.get("broker_id"), "symbol": symbol, "side": side,
+        "deployment": metadata.get("deployment_id"), "portfolio": metadata.get("portfolio_id"),
+    }
+    return hashlib.sha256(_canonical(identity).encode("utf-8")).hexdigest()
+
+
 def begin_control() -> str:
     """Caller serializes this short publication with the final SAFETY fence."""
     global _AUTHORITY
@@ -63,6 +72,11 @@ def end_control(token: str) -> None:
     with _AUTHORITY_LOCK:
         _CONTROLS.discard(token)
         _AUTHORITY = (secrets.token_hex(16), bool(_CONTROLS))
+
+
+def dispatch_authority_epoch() -> str:
+    epoch, blocked = _AUTHORITY
+    return "" if blocked else epoch
 
 
 @contextmanager
@@ -131,7 +145,7 @@ class IntentJournal:
             finally:
                 connection.close()
 
-    def enqueue(self, intent: OrderIntent) -> dict[str, Any]:
+    def enqueue(self, intent: OrderIntent, *, expected_epoch: str | None = None) -> dict[str, Any]:
         payload = asdict(intent)
         metadata = payload.get("metadata") or {}
         if _META in metadata:
@@ -142,16 +156,11 @@ class IntentJournal:
         serialized = _canonical(payload)
         if len(serialized.encode("utf-8")) > _MAX_PAYLOAD:
             raise ValueError("continuous-intent-payload-too-large")
-        identity = {
-            "evaluation": evaluation, "strategy": intent.strategy_id,
-            "broker": metadata.get("broker_id"), "symbol": intent.symbol,
-            "side": intent.side, "deployment": metadata.get("deployment_id"),
-            "portfolio": metadata.get("portfolio_id"),
-        }
-        command_id = hashlib.sha256(_canonical(identity).encode("utf-8")).hexdigest()
+        command_id = _command_id(intent.strategy_id, intent.symbol, intent.side,
+                                 {**metadata, "runtime_evaluation_key": evaluation})
         payload_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
         epoch, blocked = _AUTHORITY
-        initial_state = "BLOCKED" if blocked else "QUEUED"
+        initial_state = "BLOCKED" if blocked or (expected_epoch is not None and expected_epoch != epoch) else "QUEUED"
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self._unresolved(connection):
@@ -255,6 +264,26 @@ class IntentJournal:
                 row["state"] = {"QUEUED": "INTERRUPTED", "DISPATCHING": "UNKNOWN"}.get(row["state"], row["state"])
         return rows
 
+    def proven_never_dispatched(self, *, strategy, symbol, side, metadata):
+        """Only an exact durable local refusal can prove zero broker attempts."""
+        command_id = _command_id(strategy, symbol, side, metadata)
+        with self.connection() as connection:
+            row = connection.execute("SELECT * FROM continuous_intents WHERE command_id=?", (command_id,)).fetchone()
+        if row is None or row["state"] not in {"ABORTED", "BLOCKED"}:
+            return None
+        if hashlib.sha256(row["payload"].encode("utf-8")).hexdigest() != row["payload_hash"]:
+            raise ValueError("continuous-intent-journal-hash-mismatch")
+        payload = json.loads(row["payload"])
+        if (payload["strategy_id"] != strategy or payload["symbol"] != symbol or payload["side"] != side
+                or any(payload["metadata"].get(key) != value for key, value in metadata.items())):
+            return None
+        summary = json.loads(row["result"])
+        if row["state"] == "ABORTED" or not summary or (
+            summary.get("ok") is False and summary.get("orderState") == "risk_blocked"
+        ):
+            return row["updated_at"]
+        return None
+
 
 class ContinuousDispatcher:
     """Reusable supervisor lock: complete/checkpoint the cycle, unlock, dispatch."""
@@ -272,6 +301,7 @@ class ContinuousDispatcher:
         if depth == 0:
             self._local.batch = []
             self._local.observers = []
+            self._local.after_checkpoint = []
         self._local.depth = depth + 1
         return self
 
@@ -280,10 +310,11 @@ class ContinuousDispatcher:
         self._local.depth = depth
         batch = self._local.batch if depth == 0 else []
         observers = self._local.observers if depth == 0 else []
+        after_checkpoint = self._local.after_checkpoint if depth == 0 else []
         if depth == 0:
             self._local.batch = []
         self.lock.release()
-        if not batch:
+        if not batch and not after_checkpoint:
             return False
         if exc_type is not None or self.lock.owned_by_current_thread():
             for command_id, _callback in batch:
@@ -292,17 +323,20 @@ class ContinuousDispatcher:
                 except Exception as error:
                     self.failure(error)
             return False
-        self.last_results = [self.dispatch(command_id, callback) for command_id, callback in batch]
-        outcomes = {command_id: result for (command_id, _), result in zip(batch, self.last_results)}
-        for observer in observers:
-            observer(outcomes)
+        if batch:
+            self.last_results = [self.dispatch(command_id, callback) for command_id, callback in batch]
+            outcomes = {command_id: result for (command_id, _), result in zip(batch, self.last_results)}
+            for observer in observers:
+                observer(outcomes)
+        for callback in after_checkpoint:
+            callback()
         return False
 
-    def defer(self, intent: OrderIntent, callback: Callable | None = None) -> dict[str, Any]:
+    def defer(self, intent: OrderIntent, callback: Callable | None = None, *, expected_epoch: str | None = None) -> dict[str, Any]:
         if not self.lock.owned_by_current_thread() or not getattr(self._local, "depth", 0):
             raise RuntimeError("continuous-intent-requires-cycle-boundary")
         try:
-            row = self.journal.enqueue(intent)
+            row = self.journal.enqueue(intent, expected_epoch=expected_epoch)
         except Exception as error:
             self.failure(error)
             raise
@@ -315,6 +349,11 @@ class ContinuousDispatcher:
         if not getattr(self._local, "depth", 0):
             raise RuntimeError("continuous-observer-requires-cycle-boundary")
         self._local.observers.append(callback)
+
+    def after_checkpoint(self, callback: Callable) -> None:
+        if not getattr(self._local, "depth", 0):
+            raise RuntimeError("continuous-checkpoint-observer-requires-cycle-boundary")
+        self._local.after_checkpoint.append(callback)
 
     def dispatch(self, command_id: str, callback: Callable | None = None) -> dict[str, Any]:
         if self.lock.owned_by_current_thread():

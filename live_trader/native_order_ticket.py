@@ -1,10 +1,26 @@
 """Final native ticket integrity. Valid math remains separate from order authority."""
 from __future__ import annotations
-from datetime import datetime, timezone
-from decimal import Decimal, localcontext
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_DOWN, localcontext
 import re
+from trading_runtime.artifact_governance import stable_sha256
 from .native_spot_quantity import decimal_value
 from .native_spot_preflight import timestamp
+
+
+def shared_cash_client_order_id(intent):
+    metadata = intent.metadata
+    marker = metadata.get("shared_cash_rebalance")
+    if (metadata.get("broker_id") != "binance" or metadata.get("order_type") != "MARKET"
+            or intent.side not in {"BUY", "SELL"} or not isinstance(marker, dict)
+            or re.fullmatch(r"[a-f0-9]{64}", str(marker.get("roundId") or "")) is None):
+        raise ValueError("SHARED_CASH_TICKET_ROUND_OR_ROUTE_INVALID")
+    instance = metadata.get("strategy_instance_id")
+    expected = "sc-" + stable_sha256([marker["roundId"], instance, intent.side])[:32]
+    if not instance or marker.get("intentKey") != expected:
+        raise ValueError("SHARED_CASH_TICKET_INTENT_IDENTITY_INVALID")
+    return expected
+
 
 def validate_native_ticket(intent,*,now=None):
     metadata=intent.metadata or {}
@@ -44,9 +60,31 @@ def validate_native_ticket(intent,*,now=None):
     if provider == "binance":
         from .spot_operational_bounds import validate_operational_ticket
         validate_operational_ticket(model, binding, side=intent.side, now=current)
+    shared_fields = {}
+    if "shared_cash_rebalance" in metadata:
+        shared_fields["clientOrderId"] = shared_cash_client_order_id(intent)
+        deadline = min(timestamp(boundary["startTime"]) + timedelta(seconds=30),
+                       timestamp(binding["asOf"]) + timedelta(seconds=15))
+        shared_fields["validUntilMs"] = int(deadline.timestamp() * 1000)
+        if intent.side == "BUY":
+            observation = binding["nativeMarketObservation"]
+            quote_precision = observation.get("binanceQuoteAssetPrecision")
+            if (observation.get("binanceQuoteOrderQtyMarketAllowed") is not True
+                    or type(quote_precision) is not int or not 0 <= quote_precision <= 18):
+                raise ValueError("SHARED_CASH_BINANCE_QUOTE_BUDGET_UNSUPPORTED")
+            with localcontext() as precision:
+                precision.prec = 2048
+                cap = decimal_value(metadata["shared_cash_rebalance"].get("quoteBudget"), "settled all-in quote budget", positive=True)
+                if notional + fee > cap:
+                    raise ValueError("SHARED_CASH_TICKET_EXCEEDS_SETTLED_QUOTE_BUDGET")
+                notional = notional.quantize(Decimal(1).scaleb(-quote_precision), rounding=ROUND_DOWN)
+                if notional <= 0 or notional < decimal_value(binding["sourceQuantityContract"]["minNotional"], "minimum notional"):
+                    raise ValueError("SHARED_CASH_TICKET_QUOTE_BELOW_PRECISION")
+                rate = decimal_value(model["feeRateUsed"], "conservative fee")
+                shared_fields["requiredQuoteAmount"] = format(notional * (1 + rate), "f")
     text=format(notional,"f")
     text=text.rstrip("0").rstrip(".") if "." in text else text
-    return {"quoteAmount":text,"quantity":model["quantity"],"orderAuthorityGranted":False,"actualFillQuantityGuaranteed":False}
+    return {"quoteAmount":text,"quantity":model["quantity"],"orderAuthorityGranted":False,"actualFillQuantityGuaranteed":False,**shared_fields}
 
 def native_upbit_quote_amount(intent,*,now=None):
     if intent.side!="BUY" or intent.metadata.get("broker_id")!="upbit":

@@ -2,7 +2,8 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
-from decimal import Decimal
+from decimal import Decimal, localcontext
+import re
 from trading_runtime.artifact_governance import stable_sha256, safe_file_token
 from . import paper_candidate_inbox as inbox
 from .account_profiles import saved_account_profiles
@@ -11,6 +12,39 @@ from .native_spot_quantity import sizing_from_artifact, decimal_value
 from .native_spot_preflight import observe_native_spot
 from .read_only_account import ReadOnlyBrokerReader, runtime_settings, ReadFailure
 from .verified_terminal_cache import VerifiedTerminalCache,terminal_identity,terminal_proof
+
+
+def _shared_dispatch(row):
+    metadata = row.get("metadata") or {}
+    return "shared_cash_round_id" in metadata or "shared_cash_intent_key" in metadata
+
+
+def _shared_presend_rejected(row):
+    return (row.get("state") == "risk_blocked" and row.get("queue_state") == "blocked"
+            and not row.get("broker_response") and not row.get("broker_outcome_ambiguous")
+            and row.get("physical_attempt_count", 0) == 0)
+
+
+def _shared_request_hash(row, proof):
+    request = row.get("broker_request")
+    if (not isinstance(request, dict)
+            or (proof.get("sharedCashTerminal") or {}).get("requestHash") != stable_sha256(request)):
+        raise ValueError("OWNED_SHARED_CASH_TERMINAL_REQUEST_CHANGED")
+
+
+def _shared_placement_matches(row, order, client):
+    if order.get("clientOrderId") == client:
+        return True
+    # Cancellation can replace the original venue client ID. The previously
+    # persisted placement binds that ID to this exact symbol/order/time.
+    ack = row.get("broker_response") or {}
+    placed = ack.get("json") or {}
+    return (order.get("status") == "CANCELED" and ack.get("ok") is True
+            and placed.get("clientOrderId") == client
+            and placed.get("symbol") == order.get("symbol")
+            and placed.get("orderId") == order.get("orderId")
+            and placed.get("transactTime") == order.get("time"))
+
 
 def current_deployment(deployment_id,specs,roots):
     matches=[]
@@ -44,7 +78,8 @@ def current_deployment(deployment_id,specs,roots):
 
 
 class NativeSpotRuntime:
-    def __init__(self,root,deployment_id,specs,*,reader=None,roots=None,deployment_reader=None,dispatch_reader=None):
+    def __init__(self,root,deployment_id,specs,*,reader=None,roots=None,deployment_reader=None,dispatch_reader=None,
+                 settled_order_observer=None):
         self.store=OwnedCapitalStore(Path(root)/"logs"/"native_owned_capital.sqlite3")
         self.terminal_cache=VerifiedTerminalCache(Path(root)/"logs"/"verified_terminal_order_cache.sqlite3")
         self.deployment_id=deployment_id;self.specs=tuple(specs)
@@ -53,6 +88,7 @@ class NativeSpotRuntime:
         self.deployment_reader=deployment_reader or current_deployment
         self._position_context=None
         self.dispatch_reader=dispatch_reader
+        self.settled_order_observer = settled_order_observer
 
     def scope(self):
         before=stable_sha256(self.reader.settings)
@@ -91,14 +127,140 @@ class NativeSpotRuntime:
         if type(stamp)is not int or not 0<=datetime.now(timezone.utc).timestamp()-stamp/1000<=15:raise ValueError("OWNED_MARK_STALE")
         return str(decimal_value(response[0].get("trade_price"),"owned mark",positive=True))
 
-    def sync_owned_fills(self,scope):
-        from .live_adapters import sign_binance_query, build_upbit_authorization
+    def _binance_read(self, path, query, *, timestamp=None):
+        from .live_adapters import sign_binance_query
+
+        if timestamp is None:
+            clock, _ = self.reader._get("binance", "/api/v3/time")
+            timestamp = clock.get("serverTime")
+        if type(timestamp) is not int or timestamp <= 0:
+            raise ValueError("OWNED_BINANCE_SERVER_TIME_UNPROVEN")
+        signed = sign_binance_query(
+            {**query, "timestamp": timestamp, "recvWindow": 5000},
+            self.reader.settings["BINANCE_API_SECRET"],
+        )
+        return self.reader._get(
+            "binance", path, query=signed,
+            headers={"X-MBX-APIKEY": self.reader.settings["BINANCE_API_KEY"]},
+        )[0]
+
+    def _binance_terminal(self, scope, spec, row, identity):
+        broker_order = identity["brokerOrderId"]
+        if not broker_order.isascii() or not broker_order.isdigit():
+            raise ValueError("OWNED_BROKER_ORDER_ID_INVALID")
+        params = {"symbol": spec.symbol, "orderId": int(broker_order)}
+        order = self._binance_read("/api/v3/order", params)
+        side = row["side"]
+        if (order.get("symbol") != spec.symbol or str(order.get("orderId")) != broker_order
+                or order.get("side") != side):
+            raise ValueError("OWNED_BROKER_ORDER_IDENTITY_MISMATCH")
+        if order.get("status") not in {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}:
+            raise ValueError("OWNED_ORDER_TERMINAL_FILL_TRUTH_PENDING")
+        trades = self._binance_read("/api/v3/myTrades", {**params, "limit": 1000})
+        if not isinstance(trades, list) or len(trades) >= 1000:
+            raise ValueError("OWNED_TRADES_PAGINATION_UNPROVEN")
+        contract = sizing_from_artifact(spec.artifact)["quantityContract"]
+        metadata = row["metadata"]
+        shared = _shared_dispatch(row)
+        venue_time = order.get("updateTime")
+        executed = decimal_value(order.get("executedQty"), "actual executed quantity")
+        fills = []
+        with localcontext() as precision:
+            precision.prec = 2048
+            total = gross = quote_fees = Decimal(0)
+            for trade in trades:
+                if (trade.get("symbol") != spec.symbol or str(trade.get("orderId")) != broker_order
+                        or type(trade.get("isBuyer")) is not bool
+                        or ("BUY" if trade["isBuyer"] else "SELL") != side):
+                    raise ValueError("OWNED_TRADE_EXACT_ORDER_MISMATCH")
+                quantity = decimal_value(trade.get("qty"), "actual trade quantity", positive=True)
+                price = decimal_value(trade.get("price"), "actual trade price", positive=True)
+                asset = trade.get("commissionAsset")
+                currency = "BASE" if asset == contract["baseCurrency"] else asset
+                stamp = trade["time"]
+                fee = trade.get("commission")
+                if shared:
+                    order_time = order.get("time")
+                    trade_id = trade.get("id")
+                    if (type(trade_id) is not int or trade_id < 0
+                            or type(order_time) is not int or type(venue_time) is not int
+                            or type(stamp) is not int or not 0 < order_time <= stamp <= venue_time):
+                        raise ValueError("OWNED_SHARED_CASH_TRADE_TIME_UNPROVEN")
+                    amount = decimal_value(trade.get("quoteQty"), "actual trade quote amount", positive=True)
+                    if amount != quantity * price:
+                        raise ValueError("OWNED_SHARED_CASH_TRADE_QUOTE_UNPROVEN")
+                    gross += amount
+                    paid = decimal_value(fee, "actual trade fee")
+                    if currency == scope["quoteCurrency"]:
+                        quote_fees += paid
+                    elif paid and (currency != "BASE" or side == "SELL"):
+                        raise ValueError("OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED")
+                    elif not paid:
+                        currency = scope["quoteCurrency"]
+                total += quantity
+                fills.append(self._fill(
+                    scope, spec, row, str(trade["id"]), quantity, price, fee, currency,
+                    datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat(),
+                ))
+            if total != executed:
+                raise ValueError("OWNED_TRADES_TOTAL_DIFFERS_FROM_ORDER")
+            proof = terminal_proof(
+                identity, fills, broker_response=order,
+                executed_quantity=order["executedQty"], all_trades=trades,
+            )
+            if shared:
+                request = row.get("broker_request") or {}
+                client = request.get("identifier")
+                local_quantity = decimal_value(
+                    request.get("quantity"), "requested quantity", positive=True,
+                )
+                order_time = order.get("time")
+                if (metadata.get("native_deployment_scope_hash") != scope["scopeHash"]
+                        or not isinstance(client, str) or not re.fullmatch(r"sc-[a-f0-9]{32}", client)
+                        or client != metadata.get("shared_cash_intent_key")
+                        or not _shared_placement_matches(row, order, client)
+                        or request.get("symbol") != spec.symbol or request.get("side") != side
+                        or request.get("order_type") != "MARKET" or order.get("type") != "MARKET"
+                        or type(order_time) is not int or type(venue_time) is not int
+                        or not 0 < order_time <= venue_time
+                        or gross != decimal_value(order.get("cummulativeQuoteQty"), "order executed quote")
+                        or (order["status"] == "FILLED" and executed == 0)
+                        or (order["status"] == "REJECTED" and executed != 0)):
+                    raise ValueError("OWNED_SHARED_CASH_EXACT_TERMINAL_ORDER_UNPROVEN")
+                if side == "SELL":
+                    if (decimal_value(order.get("origQty"), "sell ordered quantity") != local_quantity
+                            or executed > local_quantity or quote_fees > gross
+                            or (order["status"] == "FILLED" and executed != local_quantity)):
+                        raise ValueError("OWNED_SHARED_CASH_SELL_TOTAL_UNPROVEN")
+                else:
+                    cap = decimal_value(
+                        request.get("shared_cash_quote_amount"), "buy broker quote cap", positive=True,
+                    )
+                    if (decimal_value(request.get("notional"), "buy request quote") != cap
+                            or decimal_value(order.get("origQuoteOrderQty"), "buy ordered quote") != cap
+                            or gross > cap):
+                        raise ValueError("OWNED_SHARED_CASH_BUY_QUOTE_CAP_UNPROVEN")
+                proof["sharedCashTerminal"] = {
+                    "clientOrderId": client, "settledThroughMilliseconds": venue_time,
+                    "lastTradeMilliseconds": max((trade["time"] for trade in trades), default=0),
+                    "requestHash": stable_sha256(request),
+                    "quoteDebit": str(gross + quote_fees) if side == "BUY" else "0",
+                    "netProceeds": str(gross - quote_fees) if side == "SELL" else "0",
+                }
+        return fills, proof
+
+    def _dispatch_rows(self):
         if self.dispatch_reader is None:
             from . import state
             rows=state.PROGRAM_LEDGER.order_dispatch_rows(1000000)
         else:rows=self.dispatch_reader()
         if not isinstance(rows,list) or len(rows)>=1000000:raise ValueError("OWNED_DISPATCH_HISTORY_INCOMPLETE")
-        pending=[];verified=[]
+        return rows
+
+    def sync_owned_fills(self,scope, *, collect_shared=False):
+        from .live_adapters import build_upbit_authorization
+        rows = self._dispatch_rows()
+        pending=[];verified=[];shared_orders=[]
         members={s.strategy_instance_id:s for s in self.specs}
         for row in rows:
             metadata=row.get("metadata") or {}
@@ -108,36 +270,29 @@ class NativeSpotRuntime:
                 raise ValueError("OWNED_DISPATCH_SCOPE_UNPROVEN")
             broker_order=str(row.get("broker_order_id") or "")
             if broker_order in {"","-"}:
-                if row.get("state") not in {"risk_blocked","adapter_blocked","rejected"}:raise ValueError("OWNED_DISPATCH_UNRESOLVED")
+                known_reject = _shared_presend_rejected(row) if _shared_dispatch(row) else (
+                    row.get("state") in {"risk_blocked", "adapter_blocked", "rejected"}
+                )
+                if not known_reject:
+                    raise ValueError("OWNED_DISPATCH_UNRESOLVED")
                 continue
-            spec=members[sid];contract=sizing_from_artifact(spec.artifact)["quantityContract"]
+            spec=members[sid]
             identity=terminal_identity(scope,spec,row)
             cached=self.terminal_cache.get(identity)
             if cached is not None:
+                if _shared_dispatch(row):
+                    _shared_request_hash(row, cached["proof"])
+                    shared_orders.append((row, cached["proof"]))
                 pending.extend((fill,row) for fill in cached['receipts'])
                 continue
             first=len(pending)
             if spec.provider=="binance":
-                clock,_=self.reader._get("binance","/api/v3/time")
-                def get(path,query):
-                    signed=sign_binance_query({**query,"timestamp":clock["serverTime"],"recvWindow":5000},self.reader.settings["BINANCE_API_SECRET"])
-                    return self.reader._get("binance",path,query=signed,headers={"X-MBX-APIKEY":self.reader.settings["BINANCE_API_KEY"]})[0]
-                if not broker_order.isascii() or not broker_order.isdigit():raise ValueError("OWNED_BROKER_ORDER_ID_INVALID")
-                params={"symbol":spec.symbol,"orderId":int(broker_order)}
-                order=get("/api/v3/order",params)
-                if order.get("symbol")!=spec.symbol or str(order.get("orderId"))!=broker_order or order.get("side")!=row.get("side") or order.get("status") not in {"FILLED","CANCELED","EXPIRED","REJECTED"}:
-                    raise ValueError("OWNED_ORDER_TERMINAL_FILL_TRUTH_PENDING")
-                trades=get("/api/v3/myTrades",{**params,"limit":1000})
-                if not isinstance(trades,list) or len(trades)>=1000:raise ValueError("OWNED_TRADES_PAGINATION_UNPROVEN")
-                total=Decimal(0)
-                for t in trades:
-                    if t.get("symbol")!=spec.symbol or str(t.get("orderId"))!=broker_order or type(t.get("isBuyer")) is not bool or ("BUY" if t["isBuyer"] else "SELL")!=row.get("side"):
-                        raise ValueError("OWNED_TRADE_EXACT_ORDER_MISMATCH")
-                    quantity=decimal_value(t.get("qty"),"actual trade quantity",positive=True);price=decimal_value(t.get("price"),"actual trade price",positive=True)
-                    total+=quantity
-                    asset=t.get("commissionAsset");currency="BASE" if asset==contract["baseCurrency"] else asset
-                    pending.append((self._fill(scope,spec,row,str(t["id"]),quantity,price,t.get("commission"),currency,datetime.fromtimestamp(t["time"]/1000,timezone.utc).isoformat()),row))
-                if total!=decimal_value(order.get("executedQty"),"actual executed quantity"):raise ValueError("OWNED_TRADES_TOTAL_DIFFERS_FROM_ORDER")
+                fills, proof = self._binance_terminal(scope, spec, row, identity)
+                pending.extend((fill, row) for fill in fills)
+                verified.append((identity, fills, proof))
+                if _shared_dispatch(row):
+                    shared_orders.append((row, proof))
+                continue
             else:
                 query={"uuid":broker_order}
                 order,_=self.reader._get("upbit","/v1/order",query=query,headers={"Authorization":build_upbit_authorization(self.reader.settings["UPBIT_ACCESS_KEY"],self.reader.settings["UPBIT_SECRET_KEY"],query)})
@@ -153,7 +308,6 @@ class NativeSpotRuntime:
                 # Final immutable order-level receipt avoids reassigning a changing
                 # cumulative paid_fee to partial trades. Actual VWAP is exact Decimal.
                 if volume:
-                    from decimal import localcontext
                     with localcontext() as precision:
                         precision.prec=2048
                         funds=sum((decimal_value(t.get("funds"),"trade funds",positive=True) for t in trades),Decimal(0))
@@ -165,11 +319,218 @@ class NativeSpotRuntime:
         for fill,row in sorted(pending,key=lambda pair:(pair[0]["occurredAt"],pair[0]["eventId"])):
             self.store.append_verified_fill(scope,fill,{"brokerOrderId":str(row["broker_order_id"]),"metadata":row["metadata"],"persistedDispatchVerified":True})
         for identity,fills,proof in verified:self.terminal_cache.put(identity,fills,proof)
+        if collect_shared:
+            latest = max((datetime.fromisoformat(fill["occurredAt"]) for fill, _ in pending), default=None)
+            return latest, shared_orders
         return len(pending)
 
     @staticmethod
     def _fill(scope,spec,row,event,quantity,price,fee,currency,occurred):
         return {"eventId":spec.provider+":"+scope["accountFingerprint"]+":"+spec.symbol+":"+str(row["broker_order_id"])+":"+event,"brokerOrderId":str(row["broker_order_id"]),"strategyInstanceId":spec.strategy_instance_id,"symbol":spec.symbol,"side":row["side"],"quantity":str(quantity),"price":str(price),"fee":str(fee),"feeCurrency":currency,"occurredAt":occurred,"accountFingerprint":scope["accountFingerprint"]}
+
+    def _shared_scope(self, observation):
+        scope = self.scope()
+        specs = {spec.strategy_instance_id: spec for spec in self.specs}
+        if (observation.deployment_id != scope["deploymentId"]
+                or scope["quoteCurrency"] != "USDT"
+                or observation.policy.base_currency != scope["quoteCurrency"]
+                or set(specs) != observation.prices.keys()
+                or any(spec.broker_id != "binance" or spec.portfolio_hash != observation.portfolio_hash
+                       for spec in specs.values())):
+            raise ValueError("OWNED_SHARED_CASH_BINANCE_SCOPE_UNPROVEN")
+        return scope, specs
+
+    def shared_cash_terminal_order(self, observation, member_id, leg, *, idempotency_key, now=None):
+        """Join the planned leg to its exact dispatched order and immutable venue fills."""
+        from .native_spot_preflight import timestamp
+
+        scope, specs = self._shared_scope(observation)
+        spec = specs[member_id]
+        member = observation.evidence[member_id]
+        expected = {
+            "memberId": member_id, "opening": observation.opening.isoformat(),
+            "portfolioHash": spec.portfolio_hash, "deploymentId": scope["deploymentId"],
+            "capitalScopeHash": scope["scopeHash"], "accountFingerprint": scope["accountFingerprint"],
+            "boundaryHash": member["boundaryHash"], "evaluationKey": member["evaluationKey"],
+            "sourceArtifactHash": spec.artifact_hash,
+        }
+        if (any(leg.get(key) != value for key, value in expected.items())
+                or not leg.get("roundId") or not leg.get("intentKey")
+                or leg.get("side") not in {"BUY", "SELL"}):
+            raise ValueError("OWNED_SHARED_CASH_PLANNED_LEG_SCOPE_CHANGED")
+        if self.dispatch_reader is None:
+            from . import state
+
+            row = state.PROGRAM_LEDGER.order_dispatch_for_idempotency_key(idempotency_key)
+        else:
+            rows = [item for item in self._dispatch_rows() if item.get("idempotency_key") == idempotency_key]
+            if len(rows) > 1:
+                raise ValueError("OWNED_SHARED_CASH_AMBIGUOUS_DISPATCH")
+            row = rows[0] if rows else None
+        if row is None:
+            return None
+        no_broker = str(row.get("broker_order_id") or "") in {"", "-"}
+        if no_broker and not _shared_presend_rejected(row):
+            return {"status": "UNKNOWN"}
+        metadata = row.get("metadata") or {}
+        request = row.get("broker_request") or {}
+        requested = decimal_value(request.get("quantity"), "dispatch quantity", positive=True)
+        planned = decimal_value(leg.get("quantity"), "planned quantity", positive=True)
+        if (row.get("idempotency_key") != idempotency_key or row.get("symbol") != spec.symbol
+                or row.get("side") != leg["side"] or row.get("broker_id") != "binance"
+                or metadata.get("deployment_id") != scope["deploymentId"]
+                or metadata.get("strategy_instance_id") != member_id
+                or metadata.get("source_artifact_hash") != spec.artifact_hash
+                or metadata.get("portfolio_hash") != spec.portfolio_hash
+                or metadata.get("native_account_fingerprint") != scope["accountFingerprint"]
+                or metadata.get("shared_cash_round_id") != leg["roundId"]
+                or metadata.get("shared_cash_intent_key") != leg["intentKey"]
+                or metadata.get("runtime_evaluation_key") != leg["evaluationKey"]
+                or metadata.get("native_deployment_scope_hash") != scope["scopeHash"]
+                or request.get("identifier") != leg["intentKey"]
+                or requested > planned or (leg["side"] == "SELL" and requested != planned)):
+            raise ValueError("OWNED_SHARED_CASH_DISPATCH_LEG_MISMATCH")
+        correlation = {
+            "intentKey": leg["intentKey"], "evaluationKey": leg["evaluationKey"],
+            "capitalScopeHash": scope["scopeHash"], "accountFingerprint": scope["accountFingerprint"],
+        }
+        if no_broker:
+            checked = now or datetime.now(timezone.utc)
+            if checked < timestamp(leg.get("claimedAt")) or self.scope() != scope:
+                raise ValueError("OWNED_SHARED_CASH_TERMINAL_OBSERVATION_TIME_UNPROVEN")
+            return {
+                **correlation, "observedAt": checked.isoformat(), "reconciled": True, "status": "REJECTED",
+                "filledQuantity": "0", "netProceeds": "0", "quoteDebit": "0",
+            }
+        identity = terminal_identity(scope, spec, row)
+        cached = self.terminal_cache.get(identity)
+        if cached is None:
+            try:
+                fills, proof = self._binance_terminal(scope, spec, row, identity)
+            except ValueError as error:
+                if str(error) != "OWNED_ORDER_TERMINAL_FILL_TRUTH_PENDING":
+                    raise
+                return {"status": "UNKNOWN"}
+        else:
+            fills, proof = cached["receipts"], cached["proof"]
+        _shared_request_hash(row, proof)
+        facts = proof.get("sharedCashTerminal") or {}
+        observed_at = now or datetime.now(timezone.utc)
+        venue_time = facts.get("settledThroughMilliseconds")
+        if (facts.get("clientOrderId") != request["identifier"] or type(venue_time) is not int
+                or venue_time <= 0 or venue_time > int(observed_at.timestamp() * 1000) + 15_000
+                or observed_at < timestamp(leg.get("claimedAt"))):
+            raise ValueError("OWNED_SHARED_CASH_TERMINAL_OBSERVATION_TIME_UNPROVEN")
+        if self.scope() != scope:
+            raise ValueError("NATIVE_CAPITAL_CURRENT_BINDING_CHANGED_DURING_READ")
+        if cached is None:
+            self.terminal_cache.put(identity, fills, proof)
+        return {
+            **correlation,
+            "brokerOrderId": identity["brokerOrderId"], "clientOrderId": facts["clientOrderId"],
+            "observedAt": observed_at.isoformat(), "settledThroughMilliseconds": venue_time,
+            "reconciled": True, "status": proof["terminalStatus"], "filledQuantity": proof["executedQuantity"],
+            "netProceeds": facts["netProceeds"], "quoteDebit": facts["quoteDebit"],
+        }
+
+    def shared_cash_projection(self, observation, terminal_sales=None, *, now=None):
+        """Reconcile the owned ledger against a signed balance read after terminal fills."""
+        from .native_spot_preflight import timestamp, valid_observation
+
+        started = now or datetime.now(timezone.utc)
+        scope, specs = self._shared_scope(observation)
+        terminal_sales = terminal_sales or {}
+        if any(key not in specs or sale.get("capitalScopeHash") != scope["scopeHash"]
+               or sale.get("accountFingerprint") != scope["accountFingerprint"]
+               or sale.get("evaluationKey") != observation.evidence[key]["evaluationKey"]
+               or sale.get("reconciled") is not True
+               or not observation.opening <= timestamp(sale.get("observedAt")) <= started
+               for key, sale in terminal_sales.items()):
+            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_SCOPE_CHANGED")
+        last_fill, shared_orders = self.sync_owned_fills(scope, collect_shared=True)
+        projection = self.store.project(scope, observation.prices)
+        owned_cash = decimal_value(projection["ownedCash"], "deployment-owned cash")
+        contexts = {}
+        base_assets = {}
+        for key, spec in specs.items():
+            contract = sizing_from_artifact(spec.artifact)["quantityContract"]
+            if contract["contractHash"] != observation.contracts[key]["contractHash"]:
+                raise ValueError("OWNED_SHARED_CASH_MEMBER_QUANTITY_CONTRACT_CHANGED")
+            base_assets[key] = contract["baseCurrency"]
+            contexts[key] = {}
+            for side in ("BUY", "SELL"):
+                evidence = observe_native_spot(self.reader, contract, side=side, now=now)
+                if (evidence.get("profileId") != scope["accountProfileId"]
+                        or evidence.get("currency") != scope["quoteCurrency"]
+                        or decimal_value(evidence.get("availableCash"), "observed available cash") < owned_cash):
+                    raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_NOT_AVAILABLE")
+                contexts[key][side] = evidence
+        if scope["quoteCurrency"] == "USDT":
+            from .account_currency_limits import refresh_conversion_observation
+
+            refresh_conversion_observation(self.reader, native_currency="USDT", broker_id="binance")
+
+        # Exchange account snapshots can lag order/trade history. Both the free
+        # amount and the account's position in the exchange timeline must agree.
+        account = self._binance_read("/api/v3/account", {"omitZeroBalances": "false"})
+        completed = now or datetime.now(timezone.utc)
+        update = account.get("updateTime")
+        if (account.get("canTrade") is not True or not isinstance(account.get("balances"), list)
+                or type(update) is not int or not 0 <= update <= int(completed.timestamp() * 1000) + 15_000):
+            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ACCOUNT_UNPROVEN")
+        if last_fill is not None and update < int(round(last_fill.timestamp() * 1000)):
+            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ACCOUNT_STALE")
+        balances = {}
+        relevant = set(base_assets.values()) | {scope["quoteCurrency"]}
+        for balance in account["balances"]:
+            asset = balance.get("asset")
+            if asset in relevant:
+                if asset in balances:
+                    raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ASSET_AMBIGUOUS")
+                balances[asset] = decimal_value(balance.get("free"), "exchange free balance")
+        free_cash = balances.get(scope["quoteCurrency"])
+        if free_cash is None or free_cash < owned_cash:
+            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_NOT_AVAILABLE")
+        if not 0 <= (completed - started).total_seconds() <= 15 or self.scope() != scope:
+            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_OBSERVATION_STALE")
+        common = {
+            **projection, "deploymentId": self.deployment_id, "portfolioHash": observation.portfolio_hash,
+            "quoteCurrency": scope["quoteCurrency"], "accountFingerprint": scope["accountFingerprint"],
+            "accountKnown": True, "accountFresh": True, "reconciliationRequired": False,
+        }
+        for key, spec in specs.items():
+            free_base = balances.get(base_assets[key], Decimal(0))
+            if free_base < decimal_value(projection["ownedPositions"][key], "deployment-owned position"):
+                raise ValueError("OWNED_SHARED_CASH_DEPLOYMENT_POSITION_UNAVAILABLE")
+            for side, evidence in contexts[key].items():
+                valid_observation(evidence, observation.contracts[key], side=side, now=completed)
+                contexts[key][side] = {
+                    **common, "sourceArtifactHash": spec.artifact_hash, "strategyInstanceId": key,
+                    "asOf": evidence["asOf"], "availableCash": str(owned_cash),
+                    "availableAssetQuantity": str(free_base), "actualFeeRate": evidence["feeRate"],
+                    "currentQuantityContract": evidence["currentQuantityContract"],
+                    "nativeMarketObservation": evidence,
+                    "notionalReferencePrice": (evidence.get("marketReference") or {}).get("price"),
+                    "exactOpenBoundary": observation.boundary_receipts[key],
+                }
+        settle = self.settled_order_observer
+        if settle is None and self.dispatch_reader is None and shared_orders:
+            from .order_coordination import LiveOrderCoordination
+
+            settle = LiveOrderCoordination().reconcile_shared_cash_order
+        if settle is not None:
+            settlement = {
+                "asOf": completed.isoformat(), "accountUpdateMilliseconds": update,
+                "accountFingerprint": scope["accountFingerprint"], "capitalScopeHash": scope["scopeHash"],
+                "balanceResponseHash": stable_sha256(account), "ownedCash": str(owned_cash),
+                "quoteCurrency": scope["quoteCurrency"], "freeQuote": str(free_cash),
+            }
+            for row, proof in shared_orders:
+                settle(row, proof, settlement, settings=self.reader.settings)
+        return {
+            **common, "asOf": completed.isoformat(), "availableCash": str(owned_cash),
+            "accountUpdateMilliseconds": update, "memberContexts": contexts,
+        }
 
     def context(self,spec,side,price,specs,boundary):
         try:
