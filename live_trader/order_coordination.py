@@ -346,6 +346,10 @@ def read_dispatch_funds(intent):
             required = _positive(intent.get("shared_cash_required_quote"))
             if required < notional:
                 raise CoordinationError("COORDINATION_SHARED_CASH_FEE_RESERVE_INVALID")
+        elif side == "BUY" and "native_spot_quote_amount" in intent:
+            required = _positive(intent.get("native_spot_required_quote"))
+            if required < notional or intent["native_spot_quote_amount"] != intent.get("quote_order_qty"):
+                raise CoordinationError("COORDINATION_NATIVE_SPOT_FEE_RESERVE_INVALID")
         elif side != "BUY":
             required = quantity
     elif broker == "binance-futures":

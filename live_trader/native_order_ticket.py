@@ -22,6 +22,21 @@ def shared_cash_client_order_id(intent):
     return expected
 
 
+def _binance_quote_reservation(notional, binding, fee_rate, error_prefix):
+    observation = binding["nativeMarketObservation"]
+    quote_precision = observation.get("binanceQuoteAssetPrecision")
+    if (observation.get("binanceQuoteOrderQtyMarketAllowed") is not True
+            or type(quote_precision) is not int or not 0 <= quote_precision <= 18):
+        raise ValueError(error_prefix + "BINANCE_QUOTE_BUDGET_UNSUPPORTED")
+    with localcontext() as precision:
+        precision.prec = 2048
+        amount = notional.quantize(Decimal(1).scaleb(-quote_precision), rounding=ROUND_DOWN)
+        minimum = decimal_value(binding["sourceQuantityContract"]["minNotional"], "minimum notional")
+        if amount <= 0 or amount < minimum:
+            raise ValueError(error_prefix + "TICKET_QUOTE_BELOW_PRECISION")
+        return amount, format(amount * (1 + fee_rate), "f")
+
+
 def validate_native_ticket(intent,*,now=None):
     metadata=intent.metadata or {}
     if metadata.get('broker_id')=='kis' or (metadata.get('native_quantity_model') or {}).get('version')=='kis-equity-operational-quantity-v2':
@@ -67,24 +82,33 @@ def validate_native_ticket(intent,*,now=None):
                        timestamp(binding["asOf"]) + timedelta(seconds=15))
         shared_fields["validUntilMs"] = int(deadline.timestamp() * 1000)
         if intent.side == "BUY":
-            observation = binding["nativeMarketObservation"]
-            quote_precision = observation.get("binanceQuoteAssetPrecision")
-            if (observation.get("binanceQuoteOrderQtyMarketAllowed") is not True
-                    or type(quote_precision) is not int or not 0 <= quote_precision <= 18):
-                raise ValueError("SHARED_CASH_BINANCE_QUOTE_BUDGET_UNSUPPORTED")
             with localcontext() as precision:
                 precision.prec = 2048
                 cap = decimal_value(metadata["shared_cash_rebalance"].get("quoteBudget"), "settled all-in quote budget", positive=True)
                 if notional + fee > cap:
                     raise ValueError("SHARED_CASH_TICKET_EXCEEDS_SETTLED_QUOTE_BUDGET")
-                notional = notional.quantize(Decimal(1).scaleb(-quote_precision), rounding=ROUND_DOWN)
-                if notional <= 0 or notional < decimal_value(binding["sourceQuantityContract"]["minNotional"], "minimum notional"):
-                    raise ValueError("SHARED_CASH_TICKET_QUOTE_BELOW_PRECISION")
-                rate = decimal_value(model["feeRateUsed"], "conservative fee")
-                shared_fields["requiredQuoteAmount"] = format(notional * (1 + rate), "f")
+            rate = decimal_value(model["feeRateUsed"], "conservative fee")
+            notional, shared_fields["requiredQuoteAmount"] = _binance_quote_reservation(
+                notional, binding, rate, "SHARED_CASH_"
+            )
     text=format(notional,"f")
     text=text.rstrip("0").rstrip(".") if "." in text else text
     return {"quoteAmount":text,"quantity":model["quantity"],"orderAuthorityGranted":False,"actualFillQuantityGuaranteed":False,**shared_fields}
+
+
+def native_binance_quote_reservation(intent, *, now=None):
+    metadata = intent.metadata
+    if (metadata.get("broker_id") != "binance" or intent.side != "BUY"
+            or str(metadata.get("order_type") or "").upper() != "MARKET"
+            or "shared_cash_rebalance" in metadata):
+        raise ValueError("NATIVE_SPOT_BINANCE_ORDINARY_BUY_ONLY")
+    ticket = validate_native_ticket(intent, now=now)
+    rate = decimal_value(metadata["native_quantity_model"]["feeRateUsed"], "conservative fee")
+    quote, required = _binance_quote_reservation(
+        Decimal(ticket["quoteAmount"]), metadata["native_preflight"], rate, "NATIVE_SPOT_"
+    )
+    return format(quote, "f"), required
+
 
 def native_upbit_quote_amount(intent,*,now=None):
     if intent.side!="BUY" or intent.metadata.get("broker_id")!="upbit":

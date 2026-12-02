@@ -23366,6 +23366,12 @@ def live_broker_payload(
             amount = ticket["quoteAmount"]
             shared_cash_fields.update(notional=amount, shared_cash_quote_amount=amount,
                                       shared_cash_required_quote=ticket["requiredQuoteAmount"])
+    elif (broker_id == "binance" and intent.side == "BUY" and order_type.upper() == "MARKET"
+          and "native_open_boundary" in metadata):
+        from .native_order_ticket import native_binance_quote_reservation
+        amount, required = native_binance_quote_reservation(intent)
+        shared_cash_fields.update(notional=amount, native_spot_quote_amount=amount,
+                                  native_spot_required_quote=required)
     elif broker_id == "upbit":
         if order_type.lower() == "price":
             if "native_open_boundary" in metadata:

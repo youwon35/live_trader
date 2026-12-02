@@ -2,7 +2,10 @@ import ast
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
 import importlib
+import os
+from pathlib import Path
 import socket
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -16,10 +19,11 @@ class SharedCashBinanceQuoteTests(TestCase):
     def setUp(self):
         self.enterContext(patch.object(socket, "socket", side_effect=AssertionError("network forbidden")))
 
-    def intent(self, *, allow_quote=True):
+    def intent(self, *, allow_quote=True, position_percent=5, cash="700"):
         member = spec()
+        member.parameters["positionSize"] = position_percent
         source = member.artifact["executionSizing"]["quantityContract"]
-        reader = Reader(member)
+        reader = Reader(member, cash=cash)
         reader.mutations["/api/v3/exchangeInfo"] = {"symbols": [dict(
             market(member), quoteOrderQtyMarketAllowed=allow_quote, quoteAssetPrecision=5,
         )]}
@@ -30,6 +34,7 @@ class SharedCashBinanceQuoteTests(TestCase):
             "nativeMarketObservation": observation, "actualFeeRate": observation["feeRate"],
             "notionalReferencePrice": observation["marketReference"]["price"],
             "accountFingerprint": "b" * 64, "capitalScopeHash": "c" * 64,
+            "deploymentEquity": cash, "availableCash": cash,
         }
         price = "100.123456"
         sized = base.service.live_quantity(member, side="BUY", price=price, allocation_weight=1,
@@ -55,14 +60,18 @@ class SharedCashBinanceQuoteTests(TestCase):
         return OrderIntent(member.strategy_id, "CRYPTO", member.symbol, "BUY", sized["quantityForSubmission"],
                            float(model["fillPrice"]), "SMALL_LIVE", "fixture", metadata)
 
-    def test_market_buy_uses_exact_rounded_quote_and_round_key(self):
-        intent = self.intent()
+    @staticmethod
+    def payload(intent):
         function = next(node for node in ast.parse((base.APP / "live_trader/state.py").read_text(encoding="utf-8")).body
                         if isinstance(node, ast.FunctionDef) and node.name == "live_broker_payload")
         namespace = {"__name__": P + ".state", "__package__": P, "OrderIntent": OrderIntent, "Any": object,
                      "safe_float": lambda value, default=0: float(value) if value is not None else default}
         exec(compile(ast.Module(body=[function], type_ignores=[]), "<live-broker-payload>", "exec"), namespace)
-        payload = namespace[function.name](intent, idempotency_key="oms:raw:key")
+        return namespace[function.name](intent, idempotency_key="native-quote-fixture")
+
+    def test_market_buy_uses_exact_rounded_quote_and_round_key(self):
+        intent = self.intent()
+        payload = self.payload(intent)
         self.assertTrue(payload["shared_cash_order"])
         identifier = intent.metadata["shared_cash_rebalance"]["intentKey"]
         notional = Decimal(intent.metadata["native_quantity_model"]["notional"])
@@ -97,6 +106,59 @@ class SharedCashBinanceQuoteTests(TestCase):
         self.assertEqual(funds["currency"], "USDT")
         self.assertEqual(Decimal(funds["required"]), cost)
         self.assertEqual(Decimal(funds["available"]), cost)
+
+    def test_ordinary_native_buy_uses_verified_higher_fee_once_and_reaches_fake_broker(self):
+        from trading_runtime.order_coordination import OrderCoordinator
+
+        cash = Decimal("7142.857142857143")
+        intent = self.intent(position_percent=100, cash=str(cash))
+        intent.metadata.pop("shared_cash_rebalance")
+        payload = self.payload(intent)
+        model = intent.metadata["native_quantity_model"]
+        quote = Decimal(payload["native_spot_quote_amount"])
+        rate = Decimal(model["feeRateUsed"])
+        self.assertTrue(model["feeAssumptionAdjusted"])
+        self.assertGreater(rate, Decimal(model["sourceFeeRate"]))
+        self.assertGreater(quote * Decimal("1.01"), cash)
+        self.assertEqual(Decimal(payload["native_spot_required_quote"]), quote * (1 + rate))
+        self.assertLessEqual(quote * (1 + rate), cash)
+        self.assertEqual(payload["identifier"], "native-quote-fixture")
+        adapters = importlib.import_module(P + ".live_adapters")
+        brokers = importlib.import_module(P + ".brokers")
+        authority = importlib.import_module(P + ".binance_order_authority")
+        root = Path(self.enterContext(TemporaryDirectory()))
+        router = brokers.LiveBrokerRouter(
+            coordination_owner_id="live-runtime:tr18-test",
+            order_coordinator=OrderCoordinator(root / "orders.sqlite3"),
+        )
+        requests = []
+
+        def send(request):
+            requests.append((request.method, request.endpoint, request.query))
+            if request.method == "GET":
+                return {"ok": True, "json": {"balances": [{"asset": "USDT", "free": str(cash)}]}}
+            return {"ok": True, "json": {"orderId": 1, "status": "FILLED"}}
+
+        with (
+            patch.dict(os.environ, {"BINANCE_API_KEY": "fixture-key", "BINANCE_API_SECRET": "fixture-secret",
+                                    "LIVE_TRADER_EMERGENCY_STOP_PATH": str(root / "stop.json")}),
+            patch.object(adapters, "binance_symbol_rules", return_value={"minNotional": Decimal("5")}),
+            patch.object(brokers, "real_orders_enabled", return_value=True),
+            patch.object(brokers, "send_prepared_request", side_effect=send),
+            patch.object(authority, "_snapshot", return_value={
+                "applicationInstanceLeaseHeld": True, "functionalAuthorityOpen": False,
+            }),
+        ):
+            self.assertTrue(router.place_order(payload)["ok"])
+        self.assertEqual([entry[:2] for entry in requests], [("GET", "/api/v3/account"), ("POST", "/api/v3/order")])
+        self.assertEqual(requests[-1][2]["quoteOrderQty"], payload["native_spot_quote_amount"])
+        self.assertNotIn("quantity", requests[-1][2])
+
+    def test_ordinary_native_buy_without_quote_capability_stays_blocked(self):
+        intent = self.intent(allow_quote=False)
+        intent.metadata.pop("shared_cash_rebalance")
+        with self.assertRaisesRegex(ValueError, "NATIVE_SPOT_BINANCE_QUOTE_BUDGET_UNSUPPORTED"):
+            self.payload(intent)
 
     def test_changed_round_or_insufficient_budget_cannot_become_a_ticket(self):
         high_spend = self.intent()
