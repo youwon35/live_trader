@@ -210,26 +210,15 @@ const navItems = [
 ];
 
 const pageProfiles = {
-  progress: {
-    title: "작업 상태",
-    summary: "실거래 시작 점검, 장시간 점검과 주문 연결 시험의 현재 단계를 확인합니다.",
-    details: ["서버나 시작 준비가 제공하는 단계만 표시합니다. 일반 실거래 운용과 실시간 주문 상태는 각 화면에서 확인하세요."],
-  },
-  overview: {
-    title: "실거래 점검",
-    eyebrow: "LIVE READINESS",
-    summary: "현재 차단 사유와 다음 조치를 확인하고 전체 안전 점검을 실행합니다.",
-  },
+  progress: { title: "작업 상태" },
+  overview: { title: "실거래 점검" },
   gate: {
     title: "운용 전략",
-    eyebrow: "DEPLOYMENT VALIDATION",
-    summary: "Backtester 전략을 계좌에 연결하고, 연결한 전략의 운용 상태를 확인합니다.",
-    details: ["전략과 계좌를 연결한 뒤 시작 점검을 실행하세요. 주문은 별도의 실거래 시작 절차를 거칩니다.", "주식·ETF와 코인 전략은 연결한 거래소와 종목을 기준으로 찾아볼 수 있습니다."],
+    summary: "전략과 계좌를 연결한 뒤 시작 점검을 실행하세요. 주문은 별도의 실거래 시작 절차를 거칩니다.",
   },
-  monitor: { title: "실시간 감시", eyebrow: "LIVE MONITOR", summary: "거래소별 수신 상태, 전략 평가, 실제 주문과 체결을 한 화면에서 확인합니다." },
+  monitor: { title: "실시간 감시" },
   "functional-test": {
     title: "주문 연결 시험",
-    eyebrow: "CONTROLLED LIVE TEST",
     summary: "증권사·거래소의 실제 주문 연결을 별도로 시험합니다. 최초 연결이나 주문 경로 변경 때 사용하며, 실제 자금과 별도 시작 승인이 필요합니다.",
     details: [
       "Live Trader와 GPT Trader는 같은 거래소·시장·종목의 주문 권한과 사용 예정 자금을 함께 확인합니다.",
@@ -238,47 +227,17 @@ const pageProfiles = {
       "5~7시간 시험에서는 여러 번의 봉 평가를 관찰합니다. 전략 조건이 충족되어야 주문이 나오며, 수익성이나 장기 운용 검증은 별도로 확인합니다.",
     ],
   },
-  accounts: {
-    title: "계좌·잔고",
-    eyebrow: "BROKER TRUTH",
-    summary: "거래소에서 읽은 잔고·체결과 프로그램 기록을 비교합니다.",
-    details: ["토스증권 연결 확인에서 계좌 목록과 종목을 조회할 수 있습니다. Client ID와 Secret은 ‘설정’에서 저장합니다."],
-  },
-  orders: {
-    title: "주문·체결",
-    eyebrow: "ORDER & FILL LEDGER",
-    summary: "주문 요청, 거래소 접수, 부분·전체 체결과 기록 대조 결과를 확인합니다.",
-  },
-  risk: {
-    title: "한도·안전장치",
-    eyebrow: "RISK GATEWAY",
-    summary: "운용 한도와 차단 사유, 보유분 축소만 허용하는 조건, 재시도·긴급 정지 설정을 확인합니다.",
-  },
+  accounts: { title: "계좌·잔고" },
+  orders: { title: "주문·체결" },
+  risk: { title: "한도·안전장치" },
   automation: {
     title: "실거래 운용",
-    eyebrow: "RUNTIME SESSION",
-    summary: "승인된 범위에서 제한 실거래 또는 실전 운용을 실행·중지합니다. 한도·안전장치에서 주문 차단과 위험 한도를 확인하세요.",
-    details: ["주식/ETF 또는 코인 탭에서 연결할 계좌와 운용 방식을 확인합니다. 선택한 전략과 계좌의 자산군이 맞아야 실행할 수 있습니다."],
+    summary: "실행 전 ‘한도·안전장치’에서 주문 차단과 위험 한도를 확인하세요. 전략과 연결된 계좌의 자산군이 같아야 실행할 수 있습니다.",
   },
-  incidents: {
-    title: "작업 기록",
-    eyebrow: "AUDIT RECORDS",
-    summary: "‘감사 기록’에서 점검, 실행·중지, 주문, 설정 변경을 확인합니다. 프로그램 메시지와 오류는 ‘기술 로그’에 표시됩니다.",
-  },
-  audit: {
-    title: "기술 로그",
-    eyebrow: "ENGINEERING LOG",
-    summary: "대상·중요도·발생 위치·요청 식별값으로 상세 기록을 검색합니다.",
-  },
-  settings: {
-    title: "설정·진단",
-    eyebrow: "BROKER & RUNTIME",
-    summary: "증권사·거래소의 API 설정과 화면·알림을 관리합니다.",
-  },
-  [LIVE_STARTUP_ROUTE]: {
-    title: "프로그램 진단",
-    summary: "서버 연결과 저장된 설정, 전략, 계좌·잔고 조회 결과를 확인합니다.",
-  },
+  incidents: { title: "작업 기록" },
+  audit: { title: "기술 로그" },
+  settings: { title: "설정·진단" },
+  [LIVE_STARTUP_ROUTE]: { title: "프로그램 진단" },
 };
 
 const fallbackSnapshot = {
@@ -2465,7 +2424,7 @@ function App() {
             <div className="topbar-title-block">
               <h1 id="live-page-title">{title}</h1>
             </div>
-            {selectedNav !== "monitor" && <FeatureHelp key={selectedNav} title={pageHelp.title} description={pageHelp.summary} details={pageHelp.details}>
+            {pageHelp.summary && <FeatureHelp key={selectedNav} title={pageHelp.title} description={pageHelp.summary} details={pageHelp.details}>
               {["gate", "automation"].includes(selectedNav) && <StockSessionGuide />}
             </FeatureHelp>}
           </div>
@@ -2875,7 +2834,6 @@ function WorkspaceContent({
         <CompactDisclosure
           className="live-grid-full"
           title="Binance 선물·자본 확대 도구"
-          description="선물 설정, 실체결 장시간 점검와 단계별 자본 한도는 해당 경로를 운용할 때만 엽니다."
         >
           <section className="ts-panel-grid ts-panel-grid--two live-secondary-panel-grid">
             <FuturesSettingsPanel snapshot={snapshot.binance_futures_settings} selectedSymbol={deploymentContext?.symbol} />
@@ -2924,7 +2882,6 @@ function WorkspaceContent({
         />
         <CompactDisclosure
           title="운용 배포 상세 근거"
-          description="저장된 구성과 실행 엔진 버전을 확인합니다."
         >
           <DeploymentManifestPanel governance={snapshot.live_governance} />
         </CompactDisclosure>
@@ -2938,7 +2895,6 @@ function WorkspaceContent({
       <section className="accounts-page-layout ts-layout-stack">
         <CompactDisclosure
           title="계좌 조회·대조 상세"
-          description="마지막 조회와 거래소 잔고·주문·체결·원장의 대조 결과를 확인합니다."
           className="account-observation-disclosure"
           badge={<StatusPill tone={statusTone(observation.tone)}>{observation.label}</StatusPill>}
         >
@@ -2996,7 +2952,6 @@ function WorkspaceContent({
         <CompactDisclosure
           className="live-grid-full"
           title="리스크 정책·재시도·선물 계산"
-          description="기본 화면은 현재 사용량과 즉시 차단 장치만 보여줍니다. 설정 변경과 요청별 정책은 여기에서 관리합니다."
         >
           <section className="ts-panel-grid ts-panel-grid--two live-secondary-panel-grid">
             <RiskSettingsPanel settings={snapshot.risk_settings} snapshot={snapshot} context={deploymentContext} onRiskSetting={onRiskSetting} />
@@ -3026,7 +2981,6 @@ function WorkspaceContent({
         <BrokerConnectionAssistant brokers={snapshot.brokers} diagnostics={snapshot.broker_diagnostics} runtimeSnapshot={snapshot} onSave={onEnvSettings} />
         <CompactDisclosure
           title="화면·레이아웃·Telegram"
-          description="거래 연결과 직접 관계없는 개인화·알림 설정은 필요할 때만 엽니다."
         >
           <div className="settings-summary-grid ts-panel-grid ts-panel-grid--two">
             <AppearanceControlPanel
@@ -3215,7 +3169,6 @@ function OperationsOverviewPage({ snapshot, selectedDeploymentId, onNavigate, on
       </section>
       <CompactDisclosure
         title="시작 점검·실행 엔진 기술 근거"
-        description="전체 통과 항목과 실행 엔진 구성 요소는 장애 분석이나 상세 검증이 필요할 때만 확인합니다."
       >
         <section className="ts-panel-grid ts-panel-grid--two live-secondary-panel-grid">
           <PreflightScopePanel snapshot={snapshot} selectedDeploymentId={selectedDeploymentId} onPreflight={onPreflight} />
@@ -3927,7 +3880,6 @@ function LivePreparationPanel({
           />
           <CompactDisclosure
             title="다른 전략 찾기"
-            description="현재 운용 배포를 바꾸려는 경우에만 검색·필터·저장 조건을 사용합니다."
           >
             <StrategyDiscoveryToolbar
               filters={discoveryFilters}
@@ -6433,7 +6385,7 @@ function LiveStrategySelectorPanel({
                     : "상태 변경은 현재 배포의 운용 상태에 기록됩니다."}
             </span>
           </div>
-          <CompactDisclosure title="전략 기술 정보" description="배포 버전, parameter hash와 개인 메타데이터를 확인합니다.">
+          <CompactDisclosure title="전략 기술 정보">
             <p>원본 ID: {selectedStrategy.artifact_reference?.artifactId || "미확인"} · 원본 hash: <code>{selectedStrategy.artifact_reference?.artifactHash || "미확인"}</code></p>
             <p>저장본 단계 표시 기준: {artifactLifecycle.source}</p>
             {artifactLifecycle.conflicts.length > 0 && <p role="status">원본 단계 표기가 서로 다릅니다: {artifactLifecycle.conflicts.join(" · ")}</p>}

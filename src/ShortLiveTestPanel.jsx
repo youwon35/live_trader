@@ -9,7 +9,6 @@ import {
   shortLiveFilterCandidates, shortLiveIsBoundedCandidate, shortLivePreparationWindow, shortLivePreviousSelection,
   normalizeShortLiveFuturesPolicy, shortLiveProtectionLabel, shortLiveFuturesIncidentLabel,
 } from "./shortLiveTestModel.js";
-import { FeatureHelp } from "./FeatureHelp.jsx";
 import "./ShortLiveTestPanel.css";
 import RealtimeMonitor from "./RealtimeMonitor.jsx";
 import ContinuousMonitor from "./ContinuousMonitor.jsx";
@@ -28,12 +27,6 @@ const MONITOR_TABS = Object.freeze([
   { id: "trial", label: "주문 연결 시험" },
   { id: "toss", label: "토스 현금 운용" },
 ]);
-
-const MONITOR_HELP = {
-  ordinary: { title: "실행 중인 전략과 거래소", description: "실거래 운용의 시세 수신, 전략 평가, 실제 주문과 체결을 거래소별로 확인합니다. 신호의 계산과 차단 이유는 상세 판단 로그에서 찾을 수 있습니다." },
-  trial: { title: "주문 연결 시험", description: "별도로 시작한 주문 연결 시험의 수신 상태, 전략 평가와 주문 기록을 확인합니다. 설정, 시작과 중지는 시험 설정 화면에서 합니다." },
-  toss: { title: "토스 현금 운용", description: "토스증권 현금 운용 경로의 연결 상태, 종목별 진행과 실제 주문·대조 기록을 확인합니다." },
-};
 
 const defaultApi = { snapshot: getShortLiveTestSnapshot, catalog: getShortLiveTestCatalog, prepare: prepareShortLiveTest, start: startShortLiveTest, stop: stopShortLiveTest };
 const money = (value) => value === null || value === undefined ? "미확인" : `${new Intl.NumberFormat("ko-KR").format(value)}원`;
@@ -324,10 +317,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
   const monitorView = projectRealtimeMonitor(snapshot, {fresh, pollError, receivedAt, now:Date.now(), staleMs:Math.max(20000,pollMs*3)});
   const monitorTab = selectedMonitorTab || (shortLiveRunning(snapshot) && !ordinaryRuntimeActive(operationalSnapshot) ? "trial" : "ordinary");
   if (viewMode === "monitor") return <div className="short-live-workspace" aria-label="실시간 감시 작업공간">
-    <div className="monitor-help-tabs">
-      <MonitorTabs ariaLabel="실시간 감시 종류" className="monitor-view-tabs" value={monitorTab} options={MONITOR_TABS} onChange={setMonitorTab} panelIdPrefix={monitorPanelId} variant="compact" />
-      <FeatureHelp key={monitorTab} {...MONITOR_HELP[monitorTab]} />
-    </div>
+    <MonitorTabs ariaLabel="실시간 감시 종류" className="monitor-view-tabs" value={monitorTab} options={MONITOR_TABS} onChange={setMonitorTab} panelIdPrefix={monitorPanelId} variant="compact" />
     <section role="tabpanel" id={monitorPanelId + "-ordinary"} aria-labelledby={monitorPanelId + "-tab-ordinary"} hidden={monitorTab !== "ordinary"} tabIndex={0}>
       <ContinuousMonitor snapshot={operationalSnapshot} onOpenExecution={onOpenExecution} visible={activeView && monitorTab === "ordinary"}/>
     </section>

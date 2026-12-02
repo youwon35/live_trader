@@ -211,6 +211,14 @@ try {
         const help = page.getByRole('dialog', { name: label + ' 기능 설명' });
         await help.getByRole('heading', { name: '주식 정규장·시간외 지원 범위' }).waitFor();
         await help.getByRole('button', { name: '닫기', exact: true }).click();
+      } else if (label === '주문 연결 시험') {
+        await page.getByRole('button', { name: '기능 설명', exact: true }).click();
+        const help = page.getByRole('dialog', { name: '주문 연결 시험 기능 설명' });
+        await help.getByText(/실제 자금과 별도 시작 승인이 필요합니다/).waitFor();
+        await help.getByText(/약 1~2시간/).waitFor();
+        await help.getByRole('button', { name: '닫기', exact: true }).click();
+      } else {
+        assert.equal(await page.getByRole('button', { name: '기능 설명', exact: true }).count(), 0, label);
       }
       assert.equal(await page.locator('.live-page-purpose').count(), 0);
       if (await page.locator('.live-environment-bar').count()) assert.equal(await page.locator('.live-environment-bar').evaluate(element => getComputedStyle(element).backgroundImage), 'none');
