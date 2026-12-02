@@ -366,11 +366,7 @@ export default function FunctionalTestWorkspace({ snapshot = {} }) {
           aria-labelledby="functional-test-kis-tab"
         >
       <header className="functional-test-hero">
-        <div>
-          <span className="functional-test-eyebrow">KIS 기간 제한 시험</span>
-          <h3>KIS 기간형 기능시험</h3>
-
-        </div>
+        <h3>KIS 기간형 기능시험</h3>
         <div className="functional-test-hero-status">
           <span className={`functional-test-status functional-test-status--${statusTone}`}>
             {workspace.runtime.functionalTestRunning

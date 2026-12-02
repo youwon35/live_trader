@@ -3281,34 +3281,43 @@ body {
 }
 
 .doctor-hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
   align-items: center;
-  padding: 14px;
+  padding: 6px 10px;
   background: var(--panel-raised);
   border: 1px solid var(--border);
   border-radius: 8px;
 }
 
+.doctor-hero-copy {
+  display: flex;
+  flex-wrap: wrap;
+  flex: 1 1 275px;
+  min-width: 0;
+  align-items: baseline;
+  gap: 3px 10px;
+  overflow-wrap: anywhere;
+}
+
 .doctor-hero strong {
-  display: block;
-  margin-top: 4px;
   color: var(--text);
-  font-size: 24px;
-  font-weight: 900;
-  line-height: 1.1;
+  font-size: 15px;
+  font-weight: 750;
+  line-height: 1.4;
 }
 
 .doctor-hero p {
-  margin: 6px 0 0;
+  margin: 0;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: var(--font-size-small);
   line-height: 1.45;
 }
 
 .doctor-run-button {
-  min-width: 132px;
+  margin-inline-start: auto;
 }
 
 .doctor-detail-panel {
@@ -7195,22 +7204,6 @@ body {
 
 .doctor-panel {
   padding-bottom: 12px;
-}
-
-.doctor-hero {
-  gap: 10px;
-  padding: 9px 10px;
-}
-
-.doctor-hero strong {
-  margin-top: 2px;
-  font-size: 20px;
-}
-
-.doctor-hero p {
-  margin-top: 3px;
-  font-size: 11.5px;
-  line-height: 1.35;
 }
 
 .telegram-settings-row,
