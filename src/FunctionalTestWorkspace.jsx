@@ -157,34 +157,34 @@ export default function FunctionalTestWorkspace({ snapshot = {} }) {
   const apiFailClosed = snapshot.api_connected !== true;
   const globalKilled = snapshot.kill_switch === true;
   const routeTarget = testRoute === "crypto"
-    ? "Upbit KRW-BTC / Binance Spot BTCUSDT"
+    ? "Upbit KRW-BTC / Binance 현물 BTCUSDT"
     : selectedCandidate?.label || "KIS 대상 미선택";
   const accountScope = testRoute === "crypto"
     ? cryptoSafety.statusKnown
       ? `UPBIT ${compactHash(cryptoSafety.upbit.accountFingerprint)} · BINANCE ${compactHash(cryptoSafety.binance.accountFingerprint)}`
-      : "계정 fingerprint 확인 중 · 전송 차단"
+      : "계좌 식별 정보 확인 중 · 전송 차단"
     : workspace.account.label;
   const sessionScope = testRoute === "crypto"
     ? cryptoSafety.statusKnown
       ? `UPBIT ${compactHash(cryptoSafety.upbit.sessionId)} · BINANCE ${compactHash(cryptoSafety.binance.sessionId)}`
-      : "exact session 확인 중"
+      : "실행 회차 확인 중"
     : permit?.permitId || activation?.activationId || "허가 세션 없음";
   const authorityContract = testRoute === "crypto"
     ? "시작마다 네이티브 45초 1회"
     : "허가 + 당일 승인 + 시작 확인";
   const routeStatus = apiFailClosed
-    ? "FAIL-CLOSED"
+    ? "API 연결 미확인 · 전송 차단"
     : globalKilled
-      ? "KILLED · 전송 차단"
+      ? "긴급 정지 · 전송 차단"
       : testRoute === "crypto"
         ? !cryptoSafety.statusKnown
-          ? "FAIL-CLOSED · lane 상태 확인 중"
+          ? "시험 경로 상태 확인 중 · 전송 차단"
           : cryptoSafety.anyLaneActive
-            ? "CRYPTO FUNCTIONAL_TEST 활성"
-            : "LOCKED · 종료 상태"
+            ? "코인 기능시험 실행 중"
+            : "시험 종료 · 전송 잠금"
         : workspace.runtime.functionalTestRunning
-          ? "KIS FUNCTIONAL_TEST 활성"
-          : "LOCKED";
+          ? "KIS 기능시험 실행 중"
+          : "전송 잠금";
 
   async function runCommand(actionName, command) {
     setBusyAction(actionName);
@@ -327,14 +327,14 @@ export default function FunctionalTestWorkspace({ snapshot = {} }) {
       </header>
 
       <div className="functional-test-safety-strip" aria-label="기능시험 고정 안전 상태">
-        <div><span>환경</span><strong>LIVE · 실계좌</strong></div>
-        <div><span>시험 경계</span><strong>비승급 · promotionEligible=false</strong></div>
+        <div><span>환경</span><strong>실계좌</strong></div>
+        <div><span>시험 경계</span><strong>승급 대상 아님</strong></div>
         <div><span>대상</span><strong>{routeTarget}</strong></div>
         <div><span>계정 범위</span><strong>{accountScope}</strong></div>
         <div><span>세션</span><strong>{sessionScope}</strong></div>
         <div><span>승인 계약</span><strong>{authorityContract}</strong></div>
         <div><span>API·전송</span><strong>{routeStatus}</strong></div>
-        <div><span>전체 긴급 정지</span><strong>{snapshot.kill_switch ? "KILLED" : snapshot.api_connected ? "NORMAL" : "확인 불가"}</strong></div>
+        <div><span>전체 긴급 정지</span><strong>{snapshot.kill_switch ? "작동 중" : snapshot.api_connected ? "정상" : "확인 불가"}</strong></div>
       </div>
 
       <div className="functional-test-route-notice ts-text-region" role="note">

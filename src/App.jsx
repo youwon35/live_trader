@@ -2612,7 +2612,7 @@ function LiveEnvironmentBar({ context, deploymentOptions, onSelect, snapshot }) 
   const sessionId = snapshot.live_governance?.activeSession?.sessionId || "세션 없음";
 
   return (
-    <section className="live-environment-bar" aria-label="LIVE 환경 및 안전 상태">
+    <section className="live-environment-bar" aria-label="실거래 환경 및 안전 상태">
       <div className="live-environment-identity">
         <span className="live-environment-badge">실계좌</span>
         <label>
@@ -3086,7 +3086,7 @@ function DeploymentManifestPanel({ governance = {} }) {
     <section className="panel deployment-manifest-panel">
       <PanelHeader
         title="운용 배포 고정 구성 · 실행 엔진 고정값"
-        suffix={<StatusPill tone={manifest ? (integrityOk ? "success" : "danger") : "neutral"}>{manifest ? (integrityOk ? "무결성 확인" : "무결성 점검") : "Preflight 전"}</StatusPill>}
+        suffix={<StatusPill tone={manifest ? (integrityOk ? "success" : "danger") : "neutral"}>{manifest ? (integrityOk ? "무결성 확인" : "무결성 점검") : "점검 전"}</StatusPill>}
       />
       {manifest ? (
         <div className="deployment-manifest-grid">
@@ -3094,10 +3094,10 @@ function DeploymentManifestPanel({ governance = {} }) {
           <div><span>저장본 검증값</span><strong>{compactHash(manifest.portfolioArtifactHash || manifest.strategyArtifactHash)}</strong></div>
           <div><span>거래소 · 계좌</span><strong>{manifest.brokerRoute || "미확인"}</strong><small>fingerprint {compactHash(manifest.accountFingerprint)}</small></div>
           <div><span>위험 · 설정</span><strong>R{manifest.riskPolicyRevision} · C{manifest.configRevision}</strong><small>{compactHash(manifest.riskPolicyHash)} · {compactHash(manifest.configHash)}</small></div>
-          <div><span>시작 점검 조회 상태</span><strong>{preflight?.status || "미생성"}</strong><small>{preflight?.snapshotId || "현재 Deployment 점검 필요"}</small></div>
-          <div><span>실행 엔진 실행 회차</span><strong>{session?.lifecycle || "중지"} · {session?.mode || "MONITOR"}</strong><small>{session?.sessionId || "세션 없음"}</small></div>
+          <div><span>시작 점검 조회 상태</span><strong>{preflight?.status || "미생성"}</strong><small>{preflight?.snapshotId || "현재 배포 점검 필요"}</small></div>
+          <div><span>실행 엔진 실행 회차</span><strong>{session?.lifecycle || "중지"} · {liveRuntimeModeLabel(session?.mode)}</strong><small>{session?.sessionId || "세션 없음"}</small></div>
         </div>
-      ) : <EmptyRow text="현재 Deployment의 Preflight를 실행하면 immutable Manifest가 생성됩니다." />}
+      ) : <EmptyRow text="현재 배포의 시작 점검을 실행하면 고정된 구성 기록이 생성됩니다." />}
     </section>
   );
 }
@@ -3514,7 +3514,7 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
                   aria-label="주문 검색"
                   value={query}
                   onChange={(event) => setQuery(event.currentTarget.value)}
-                  placeholder="주문 번호, 배포, 종목, 상태 검색"
+                  placeholder="주문 번호·운용 배포·종목·상태 검색"
                 />
                 <Search size={18} />
               </label>
@@ -3587,7 +3587,7 @@ function RetryDecisionMatrixPanel({ matrix }) {
   const displayRows = legacyRows.length ? legacyRows : [
     { request: "시세·잔고·공개 메타데이터 조회", result: "일시 오류·429", action: "지연 후 자동 재조회", automatic: true },
     { request: "주문 접수 전 로컬 검증", result: "명확한 로컬 실패", action: "원인 수정 후 새 Intent", automatic: false },
-    { request: "주문 제출", result: "접수 결과 불확실", action: "재전송 금지 · Client Order ID로 먼저 대조", automatic: false },
+    { request: "주문 제출", result: "접수 결과 불확실", action: "재전송 금지 · 앱 주문 번호로 먼저 대조", automatic: false },
     { request: "주문 취소", result: "취소 결과 불확실", action: "주문 상태 조회 후 결정", automatic: false },
     { request: "Broker 주문", result: "명시적 거부", action: "원인 수정 전 재전송 금지", automatic: false },
   ];
@@ -3939,7 +3939,7 @@ function LivePreparationPanel({
 const FUTURES_FILL_SOAK_BLOCKER_LABELS = {
   "account-cannot-trade": "선물 계정 거래 권한이 없습니다.",
   "position-mode-not-hedge": "포지션 모드를 Hedge Mode로 설정해야 합니다.",
-  "margin-type-not-isolated": "검증 종목을 격리(ISOLATED) 마진으로 설정해야 합니다.",
+  "margin-type-not-isolated": "검증 종목을 격리 증거금으로 설정해야 합니다.",
   "leverage-not-1x": "검증 종목 레버리지를 1배로 설정해야 합니다.",
   "preflight-position-not-flat": "기존 선물 포지션을 먼저 평탄화해야 합니다.",
   "preflight-open-orders-present": "기존 미체결 선물 주문을 먼저 정리해야 합니다.",
@@ -3958,7 +3958,7 @@ const FUTURES_RISK_BLOCKER_LABELS = {
   "broker-risk-inputs-unavailable": "Binance 위험 입력 조회에 실패했습니다.",
   "entry-price-invalid": "현재 mark price를 확인할 수 없습니다.",
   "futures-margin-mode-drift": "현재 마진 방식이 Artifact 정책과 다릅니다.",
-  "futures-margin-mode-crossed-not-allowed": "공유 증거금(CROSSED)은 신규 자동 진입 정책에서 허용하지 않습니다.",
+  "futures-margin-mode-crossed-not-allowed": "공유 증거금은 신규 자동 진입에 사용할 수 없습니다.",
   "futures-leverage-limit-drift": "현재 레버리지가 Artifact 상한을 초과합니다.",
   "leverage-policy-drift": "입력 레버리지가 Artifact 상한을 초과합니다.",
   "margin-type-policy-drift": "현재 마진 방식이 전략 정책과 다릅니다.",
@@ -4178,7 +4178,7 @@ const FUTURES_SETTINGS_BLOCKER_LABELS = {
   "margin-type-unknown": "현재 마진 방식을 확인할 수 없습니다.",
   "leverage-unknown": "현재 레버리지를 확인할 수 없습니다.",
   "symbol-invalid": "유효한 USD-M 선물 종목을 입력하세요.",
-  "only-isolated-supported": "안전 설정 화면에서는 격리(ISOLATED) 마진만 지원합니다.",
+  "only-isolated-supported": "안전 설정에서는 격리 증거금만 지원합니다.",
   "leverage-integer-required": "레버리지는 양의 정수로 입력하세요.",
   "leverage-exceeds-symbol-bracket": "선택한 배율이 현재 종목·계좌의 거래소 한도를 초과합니다.",
   "observation-failed": "Binance 실계좌 설정 조회에 실패했습니다.",
@@ -4292,7 +4292,7 @@ function FuturesSettingsPanel({ snapshot = EMPTY_FUTURES_PANEL_SNAPSHOT, selecte
         <label>
           <span>마진 방식</span>
           <select value="ISOLATED" disabled>
-            <option value="ISOLATED">격리 · 격리</option>
+            <option value="ISOLATED">격리</option>
           </select>
         </label>
         <label>
@@ -4443,7 +4443,7 @@ function FuturesFillSoakPanel({ snapshot = EMPTY_FUTURES_PANEL_SNAPSHOT, selecte
         suffix={<StatusPill tone={statusTone}>{current.status || "IDLE"}</StatusPill>}
       />
       <MetricGrid columns={4}>
-        <MetricCard label="검증 종목" value={current.symbol || soakSymbol} detail="HEDGE · ISOLATED · 1x" />
+        <MetricCard label="검증 종목" value={current.symbol || soakSymbol} detail="양방향 포지션 · 격리 증거금 · 1배" />
         <MetricCard label="실체결 목표" value="왕복 3회" detail="진입·청산 총 6 FILLED" />
         <MetricCard label="주문·자본 상한" value="5~10 USDT" detail="최초 가용 USDT 100% 이내" />
         <MetricCard label="손실·시간" value="10% · 5시간" detail="손실 즉시 중단 · 최종 flat" />
@@ -4469,7 +4469,7 @@ function FuturesFillSoakPanel({ snapshot = EMPTY_FUTURES_PANEL_SNAPSHOT, selecte
       {finalReport?.session_id && (
         <div {...semanticSurfaceProps(finalReport.status === "PASS" ? "success" : "danger", "futures-fill-soak-final")}>
           <strong>{finalReport.status}</strong>
-          <span>체결 {finalReport.fill_count ?? 0} · 왕복 {finalReport.round_trips_completed ?? 0} · flat {finalReport.flat === true ? "확인" : "미확인"}</span>
+          <span>체결 {finalReport.fill_count ?? 0} · 왕복 {finalReport.round_trips_completed ?? 0} · 포지션 잔량 0 {finalReport.flat === true ? "확인" : "미확인"}</span>
           {finalReport.report_path && <small>{finalReport.report_path}</small>}
         </div>
       )}
@@ -4678,7 +4678,7 @@ function buildDoctorItems(snapshot = {}, selectedDeploymentId = "", now = Date.n
       ["전략 실행 계약", "API 연결 후 원본·플러그인·계좌 연결을 확인합니다.", "gate"],
       ["포지션·계좌 대조", "API 연결 후 브로커 대조 상태를 확인합니다.", "accounts"],
       ["Live Watchdog", "API 연결 후 Watchdog 상태를 확인합니다.", "automation"],
-      ["최종 Preflight", "API 연결 후 최종 점검을 실행합니다.", "overview"],
+      ["최종 시작 점검", "API 연결 후 실행하세요.", "overview"],
     ];
     return disconnectedItems.map(([title, detail, targetNav], index) => ({
       id: `doctor-disconnected-${index + 1}`,
@@ -4842,12 +4842,12 @@ function buildDoctorItems(snapshot = {}, selectedDeploymentId = "", now = Date.n
     {
       id: "doctor-final",
       index: 7,
-      title: "최종 Preflight",
+      title: "최종 시작 점검",
       detail: finalFailures.length ? `hard stop ${finalFailures.length}개가 남아 있습니다.` : !preflightVerified ? "유효한 Preflight가 없습니다. 현재 배포를 선택한 뒤 새로 점검하세요." : finalWarnings.length ? `warning ${finalWarnings.length}개를 확인하세요.` : "현재 배포의 유효한 최종 점검 결과가 있습니다.",
       tone: finalFailures.length ? "danger" : !preflightVerified || finalWarnings.length ? "warning" : "success",
       status: finalFailures.length ? "차단" : !preflightVerified ? "미확인" : finalWarnings.length ? "주의" : "통과",
       targetNav: "overview",
-      details: finalDetails.length ? finalDetails : [makeDetail("최종 Preflight", "현재 배포의 유효한 Preflight를 확인하지 못했습니다.", "warn")],
+      details: finalDetails.length ? finalDetails : [makeDetail("점검 기록", "현재 배포의 유효한 시작 점검 기록이 없습니다.", "warn")],
     },
   ];
 }
@@ -5245,7 +5245,12 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
         >
           <strong>{broker.name}</strong>
           <span>{broker.detail}</span>
-          <StatusPill tone={confirmationRequired ? "warning" : broker.order_ready ? "success" : broker.status === "missing_credentials" ? "danger" : "warning"}>{confirmationRequired ? "수수료 확인 필요" : broker.order_ready ? "READY" : broker.status}</StatusPill>
+          <StatusPill tone={confirmationRequired ? "warning" : broker.order_ready ? "success" : broker.status === "missing_credentials" ? "danger" : "warning"}>{confirmationRequired ? "수수료 확인 필요" : broker.order_ready ? "주문 연동 준비됨" : ({
+            connected: "인증정보 저장됨",
+            missing_credentials: "인증정보 미설정",
+            adapter_required: "주문 연동 준비 필요",
+            disabled: "비활성",
+          })[broker.status] || "확인 필요"}</StatusPill>
         </div>
       )}
       {settingsReady && confirmationRequired && (
@@ -5834,7 +5839,7 @@ function AutomationLauncherPanel({
           {!routeStrategies.length && <span>연결 가능한 전략 저장본가 없습니다.</span>}
         </div>
         <div className="automation-actions">
-          <span>{runtimeRunning ? `${profileRuntime.mode} · 확정 봉 ${profileRuntime.engine?.barCount ?? 0} · 판단 ${profileRuntime.engine?.decisionCount ?? 0} · ${profileRuntime.engine?.lastCycleAt || "새 봉 대기"}` : runnerText}</span>
+          <span>{runtimeRunning ? `${liveRuntimeModeLabel(profileRuntime.mode)} · 확정 봉 ${profileRuntime.engine?.barCount ?? 0} · 판단 ${profileRuntime.engine?.decisionCount ?? 0} · ${profileRuntime.engine?.lastCycleAt || "새 봉 대기"}` : runnerText}</span>
           <button
             className="ts-action-button"
             type="button"
@@ -5933,7 +5938,7 @@ function AutomationLauncherPanel({
               </small>
             </div>
             <StatusPill tone={selectedValidation.runtimeEvaluationReady ? "success" : "warning"}>
-              {selectedValidation.runtimeEvaluationReady ? "CANONICAL · MONITOR ONLY" : "LEGACY · 목록 전용"}
+              {selectedValidation.runtimeEvaluationReady ? "현재 검증 구성 · 관찰 전용" : "이전 기록 · 목록 전용"}
             </StatusPill>
           </div>
         ) : (
@@ -5953,7 +5958,7 @@ function AutomationLauncherPanel({
               <strong>{lastValidationResult.symbol} · {lastValidationResult.timeframe} 확정 봉 평가 완료</strong>
               <span>{lastValidationResult.decision?.reason}</span>
             </div>
-            <small>MONITOR · 주문 경로 없음 · 최대 주문금액 0</small>
+            <small>관찰 전용 · 주문 경로 없음 · 최대 주문금액 0</small>
           </div>
         )}
         {lastValidationResult?.ok === false && (
@@ -5970,7 +5975,7 @@ function AutomationLauncherPanel({
             <div>
               <strong>Binance Futures 매도 포지션 연구 bundle</strong>
               <span>
-                {researchShort.strategyCount ?? 0}개 전략 · 포트폴리오 실행 계약 {researchShort.portfolioExecutionPassed ? "PASS" : "CHECK"} · 신호 검증/모의거래 {researchShort.paperPassedStrategyCount ?? 0}/{researchShort.strategyCount ?? 0}
+                {researchShort.strategyCount ?? 0}개 전략 · 포트폴리오 실행 계약 {researchShort.portfolioExecutionPassed ? "통과" : "확인 필요"} · 신호 검증/모의거래 {researchShort.paperPassedStrategyCount ?? 0}/{researchShort.strategyCount ?? 0}
               </span>
             </div>
             <StatusPill tone={researchShort.functionalPass ? "success" : "warning"}>
@@ -5979,7 +5984,7 @@ function AutomationLauncherPanel({
             <div className="research-short-strategies">
               {(researchShort.strategies ?? []).map((strategy) => (
                 <span key={strategy.strategyId}>
-                  {strategy.symbol} {strategy.timeframe} · SELL 진입 / BUY reduce-only 청산
+                  {strategy.symbol} {strategy.timeframe} · 매도 진입 / 매수 청산(수량 감소만)
                 </span>
               ))}
             </div>
@@ -6696,6 +6701,9 @@ function sortLiveStrategies(strategies, sort) {
   });
 }
 
+const AUDIT_LEVEL_LABELS = { INFO: "안내", WARN: "주의", ERROR: "오류" };
+const AUDIT_SCOPE_LABELS = { API: "API", ORDER: "주문", STRATEGY: "전략", RISK: "위험", SYSTEM: "시스템" };
+
 function AuditPanel({
   audit,
   detailLabel,
@@ -6726,7 +6734,7 @@ function AuditPanel({
       source,
       message,
       item,
-      raw: `${displayTime} ${normalizedLevel} ${logChannel} ${source} ${message} ${item.trace_id || ""}`.toLowerCase(),
+      raw: `${displayTime} ${normalizedLevel} ${AUDIT_LEVEL_LABELS[normalizedLevel]} ${logChannel} ${AUDIT_SCOPE_LABELS[logChannel]} ${source} ${message} ${item.trace_id || ""}`.toLowerCase(),
     };
   });
   const channels = ["all", ...new Set(rows.map((row) => row.channel))];
@@ -6796,11 +6804,11 @@ function AuditPanel({
               <OperatorNoteEditor key={row.item.operatorRecordKey || row.id} recordKey={row.item.operatorRecordKey} />
               <dl>
                 <div><dt>시각</dt><dd>{row.time}</dd></div>
-                <div><dt>범위 · 중요도</dt><dd><span className={`scope-pill scope-${logToken(row.scope)}`}>{row.scope}</span> · <span className={`level-pill level-${logToken(row.level)}`}>{row.level}</span></dd></div>
+                <div><dt>범위 · 중요도</dt><dd><span className={`scope-pill scope-${logToken(row.scope)}`}>{AUDIT_SCOPE_LABELS[row.scope]}</span> · <span className={`level-pill level-${logToken(row.level)}`}>{AUDIT_LEVEL_LABELS[row.level]}</span></dd></div>
                 <div><dt>출처</dt><dd>{row.source}</dd></div>
                 <div><dt>실행 회차</dt><dd>{row.item.session_id || row.item.sessionId || "-"}</dd></div>
                 <div><dt>운용 배포</dt><dd>{row.item.deployment_id || row.item.deploymentId || "-"}</dd></div>
-                <div><dt>전략 · Symbol</dt><dd>{row.item.strategy_id || "-"} · {row.item.symbol || "-"}</dd></div>
+                <div><dt>전략 · 종목</dt><dd>{row.item.strategy_id || "-"} · {row.item.symbol || "-"}</dd></div>
                 <div><dt>주문</dt><dd>{row.item.order_id || row.item.orderId || "-"}</dd></div>
                 <div><dt>연결 추적</dt><dd>{row.item.correlation_id || row.item.trace_id || "-"}</dd></div>
                 {detailFields.map((field) => <div key={field.label}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}
@@ -6828,8 +6836,8 @@ function AuditPanel({
                     key={row.id}
                   >
                     <td>{row.time}</td>
-                    <td><span className={`scope-pill scope-${logToken(row.scope)}`}>{row.scope}</span></td>
-                    <td><span className={`level-pill level-${logToken(row.level)}`}>{row.level}</span></td>
+                    <td><span className={`scope-pill scope-${logToken(row.scope)}`}>{AUDIT_SCOPE_LABELS[row.scope]}</span></td>
+                    <td><span className={`level-pill level-${logToken(row.level)}`}>{AUDIT_LEVEL_LABELS[row.level]}</span></td>
                     <td>{row.source}</td>
                     <td className="log-message-cell" title={row.message}>{row.message}</td>
                   </tr>
@@ -6853,21 +6861,19 @@ function AuditPanel({
               <option value="audit">기술 로그</option>
             </select>
             <label className="search-box logs-search ts-input-frame">
-              <input aria-label={`${title} 검색`} value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder="메시지, scope, 작업명 검색" />
+              <input aria-label={`${title} 검색`} value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder="메시지·범위·작업명 검색" />
               <Search size={18} />
             </label>
             <select aria-label={`${title} 채널 필터`} value={visibleChannel} onChange={(event) => setChannel(event.currentTarget.value)}>
               {channels.map((item) => (
                 <option value={item} key={item}>
-                  {item === "all" ? "전체" : item}
+                  {item === "all" ? "전체" : AUDIT_SCOPE_LABELS[item]}
                 </option>
               ))}
             </select>
             <select aria-label={`${title} 레벨 필터`} value={level} onChange={(event) => setLevel(event.currentTarget.value)}>
               <option value="all">전체</option>
-              <option value="INFO">안내</option>
-              <option value="WARN">주의</option>
-              <option value="ERROR">오류</option>
+              {Object.entries(AUDIT_LEVEL_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
             <select aria-label={`${title} 정렬`} value={sort} onChange={(event) => setSort(event.currentTarget.value)}>
               <option value="latest">최신순</option>
@@ -6897,10 +6903,10 @@ function firstAuditValue(item, ...keys) {
 
 function auditDetailFields(item = {}) {
   return [
-    { label: "Decision", value: firstAuditValue(item, "decision") },
-    { label: "State", value: firstAuditValue(item, "state") },
-    { label: "Reason", value: firstAuditValue(item, "reason") },
-    { label: "Risk gate", value: firstAuditValue(item, "risk_gate", "riskGate") },
+    { label: "판단", value: firstAuditValue(item, "decision") },
+    { label: "상태", value: firstAuditValue(item, "state") },
+    { label: "사유", value: firstAuditValue(item, "reason") },
+    { label: "위험 조건", value: firstAuditValue(item, "risk_gate", "riskGate") },
     { label: "Run ID", value: firstAuditValue(item, "run_id", "runId") },
     { label: "Passport ID", value: firstAuditValue(item, "passport_id", "passportId") },
   ].filter((field) => field.value);
@@ -6955,14 +6961,13 @@ function inferLogChannel(item) {
 function StatusRow({ label, status, detail, value }) {
   const tone = statusTone(status);
   const statusLabel = status === "pass" ? "통과" : status === "warn" ? "주의" : status === "fail" ? "조치" : status === "na" ? "해당 없음" : status;
-  const pillLabel = status === "pass" ? "pass" : status === "warn" ? "warn" : status === "fail" ? "fail" : status === "na" ? "wait" : status;
   return (
     <SharedStatusRow
       className={`status-row ${status}`}
       tone={tone}
       title={label}
       detail={value ? `${value} · ${detail}` : detail}
-      badge={<StatusPill aria-label={`상태: ${statusLabel}`} tone={tone}>{pillLabel}</StatusPill>}
+      badge={<StatusPill aria-label={`상태: ${statusLabel}`} tone={tone}>{statusLabel}</StatusPill>}
     />
   );
 }

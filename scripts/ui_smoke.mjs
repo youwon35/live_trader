@@ -74,11 +74,11 @@ try {
     }
 
     await page.locator(".nav-list").getByRole("button", { name: "실거래 점검", exact: true }).click();
-    const environmentBar = page.locator('[aria-label="LIVE 환경 및 안전 상태"]');
+    const environmentBar = page.locator('[aria-label="실거래 환경 및 안전 상태"]');
     if (await environmentBar.count() !== 1 || !await environmentBar.isVisible()) {
       issues.push(`${viewport.name}: persistent LIVE environment bar is missing`);
     } else {
-      for (const requiredLabel of ["LIVE · 실계좌", "현재 Deployment", "실거래 잠금", "Preflight", "신규 진입", "위험 증가 주문", "Broker 전송", "전역 Kill"]) {
+      for (const requiredLabel of ["실계좌", "조회 중인 배포", "실거래 확인", "선택 배포 점검", "전체 긴급 정지"]) {
         if (!await environmentBar.getByText(requiredLabel, { exact: true }).count()) {
           issues.push(`${viewport.name}: LIVE environment bar is missing '${requiredLabel}'`);
         }
@@ -236,10 +236,10 @@ try {
         }
       }
       if (tab.label === "주문 연결 시험") {
-        if (!await page.getByText(/promotionEligible=false/).count()) {
+        if (!await page.getByText("승급 대상 아님", { exact: true }).count()) {
           issues.push(`${viewport.name}/${tab.label}: non-promotion boundary is missing`);
         }
-        for (const safetyLabel of ["계정 범위", "세션", "승인 계약", "API·전송", "전역 Kill"]) {
+        for (const safetyLabel of ["계정 범위", "세션", "승인 계약", "API·전송", "전체 긴급 정지"]) {
           if (!await page.locator('.functional-test-safety-strip').getByText(safetyLabel, { exact: true }).count()) {
             issues.push(`${viewport.name}/${tab.label}: functional safety strip is missing '${safetyLabel}'`);
           }

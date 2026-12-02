@@ -132,12 +132,13 @@ test("functional tests expose explicit KIS and crypto routes without passive cry
   assert.match(functionalSource, />\s*KIS 기간형\s*<\/button>/);
   assert.match(functionalSource, />\s*코인 2시간\s*<\/button>/);
   assert.match(functionalSource, /className="functional-test-safety-strip"/);
-  assert.match(functionalSource, /promotionEligible=false/);
+  assert.match(functionalSource, /<strong>승급 대상 아님<\/strong>/);
+  assert.doesNotMatch(functionalSource, /LIVE · 실계좌|promotionEligible=false/);
   assert.match(functionalSource, /<span>계정 범위<\/span>/);
   assert.match(functionalSource, /<span>세션<\/span>/);
   assert.match(functionalSource, /<span>승인 계약<\/span>/);
   assert.match(functionalSource, /<span>API·전송<\/span>/);
-  assert.match(functionalSource, /apiFailClosed[\s\S]*?"FAIL-CLOSED"/);
+  assert.match(functionalSource, /apiFailClosed[\s\S]*?"API 연결 미확인 · 전송 차단"/);
   assert.match(functionalSource, /시작마다 네이티브 45초 1회/);
   assert.match(functionalSource, /허가서 준비 즉시 전체 시험 기간이 시작됩니다/);
   assert.match(functionalSource, /활성 코인 lane은 탭 전환만으로 중지되지 않습니다/);

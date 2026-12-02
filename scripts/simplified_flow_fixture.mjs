@@ -23,6 +23,17 @@ const fallbackLiteral = appSource.match(/const fallbackSnapshot = (\{[\s\S]*?\n\
 assert.ok(fallbackLiteral, 'the fail-closed fixture base must be an explicit static literal');
 const snapshot = JSON.parse(JSON.stringify(runInNewContext(`(${fallbackLiteral[1]})`, {}, { timeout: 500 })));
 snapshot.api_connected = true;
+if (settingsReview) {
+  snapshot.brokers = [{
+    broker_id: 'toss', name: '토스증권', status: 'missing_credentials',
+    order_ready: false, detail: '인증 정보를 저장하세요.',
+  }];
+  snapshot.technical_logs = [{
+    level: 'WARNING', event_id: 'korean-label-fixture', timestamp: '2026-12-02T01:00:00Z',
+    source: '가상 주문 점검', message: '합성 결과', strategy_id: 'FIXTURE-STRATEGY',
+    order_id: 'FIXTURE-ORDER-123', decision: 'HOLD',
+  }];
+}
 snapshot.doctor_diagnostics = { latest: {
   run_id: 'fixture-stored-doctor',
   generated_at: '2026-09-05T00:00:00Z',
@@ -104,7 +115,7 @@ await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen
 const origin = `http://127.0.0.1:${server.address().port}`;
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
-const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [], fxPopup: [], tossSettings: [] };
+const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [], fxPopup: [], tossSettings: [], koreanLabels: [] };
 try {
   const configurations = fontReview
     ? [1024, 1920].flatMap(width => ['light', 'dark'].map(theme => ({ viewport: { width, height: 1000 }, theme })))
@@ -347,6 +358,23 @@ try {
         await page.getByRole('combobox', { name: '기록 종류', exact: true }).selectOption('audit');
         await page.getByRole('heading', { name: '기술 로그', exact: true }).waitFor();
         assert.equal(await page.locator('.nav-list [aria-current="page"]').textContent().then((value) => value.trim()), '작업 기록');
+        if (settingsReview) {
+          const technical = page.getByRole('grid', { name: '기술 로그 목록' });
+          await technical.getByText('주의', { exact: true }).waitFor();
+          await technical.getByText('주문', { exact: true }).waitFor();
+          assert.equal(await technical.getByText(/^(WARN|ORDER)$/).count(), 0);
+          await page.getByText('FIXTURE-ORDER-123', { exact: true }).waitFor();
+          for (const query of ['주의', 'WARN', '주문', 'ORDER']) {
+            await page.getByRole('textbox', { name: '기술 로그 검색', exact: true }).fill(query);
+            await technical.getByText('합성 결과', { exact: true }).waitFor();
+          }
+          const downloaded = page.waitForEvent('download');
+          await page.getByRole('button', { name: 'CSV', exact: true }).click();
+          const csv = await readFile(await (await downloaded).path(), 'utf8');
+          assert.match(csv, /ORDER,WARN,/);
+          await page.getByRole('textbox', { name: '기술 로그 검색', exact: true }).clear();
+          await technical.screenshot({ path: resolve(output, `korean-log-${viewport.width}.png`) });
+        }
       }
       if (settingsReview && label === '운용 전략') {
         const fromRequest = report.apiRequests.length;
@@ -378,6 +406,11 @@ try {
           ['/api/toss/accounts', '/api/toss/prepare'].includes(request.path)).length, 0);
         const settings = page.locator('.live-connection-assistant-panel');
         await settings.getByRole('tab', { name: '토스증권 연결', exact: true }).click();
+        if (settingsReview) {
+          const overview = settings.locator('.live-assistant-summary');
+          await overview.getByText('인증정보 미설정', { exact: true }).waitFor();
+          assert.doesNotMatch(await overview.innerText(), /missing_credentials/);
+        }
         const toss = settings.getByRole('region', { name: '토스증권 계좌·종목 확인' });
         assert.equal(await toss.count(), 1);
         const readAccounts = toss.getByRole('button', { name: '계좌 목록 조회 (주문 없음)', exact: true });
@@ -585,7 +618,11 @@ try {
       }
       if (label === '주문 연결 시험') {
         await page.getByRole('button', {name:'기존 개별 연결 시험 열기',exact:true}).click();
-        await page.getByText('비승급 · promotionEligible=false', { exact: true }).waitFor();
+        const boundary = page.locator('.functional-test-safety-strip');
+        await boundary.getByText('실계좌', { exact: true }).waitFor();
+        await boundary.getByText('승급 대상 아님', { exact: true }).waitFor();
+        assert.doesNotMatch(await boundary.innerText(), /LIVE · 실계좌|promotionEligible=false/);
+        if (settingsReview) report.koreanLabels.push({ viewport: viewport.width, logDisplay: true, csvCodes: true, safetyStrip: true });
         await page.locator('.functional-test-safety-strip').waitFor();
         await page.screenshot({ path: resolve(output, `broker-test-${viewport.width}.png`) });
       }
