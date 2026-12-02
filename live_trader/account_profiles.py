@@ -14,6 +14,14 @@ _SPECS = {
 }
 
 
+def direct_account_route_blocker(broker: str) -> str:
+    if broker == "binance-futures":
+        return "Live Trader의 직접 연결은 Binance USD-M 선물 계좌·증거금·주문 규격을 지원하지 않습니다."
+    if broker not in _SPECS:
+        return f"Live Trader가 직접 연결할 수 있는 저장 계좌 경로가 아닙니다: {broker}"
+    return ""
+
+
 def saved_account_profiles(settings: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     settings = os.environ if settings is None else settings
     profiles = []

@@ -197,6 +197,46 @@ class LiveRiskStateIntegrationTest(unittest.TestCase):
 
         self.assertEqual(-10, loaded["daily_loss_limit_pct"])
 
+    def test_risk_setting_publishes_and_invalidates_only_after_storage(self):
+        risk_state = {
+            "risk_settings": dict(state.DEFAULT_RISK_SETTINGS),
+            "risk_policy_revision": 4,
+            "config_revision": 5,
+            "latest_preflight_snapshot_id": "preflight-before",
+        }
+        name = "max_open_orders"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(state, "STATE", risk_state),
+            patch.object(state, "snapshot", return_value={}),
+            patch.object(state, "append_audit"),
+            patch.object(state, "_revoke_kis_scoped_operational_authority") as revoke,
+            patch.object(state, "_advance_kis_route_state_revision") as route_revision,
+            patch.object(state, "RISK_SETTINGS_PATH", Path(directory) / "risk-settings.json"),
+        ):
+            for value in (True, float("nan"), float("inf"), float("-inf"), 101):
+                with self.subTest(value=value):
+                    self.assertFalse(state.set_risk_setting(name, value)["ok"])
+            self.assertFalse(state.RISK_SETTINGS_PATH.exists())
+            with patch.object(state, "write_json_document", side_effect=OSError("blocked")):
+                self.assertFalse(state.set_risk_setting(name, 6)["ok"])
+            with patch.object(state, "write_json_document", side_effect=ValueError("serialization")):
+                self.assertFalse(state.set_risk_setting(name, 6)["ok"])
+            self.assertEqual(state.DEFAULT_RISK_SETTINGS, state.STATE["risk_settings"])
+            self.assertEqual(4, state.STATE["risk_policy_revision"])
+            self.assertEqual(5, state.STATE["config_revision"])
+            self.assertEqual("preflight-before", state.STATE["latest_preflight_snapshot_id"])
+            revoke.assert_not_called()
+            route_revision.assert_not_called()
+            self.assertTrue(state.set_risk_setting(name, 6)["ok"])
+            self.assertEqual(6, state.load_risk_setting_values()[name])
+            self.assertEqual(6, state.STATE["risk_settings"][name])
+            self.assertEqual(5, state.STATE["risk_policy_revision"])
+            self.assertEqual(6, state.STATE["config_revision"])
+            self.assertEqual("", state.STATE["latest_preflight_snapshot_id"])
+            revoke.assert_called_once_with("set_risk_setting")
+            route_revision.assert_called_once()
+
     def test_futures_live_context_uses_available_usdt_and_real_drawdown(self) -> None:
         now = datetime.now().astimezone()
         state.STATE["account_risk"] = {

@@ -15,6 +15,7 @@ export default function DirectStrategyPanel({ onConnected }) {
   const [error, setError] = useState("");
   const pending = useRef(null);
   const candidates = data?.candidates ?? [];
+  const unavailable = data?.unavailable ?? [];
   const selected = candidates.find((row) => candidateKey(row) === key);
   const accounts = (data?.accounts ?? []).filter((row) => row.brokerId === selected?.brokerId);
   const cashPercent = Number(percent);
@@ -70,7 +71,7 @@ export default function DirectStrategyPanel({ onConnected }) {
   }
 
   return <div className="ts-layout-stack" aria-busy={Boolean(busy)}>
-    <p>저장본과 계좌를 연결한 뒤 실거래 시작 점검을 실행하세요. Paper Trader 모의운용은 선택 사항입니다.</p>
+    <p>Backtester Final PASS 저장본과 계좌를 연결한 뒤 실거래 시작 점검을 실행하세요. Paper Trader 모의운용은 선택 사항입니다.</p>
     <div className="live-strategy-selector-grid">
       <label><span>전략 또는 포트폴리오</span><select disabled={Boolean(busy)} value={key} onChange={(event) => { setKey(event.target.value); setProfile(""); setMessage(""); }}>
         <option value="">선택하세요</option>{candidates.map((row) => <option key={candidateKey(row)} value={candidateKey(row)}>{row.name} · {row.brokerId} · {row.members.length}개 실행 단위{kisStandalone(row) ? " · 관찰용" : ""}</option>)}
@@ -86,7 +87,11 @@ export default function DirectStrategyPanel({ onConnected }) {
     </div>
     {busy === "read" && <p role="status">Backtester 전략 목록을 읽는 중입니다.</p>}
     {message && <p role="status">{message}</p>}{error && <p role="alert" style={{ color: "var(--danger)" }}>{error}</p>}
-    {data && !busy && !candidates.length && <p>연결할 저장본이 없습니다. Backtester에서 실제 데이터 기반 실행용 저장본을 만든 뒤 목록을 새로고침하세요.</p>}
+    {data && !busy && !candidates.length && <p>연결할 저장본이 없습니다. Backtester에서 실제 데이터로 Final Test를 통과한 새 저장본을 만든 뒤 목록을 새로고침하세요.</p>}
+    {unavailable.length > 0 && <details>
+      <summary>연결할 수 없는 저장본 {unavailable.length}개</summary>
+      <ul>{unavailable.map((row) => <li key={candidateKey(row)}><strong>{row.name}</strong> · {row.reason}</li>)}</ul>
+    </details>}
     {selected && !accounts.length && <p>이 전략에 맞는 거래소 계좌를 ‘설정·진단 → 연결·설정’에서 저장하세요.</p>}
     {kisStandalone(selected) && <p role="note">KIS 실거래는 이 전략을 포함한 Backtester 포트폴리오를 연결하세요. 단일 전략은 관찰용으로 연결할 수 있습니다.</p>}
     <details><summary>계좌 연결 기준</summary><p>포트폴리오 하나에는 같은 거래소의 계좌 하나를 연결합니다. 거래소가 여러 곳이면 각각 연결하세요. 전략 원본이나 계좌 설정이 바뀌면 다시 연결해야 합니다.</p></details>

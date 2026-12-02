@@ -352,10 +352,14 @@ def _serialized_safety_mutation(function: Any) -> Any:
     @wraps(function)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         with SAFETY_CONFIRMATION_MUTATION_LOCK:
-            if function.__name__ != "start_continuous_runtime" and "_revoke_kis_scoped_operational_authority" in globals():
-                _revoke_kis_scoped_operational_authority(function.__name__)
-            with continuous_control_boundary(function.__name__):
+            if function.__name__ == "set_risk_setting":
+                # This setter publishes invalidation only after its durable write.
                 result = function(*args, **kwargs)
+            else:
+                if function.__name__ != "start_continuous_runtime" and "_revoke_kis_scoped_operational_authority" in globals():
+                    _revoke_kis_scoped_operational_authority(function.__name__)
+                with continuous_control_boundary(function.__name__):
+                    result = function(*args, **kwargs)
         # Kill is a two-phase protocol.  Phase one durably latches ON while
         # the shared route/safety fences are held.  Only after both locks are
         # released may the backend manager/graph become the cleanup owner;
@@ -444,7 +448,8 @@ def _serialized_kis_order_authority(function: Any) -> Any:
             finally:
                 # Any attempted control mutation invalidates a lease sampled
                 # before this serialized boundary, including failed writes.
-                _advance_kis_route_state_revision()
+                if function.__name__ != "set_risk_setting":
+                    _advance_kis_route_state_revision()
 
     wrapped._authority_fence = "KIS_DIRECT"  # type: ignore[attr-defined]
     return wrapped
@@ -5801,18 +5806,28 @@ def persist_operator_checklist_values(values: dict[str, object]) -> None:
         write_json_document(OPERATOR_CHECKLIST_PATH, document)
 
 
+def normalize_risk_setting_value(name: str, value: object) -> float:
+    meta = RISK_SETTING_META[name]
+    minimum, maximum = float(meta["min"]), float(meta["max"])
+    try:
+        numeric = float(value) if not isinstance(value, bool) else math.nan
+    except (TypeError, ValueError, OverflowError):
+        numeric = math.nan
+    if not math.isfinite(numeric) or not minimum <= numeric <= maximum:
+        raise ValueError(f"{meta['label']} 값은 {minimum:g}~{maximum:g} 범위여야 합니다.")
+    return float(int(numeric)) if name == "max_open_orders" else numeric
+
+
 def load_risk_setting_values() -> dict[str, float]:
     with RISK_SETTINGS_LOCK:
         payload = read_json_document(RISK_SETTINGS_PATH)
     values = payload.get("values") if isinstance(payload.get("values"), dict) else {}
     result = dict(DEFAULT_RISK_SETTINGS)
-    for key, meta in RISK_SETTING_META.items():
+    for key in RISK_SETTING_META:
         try:
-            numeric = float(values.get(key))
-        except (TypeError, ValueError):
+            result[key] = normalize_risk_setting_value(key, values.get(key))
+        except ValueError:
             continue
-        if float(meta["min"]) <= numeric <= float(meta["max"]):
-            result[key] = float(int(numeric)) if key == "max_open_orders" else numeric
     return result
 
 
@@ -5821,7 +5836,7 @@ def persist_risk_setting_values(values: dict[str, object]) -> None:
         "schema_version": 1,
         "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "values": {
-            key: float(values.get(key, DEFAULT_RISK_SETTINGS[key]))
+            key: normalize_risk_setting_value(key, values.get(key, DEFAULT_RISK_SETTINGS[key]))
             for key in RISK_SETTING_META
         },
     }
@@ -6991,11 +7006,15 @@ def apply_portfolio_gate_to_context(context: PreTradeContext, gate: dict[str, An
     )
 
 
-def find_strategy_artifact_payload(strategy_id: str) -> tuple[Path | None, Path | None, dict[str, Any] | None, dict[str, Any] | None]:
+def find_strategy_artifact_payload(
+    strategy_id: str, *, deployment: dict[str, Any] | None = None,
+    deployment_root: Path | None = None,
+) -> tuple[Path | None, Path | None, dict[str, Any] | None, dict[str, Any] | None]:
     target = str(strategy_id or "").strip()
-    if not target:
+    if not target and deployment is None:
         return None, None, None, None
-    for folder in strategy_artifact_dirs():
+    folders = (deployment_root,) if deployment_root is not None else strategy_artifact_dirs()
+    for folder in folders:
         if not folder.exists():
             continue
         for path in sorted(folder.glob("*.json")):
@@ -7008,10 +7027,15 @@ def find_strategy_artifact_payload(strategy_id: str) -> tuple[Path | None, Path 
             if not isinstance(payload, dict):
                 continue
             try:
-                normalized = normalize_strategy_artifact(enrich_strategy_artifact_runtime(folder, path, payload))
+                if deployment is not None and artifact_reference(payload) != deployment.get("strategyArtifact"):
+                    continue
+                enriched = enrich_strategy_artifact_runtime(
+                    folder, path, payload, deployment_rows=[deployment] if deployment is not None else None,
+                )
+                normalized = normalize_strategy_artifact(enriched)
             except (KeyError, TypeError, ValueError):
                 continue
-            if str(normalized.get("strategy_id")) == target:
+            if deployment is not None or str(normalized.get("strategy_id")) == target:
                 return folder, path, payload, normalized
     return None, None, None, None
 
@@ -14367,22 +14391,49 @@ def paper_live_forward_resume_assessment(
 
 @_serialized_safety_mutation
 @_two_phase_kis_route_control("SETTINGS")
-def set_strategy_lifecycle_status(strategy_id: str, action: str) -> dict[str, Any]:
-    strategy_id = str(strategy_id or "").strip()
+def set_strategy_lifecycle_status(
+    deployment_id: str, action: str, *, expected_revision: int | None = None,
+    account_binding: str | None = None, source_hash: str | None = None,
+    strategy_instance_id: str | None = None,
+) -> dict[str, Any]:
+    deployment_id = str(deployment_id or "").strip()
     action = str(action or "").strip().lower()
-    if not strategy_id:
-        return {"ok": False, "reason": "strategy_id is required", "snapshot": snapshot()}
+    if not deployment_id or type(expected_revision) is not int or expected_revision <= 0:
+        return {"ok": False, "reason": "배포 ID와 현재 배포 revision이 필요합니다.", "snapshot": snapshot()}
     if action not in {"pause", "retire", "resume"}:
         return {"ok": False, "reason": "action must be pause, retire, or resume", "snapshot": snapshot()}
 
-    strategy_dir, artifact_path, payload, normalized = find_strategy_artifact_payload(strategy_id)
-    if strategy_dir is None or artifact_path is None or payload is None or normalized is None:
-        reason = f"전략 artifact를 찾을 수 없습니다: {strategy_id}"
-        append_audit("danger", "전략 lifecycle 변경 차단", reason)
-        return {"ok": False, "reason": reason, "snapshot": snapshot()}
+    matches = []
+    try:
+        for folder in dict.fromkeys(path.resolve() for path in strategy_artifact_dirs()):
+            store = DeploymentStore(folder)
+            if not store.registry_path.is_file():
+                continue
+            entry = store.get(deployment_id)
+            if entry and entry.get("environment") in {"LIVE", "SMALL_LIVE", "FULL_LIVE"}:
+                matches.append((folder, store, entry))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "reason": f"배포 저장소를 확인할 수 없습니다: {exc}", "snapshot": snapshot()}
+    if len(matches) != 1:
+        return {"ok": False, "reason": "배포 ID와 일치하는 Live 등록이 하나여야 합니다.", "snapshot": snapshot()}
+    strategy_dir, deployment_store, deployment = matches[0]
+    if deployment.get("revision") != expected_revision:
+        return {"ok": False, "reason": "배포 revision이 변경되었습니다. 목록을 새로 확인하세요.", "snapshot": snapshot()}
+    if (
+        not account_binding or account_binding != deployment.get("accountId")
+        or not source_hash or source_hash != (deployment.get("strategyArtifact") or {}).get("contentHash")
+    ):
+        return {"ok": False, "reason": "배포 계좌 또는 원본 연결이 일치하지 않습니다.", "snapshot": snapshot()}
 
-    deployment_store, deployment, _portfolio_payload = ensure_live_deployment(strategy_dir, payload, normalized)
+    _, _, payload, normalized = find_strategy_artifact_payload(
+        "", deployment=deployment, deployment_root=strategy_dir,
+    )
+    if payload is None or normalized is None or normalized.get("strategy_instance_id") != strategy_instance_id:
+        return {"ok": False, "reason": "배포의 원본 또는 전략 instance를 확인할 수 없습니다.", "snapshot": snapshot()}
+    strategy_id = str(normalized["strategy_id"])
     current_status = normalize_lifecycle_status(deployment.get("lifecycle") or normalized.get("lifecycle_status"))
+    if current_status == "retired" or (current_status == "paused" and action == "pause"):
+        return {"ok": False, "reason": "현재 배포 상태에서는 이 변경을 할 수 없습니다.", "snapshot": snapshot()}
     permissions = dict(deployment.get("permissions") or {})
 
     if action == "resume":
@@ -14542,16 +14593,22 @@ def set_strategy_lifecycle_status(strategy_id: str, action: str) -> dict[str, An
         audit_label = "전략 일시중지" if action == "pause" else "전략 폐기/보관"
         audit_reason = f"{payload.get('name') or strategy_id} 전략을 {target_status} 상태로 변경하고 실거래 권한을 차단했습니다."
 
-    deployment_store.transition(
-        deployment["deploymentId"],
-        lifecycle=target_status,
-        mode="MONITOR" if target_status in {"paused", "retired"} else str(STATE.get("mode") or "MONITOR"),
-        permissions=permissions,
-        actor="live_trader",
-        reason=audit_reason,
-    )
+    try:
+        updated = deployment_store.transition(
+            deployment_id,
+            lifecycle=target_status,
+            mode="MONITOR" if target_status in {"paused", "retired"} else str(STATE.get("mode") or "MONITOR"),
+            permissions=permissions,
+            actor="live_trader",
+            reason=audit_reason,
+            expected_revision=expected_revision,
+        )
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "reason": f"배포 변경을 적용할 수 없습니다: {exc}", "snapshot": snapshot()}
     append_audit(audit_level, audit_label, audit_reason)
-    return {"ok": True, "reason": audit_reason, "snapshot": snapshot()}
+    return {"ok": True, "reason": audit_reason, "deploymentId": deployment_id,
+            "deploymentRevision": updated["revision"], "deploymentLifecycle": target_status,
+            "engineStopConfirmed": False, "snapshot": snapshot()}
 
 
 def profile_readiness_blocker_count(
@@ -14712,29 +14769,27 @@ def set_risk_setting(name: str, value: object) -> dict[str, Any]:
     if not meta:
         return {"ok": False, "reason": "unknown risk setting", "snapshot": snapshot()}
     try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return {"ok": False, "reason": "risk setting must be numeric", "snapshot": snapshot()}
-    minimum = float(meta["min"])
-    maximum = float(meta["max"])
-    if numeric < minimum or numeric > maximum:
-        return {"ok": False, "reason": f"{meta['label']} 값은 {minimum:g}~{maximum:g} 범위여야 합니다.", "snapshot": snapshot()}
-    if name == "max_open_orders":
-        numeric = float(int(numeric))
-    previous = float(STATE["risk_settings"][name])
-    STATE["risk_settings"][name] = numeric
+        numeric = normalize_risk_setting_value(name, value)
+    except ValueError as exc:
+        return {"ok": False, "reason": str(exc), "snapshot": snapshot()}
+    candidate = {**STATE["risk_settings"], name: numeric}
     try:
-        persist_risk_setting_values(STATE["risk_settings"])
-    except OSError as exc:
-        STATE["risk_settings"][name] = previous
+        persist_risk_setting_values(candidate)
+    except (OSError, TypeError, ValueError) as exc:
         return {
             "ok": False,
             "reason": f"리스크 한도 저장에 실패했습니다: {exc}",
             "snapshot": snapshot(),
         }
-    STATE["risk_policy_revision"] = int(STATE.get("risk_policy_revision") or 1) + 1
-    STATE["config_revision"] = int(STATE.get("config_revision") or 1) + 1
-    STATE["latest_preflight_snapshot_id"] = ""
+    with continuous_control_boundary("set_risk_setting"):
+        _revoke_kis_scoped_operational_authority("set_risk_setting")
+        _advance_kis_route_state_revision()
+        STATE.update(
+            risk_settings=candidate,
+            risk_policy_revision=int(STATE.get("risk_policy_revision") or 1) + 1,
+            config_revision=int(STATE.get("config_revision") or 1) + 1,
+            latest_preflight_snapshot_id="",
+        )
     append_audit("warn", "리스크 한도 변경", f"{meta['label']} 값이 {numeric:g}{meta['unit']}(으)로 변경되었습니다.")
     return {"ok": True, "reason": "risk setting changed", "snapshot": snapshot()}
 
@@ -15591,7 +15646,13 @@ def automatic_live_promotion_sweep(*, fresh_broker_ids: set[str] | None = None) 
             item["promoted"] = False
             item["reason"] = "operator-confirmed-manual-promotion-required"
         elif decision.action == "PAUSE" and may_mutate:
-            pause = set_strategy_lifecycle_status(strategy_id, "pause")
+            pause = set_strategy_lifecycle_status(
+                strategy.get("deployment_id", ""), "pause",
+                expected_revision=strategy.get("deployment_revision"),
+                account_binding=strategy.get("deployment_account_binding"),
+                source_hash=(strategy.get("deployment_strategy_reference") or {}).get("contentHash"),
+                strategy_instance_id=strategy.get("strategy_instance_id"),
+            )
             item["paused"] = bool(pause.get("ok"))
             item["reason"] = str(pause.get("reason") or "")
         elif decision.action in {"PROMOTE", "PAUSE"}:
@@ -21613,29 +21674,39 @@ def current_mode() -> Mode:
 def durable_global_kill_active() -> bool:
     if emergency_stop_active():
         return True
+    if shared_order_halt_snapshot()["halted"]:
+        return True
     path = str(os.environ.get("TRADING_CONTROL_STATE_PATH") or "").strip()
-    if not path:
+    if not path or os.environ.get("TRADING_CONTROL_GLOBAL_AUTHORITY") == "coordinator":
         return False
     try:
-        return bool(DurableControlState(path).read().get("globalKill"))
-    except (OSError, ValueError, json.JSONDecodeError):
+        return DurableControlState(path).read().get("globalKill") is True
+    except (OSError, ValueError):
         return True
+
+
+def shared_order_halt_snapshot() -> dict[str, Any]:
+    from trading_runtime.order_coordination import CoordinationError, OrderCoordinator
+
+    try:
+        return {**OrderCoordinator().get_order_halt(), "available": True}
+    except (CoordinationError, OSError, ValueError):
+        return {"halted": True, "revision": None, "available": False}
 
 
 def durable_control_halt_active(intent: OrderIntent | None = None) -> bool:
-    if emergency_stop_active():
+    if durable_global_kill_active():
         return True
     path = str(os.environ.get("TRADING_CONTROL_STATE_PATH") or "").strip()
-    if not path:
+    if not path or intent is None:
         return False
-    if intent is None:
-        return durable_global_kill_active()
     broker_id = str(intent.metadata.get("broker_id") or broker_id_from_symbol(intent.symbol, intent.asset))
     assessment = DurableControlState(path).halt_assessment(
         app="live_trader",
         route=broker_id,
         strategy=intent.strategy_id,
         instrument=intent.symbol,
+        include_global=os.environ.get("TRADING_CONTROL_GLOBAL_AUTHORITY") != "coordinator",
     )
     return bool(assessment.get("halted"))
 

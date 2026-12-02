@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from trading_runtime.artifact_governance import DeploymentStore, artifact_reference, stable_sha256
-from trading_runtime.portfolio_runtime import load_portfolio_runtime
+from trading_runtime.portfolio_runtime import load_portfolio_runtime, portfolio_execution_policy_blocker
+from trading_runtime.strategy_runtime_eligibility import require_backtester_qualification
 from trading_runtime.strategy_source_binding import canonical_source_parameters
 from . import paper_candidate_inbox as files
-from .account_profiles import saved_account_profiles
+from .account_profiles import direct_account_route_blocker, saved_account_profiles
 
 SCHEMA = "DIRECT_BACKTESTER_V1"
 FIELDS = {"rootKey", "candidateId", "identityHash", "registryHash", "accountProfileId", "capitalPercent"}
@@ -46,6 +47,17 @@ def _member(source, instance_id, symbol, timeframe, broker, parameters):
             "parametersHash": stable_sha256(parameters), "pluginId": str(source.get("plugin") or source.get("pluginId") or "")}
 
 
+def _research_blocker(sources, portfolio=None):
+    try:
+        if portfolio is not None:
+            require_backtester_qualification(portfolio, portfolio=True)
+        for source in sources:
+            require_backtester_qualification(source)
+    except (ValueError, KeyError, TypeError) as exc:
+        return str(exc)
+    return ""
+
+
 def _catalog(root):
     sources = files._catalog(root, "strategy")
     rows = []
@@ -59,7 +71,8 @@ def _catalog(root):
             timeframe = str(source.get("timeframe") or (source.get("dataset") or {}).get("timeframe") or (source.get("dataset") or {}).get("interval") or "")
             member = _member(source, "standalone:" + ref["artifactId"], symbol, timeframe, _broker(source, symbol), canonical_source_parameters(source))
             rows.append({"candidateId": "strategy:" + ref["artifactId"], "name": source.get("name") or ref["artifactId"],
-                         "strategy": source, "portfolio": None, "members": [member]})
+                         "strategy": source, "portfolio": None, "members": [member],
+                         "researchBlocker": _research_blocker((source,))})
         except (ValueError, KeyError, TypeError):
             continue
     for items in files._catalog(root, "portfolio").values():
@@ -83,10 +96,15 @@ def _catalog(root):
             if not members or len({item["brokerId"] for item in members}) != 1:
                 continue  # Account-scoped normal preflight cannot seal mixed-broker portfolios.
             rows.append({"candidateId": "portfolio:" + ref["artifactId"], "name": portfolio.get("name") or ref["artifactId"],
-                         "strategy": originals[0], "portfolio": portfolio, "members": members})
+                         "strategy": originals[0], "portfolio": portfolio, "members": members,
+                         "researchBlocker": _research_blocker(originals, portfolio)})
         except (ValueError, KeyError, TypeError, OSError):
             continue
     for row in rows:
+        route_blocker = direct_account_route_blocker(row["members"][0]["brokerId"])
+        policy = (row["portfolio"] or {}).get("executionPolicy") or {}
+        model_blocker = portfolio_execution_policy_blocker(policy, consumer="Live Trader")
+        row["blockReason"] = route_blocker or model_blocker or row["researchBlocker"]
         row["identity"] = {"schemaVersion": SCHEMA,
                            "strategyArtifact": artifact_reference(row["strategy"]),
                            "portfolioArtifact": artifact_reference(row["portfolio"]) if row["portfolio"] else {},
@@ -97,17 +115,23 @@ def _catalog(root):
 
 def list_candidates(*, roots=None, settings=None):
     candidates = []
+    unavailable = []
     for root in roots if roots is not None else files.configured_artifact_roots():
         root = Path(root).resolve()
         if not root.exists():
             continue
         registry = files._registry(root)
         for row in _catalog(root):
+            if row["blockReason"]:
+                unavailable.append({"rootKey": stable_sha256(str(root)), "candidateId": row["candidateId"],
+                    "name": row["name"], "reason": row["blockReason"]})
+                continue
             candidates.append({"rootKey": stable_sha256(str(root)), "candidateId": row["candidateId"],
                 "identityHash": row["identityHash"], "registryHash": stable_sha256(registry),
                 "name": row["name"], "members": row["members"], "brokerId": row["members"][0]["brokerId"],
                 "paperRequired": False})
-    return {"ok": True, "candidates": candidates, "accounts": saved_account_profiles(settings), "ordersSubmitted": 0}
+    return {"ok": True, "candidates": candidates, "unavailable": unavailable,
+            "accounts": saved_account_profiles(settings), "ordersSubmitted": 0}
 
 
 def register(request, *, roots=None, settings=None, controls=None):
@@ -130,6 +154,8 @@ def register(request, *, roots=None, settings=None, controls=None):
         if len(choices) != 1:
             raise ValueError("선택 후 전략 또는 포트폴리오가 바뀌었습니다.")
         row = choices[0]
+        if row["blockReason"]:
+            raise ValueError(row["blockReason"])
         broker = row["members"][0]["brokerId"]
         accounts = [item for item in saved_account_profiles(settings) if item["profileId"] == request["accountProfileId"] and item["brokerId"] == broker]
         if len(accounts) != 1:
@@ -170,18 +196,22 @@ def assess(root, source, deployment, *, settings=None):
     binding = (deployment.get("permissions") or {}).get("directExecutionBinding")
     if not isinstance(binding, dict) or binding.get("schemaVersion") != SCHEMA:
         return {"required": False, "ready": False, "issues": []}
-    result = {"required": True, "ready": False, "issues": [], "binding": binding}
+    result = {"required": True, "ready": False, "backtesterQualified": False, "issues": [], "binding": binding}
     try:
         if binding.get("bindingHash") != stable_sha256({key: value for key, value in binding.items() if key != "bindingHash"}):
             raise ValueError("direct-binding-hash-mismatch")
-        if deployment.get("lifecycle") in {"paused", "retired"}:
-            raise ValueError("direct-deployment-inactive")
         ref = artifact_reference(source)
         if ref != binding.get("strategyArtifact") or ref != deployment.get("strategyArtifact"):
             raise ValueError("direct-source-hash-mismatch")
         expected = {key: binding[key] for key in ("schemaVersion", "strategyArtifact", "portfolioArtifact", "members")}
-        if len([row for row in _catalog(Path(root)) if row["identity"] == expected]) != 1:
+        matches = [row for row in _catalog(Path(root)) if row["identity"] == expected]
+        if len(matches) != 1:
             raise ValueError("direct-canonical-members-changed")
+        result["backtesterQualified"] = not bool(matches[0]["researchBlocker"])
+        if matches[0]["blockReason"]:
+            raise ValueError(matches[0]["blockReason"])
+        if deployment.get("lifecycle") in {"paused", "retired"}:
+            raise ValueError("direct-deployment-inactive")
         accounts = [item for item in saved_account_profiles(settings) if all(item.get(key) == binding.get(key) for key in ("accountFingerprint", "credentialConfigurationHash", "accountBindingId", "brokerId")) and item["profileId"] == binding.get("accountProfileId")]
         if len(accounts) != 1 or deployment.get("accountId") != binding.get("accountBindingId"):
             raise ValueError("direct-account-binding-changed")

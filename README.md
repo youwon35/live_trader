@@ -23,11 +23,11 @@ The desktop workspace has eight top-level tabs:
 
 See [the architecture review](docs/architecture-review-20260906.md) for the current implementation limits and [the manual tab guide](docs/manual-tab-validation.md) for each tab's purpose, internal behavior, steps, and acceptance criteria.
 
-Ordinary continuous dispatch is implemented; its availability is projected from the durable stock/crypto queues in `execution_availability.py`. Unknown queue status or unresolved submissions block execution. Paper publication verification, inactive candidate import, and saved-account review are connected. Each deployment still requires exact Paper qualification, a reviewed account and capital policy, current reconciliation and Preflight, native confirmation, and explicit runtime start. Adapter availability is separate from deployment readiness.
+Ordinary continuous dispatch is implemented. `execution_availability.py` reports availability from the durable stock and crypto queues. Unknown queue status or unresolved submissions block execution. A compatible Backtester Final PASS can be connected directly. Paper simulation is optional, and historical deployments with an explicit Paper evidence binding retain their evidence checks. Reviewed account and capital policy, current reconciliation, Preflight, native confirmation, and explicit runtime start still apply. [Shared strategy connection policy](https://github.com/youwon35/trading-system/blob/develop/docs/backtester-connection-policy.md)
 
 The continuous manager binds each runtime to an exact broker, account, deployment, credentials and capital currency. Binance and Upbit portfolios can run independently at the same time, with separate modes, sessions, engines and stop controls. A process-wide account writer lease also protects source and packaged app instances. Cross-broker portfolios remain invalid. KIS uses separate KRW and USD capital books; simultaneous Korean and US runtimes on one KIS account remain blocked until a shared market-feed owner exists.
 
-The KIS native equity path now connects authenticated read-only capability observations, whole-share protective limit orders, reviewed execution/cost reserve policies, owned capital, final tickets and exact terminal-order recovery. The cost reserve is not a verified personal commission schedule. Production KIS authority remains closed, and a missing trusted currency conversion observation blocks a foreign-currency limit. Account funding, current broker observations, exact Paper evidence and final manual start must all pass. Preparation and local Paper validation never grant production order authority. See [account portfolio preparation](docs/account-portfolio-preparation-20261016.md).
+The KIS native equity path connects authenticated read-only capability observations, whole-share protective limit orders, reviewed execution and cost reserve policies, owned capital, final tickets and exact terminal-order recovery. Production KIS authority remains closed, and a missing trusted currency conversion observation blocks a foreign-currency limit. The reviewed funding, broker observations and final manual-start checks still apply. [Account portfolio preparation](docs/account-portfolio-preparation-20261016.md)
 
 ## 토스증권 연결
 
@@ -82,7 +82,7 @@ BINANCE_API_KEY=
 BINANCE_API_SECRET=
 ```
 
-Current implementation includes signed KIS/Binance/Upbit order adapters and private KIS/Upbit execution streams. Real orders still require an eligible immutable portfolio, Paper evidence, account reconciliation, risk checks, explicit mode/route enablement, and a natural confirmed-bar signal.
+The current implementation includes signed KIS/Binance/Upbit order adapters and private KIS/Upbit execution streams. Real orders require a compatible immutable source and deployment, account reconciliation, risk checks, explicit mode and route enablement, and a natural confirmed-bar signal. Binance USD-M Futures is unavailable through Direct Backtester account connections.
 
 Route availability must be implemented and verified before a live test can proceed. For a supported route, the backend additionally requires exactly one Deployment, operator confirmation, appropriate mode and safety controls, and a fresh Preflight for that exact Deployment. Queue availability alone cannot satisfy these deployment-specific conditions. A Deployment, risk policy, account route, or risk-opening control change invalidates the Preflight and requires it to be run again. Tightening a safety control takes effect immediately; enabling new-entry protection still permits only independently verified position-reducing orders. The global Kill Switch blocks orders and requests cancellation of working orders; it never creates a position-flattening order.
 
@@ -133,4 +133,4 @@ MONITOR, heartbeat gap, loss-gate event, late/unrecovered disconnect, or
 - Strategy plugin folders are read from `LIVE_TRADER_STRATEGY_PLUGIN_DIR` or `TRADER_STRATEGY_PLUGIN_DIR`; when unset, each artifact folder's `plugins` subfolder is used.
 - Shared live permission checks mirror `packages/trading-contracts`.
 - The React UI imports `../../../packages/design/design-tokens.css`.
-- Live execution requires the exact mode-specific permissions and Paper/deployment/account checks. Limited live uses its own eligibility and does not grant full-live permission.
+- Live execution checks the exact deployment, account and mode-specific permissions. Historical Paper-based deployments retain their pinned evidence checks. Limited-live eligibility applies to the limited-live mode.

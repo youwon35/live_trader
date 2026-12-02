@@ -9,6 +9,7 @@ from live_trader.server import LiveTraderHandler
 class FunctionalTestServerRoutesTests(unittest.TestCase):
     def test_shared_fx_reference_does_not_change_the_underlying_live_snapshot(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/snapshot"
         handler.send_json = Mock()
         snapshot = {"positions": [], "new_entries_blocked": True}
@@ -26,6 +27,7 @@ class FunctionalTestServerRoutesTests(unittest.TestCase):
 
     def test_snapshot_route_uses_readiness_workspace(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/functional-test"
         handler.send_json = Mock()
         expected = {"ok": True, "readinessOnly": True}
@@ -41,6 +43,7 @@ class FunctionalTestServerRoutesTests(unittest.TestCase):
 
     def test_permit_route_forwards_only_configuration_payload(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/functional-test/permit"
         payload = {
             "targetKey": "strategy:one",
@@ -81,6 +84,7 @@ class FunctionalTestServerRoutesTests(unittest.TestCase):
 
     def test_permit_route_rejects_hidden_authority_reference(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/functional-test/permit"
         handler.read_json = Mock(
             return_value={
@@ -131,6 +135,7 @@ class FunctionalTestServerRoutesTests(unittest.TestCase):
 
     def test_permit_route_rejects_unresolved_authority_scope(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/functional-test/permit"
         handler.read_json = Mock(
             return_value={
@@ -193,6 +198,7 @@ class FunctionalTestServerRoutesTests(unittest.TestCase):
         for path, payload, method_name in cases:
             with self.subTest(path=path):
                 handler = object.__new__(LiveTraderHandler)
+                handler._authorize_functional_http = Mock(return_value=True)
                 handler.path = path
                 handler.read_json = Mock(return_value=payload)
                 handler.send_json = Mock()
@@ -221,6 +227,7 @@ class FunctionalTestServerRoutesTests(unittest.TestCase):
 
     def test_start_route_requires_explicit_confirmation_and_only_starts_runtime(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/functional-test/start"
         handler.read_json = Mock(
             return_value={
@@ -267,6 +274,7 @@ class FunctionalTestServerRoutesTests(unittest.TestCase):
 
     def test_stop_closes_and_drains_before_revoking_workspace(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/functional-test/stop"
         payload = {"confirmed": True}
         handler.read_json = Mock(return_value=payload)
@@ -320,6 +328,7 @@ class FunctionalTestServerRoutesTests(unittest.TestCase):
 
     def test_failed_safe_stop_keeps_workspace_pointers(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/functional-test/stop"
         handler.read_json = Mock(return_value={"confirmed": True})
         handler.send_json = Mock()

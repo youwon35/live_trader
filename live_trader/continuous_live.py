@@ -26,6 +26,7 @@ from trading_runtime import (
     load_portfolio_runtime_path,
     required_warmup_bars,
 )
+from trading_runtime.portfolio_runtime import portfolio_execution_policy_blocker
 
 from .order_management import OrderIntent
 from .continuous_dispatch import ContinuousDispatcher
@@ -382,6 +383,12 @@ class LiveContinuousController:
                     loaded = load_portfolio_runtime_path(source_path,artifact_root=prepared_native_context.artifact_root)
                 else:
                     loaded = load_portfolio_runtime_path(source_path)
+                if normalized_mode != "MONITOR":
+                    policy_blocker = portfolio_execution_policy_blocker(
+                        loaded.payload.get("executionPolicy") or {}, consumer="Live Trader"
+                    )
+                    if policy_blocker:
+                        return {"ok": False, "reason": policy_blocker, "snapshot": state.snapshot()}
                 if requested_portfolio and loaded.portfolio_id != requested_portfolio:
                     return {
                         "ok": False,
@@ -1711,7 +1718,10 @@ class LiveContinuousController:
     def _spec_mode_allowed(spec: Any, mode: str, deployment_id: str = "") -> bool:
         if mode == "MONITOR":
             return True
+        from trading_runtime.portfolio_runtime import portfolio_execution_policy_blocker
         artifact = spec.artifact if isinstance(spec.artifact, dict) else {}
+        if portfolio_execution_policy_blocker(artifact.get("portfolioExecutionPolicy") or {}, consumer="Live Trader"):
+            return False
         market_type = str(
             artifact.get("market_type")
             or artifact.get("marketType")
@@ -1750,6 +1760,13 @@ class LiveContinuousController:
                 continue
             if len(direct) > 1:
                 return "direct-binding-ambiguous:" + str(spec.strategy_id)
+            if deployment_id:
+                blocked_direct = next((item.get("direct_execution") for item in rows
+                    if item.get("deployment_id") == deployment_id
+                    and (item.get("direct_execution") or {}).get("required")), None)
+                if blocked_direct:
+                    issues = blocked_direct.get("issues") or ["현재 배포에 동결된 전략 인스턴스가 다릅니다."]
+                    return "direct-binding-invalid:" + ", ".join(map(str, issues))
             strategy_id = str(spec.strategy_id or "").strip()
             instance_id = str(spec.strategy_instance_id or "").strip()
             portfolio_id = str(spec.portfolio_id or "").strip()

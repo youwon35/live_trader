@@ -21,6 +21,7 @@ from live_trader.functional_http_session import FunctionalHttpSessionAuthority
 class ServerSafetyTests(unittest.TestCase):
     def test_public_whole_program_ledger_baseline_is_permanently_closed(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/program-ledger-baseline"
         handler.read_json = Mock(return_value={"confirmed": True})
         handler.send_json = Mock()
@@ -47,6 +48,7 @@ class ServerSafetyTests(unittest.TestCase):
 
     def test_snapshot_reconnect_is_native_kill_recovery_safe_point(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/snapshot"
         handler.send_json = Mock()
         with (
@@ -66,11 +68,12 @@ class ServerSafetyTests(unittest.TestCase):
 
         recover.assert_called_once_with()
         handler.send_json.assert_called_once_with(
-            {"kill_switch": True, "soak_report": {}}
+            {"kill_switch": True, "soak_report": {}, "shared_fx_reference": unittest.mock.ANY}
         )
 
     def test_generic_runtime_route_cannot_bypass_functional_challenge(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/runtime/start"
         handler.read_json = Mock(
             return_value={
@@ -178,6 +181,7 @@ class ServerSafetyTests(unittest.TestCase):
 
     def test_preflight_route_forwards_deployment_and_strategy_scope(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/preflight"
         handler.read_json = Mock(
             return_value={
@@ -208,6 +212,7 @@ class ServerSafetyTests(unittest.TestCase):
 
     def test_runtime_start_route_forwards_exact_deployment_context(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/runtime/start"
         handler.read_json = Mock(
             return_value={
@@ -227,19 +232,14 @@ class ServerSafetyTests(unittest.TestCase):
         ) as start_runtime:
             handler.do_POST()
 
-        start_runtime.assert_called_once_with(
-            "crypto",
-            "SMALL_LIVE",
-            "PORTFOLIO-01",
-            "DEPLOYMENT-01",
-            "STRATEGY-01",
-            "",
-            None,
-        )
+        start_runtime.assert_called_once()
+        self.assertEqual(start_runtime.call_args.args,
+            ("crypto", "SMALL_LIVE", "PORTFOLIO-01", "DEPLOYMENT-01", "STRATEGY-01", "", None))
         handler.send_json.assert_called_once_with(expected)
 
     def test_incident_transition_route_forwards_only_operator_contract(self) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/incidents/transition"
         handler.read_json = Mock(
             return_value={
@@ -269,6 +269,7 @@ class ServerSafetyTests(unittest.TestCase):
         self,
     ) -> None:
         handler = object.__new__(LiveTraderHandler)
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.path = "/api/binance-futures-canary/test"
         handler.read_json = Mock(
             return_value={

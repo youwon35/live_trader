@@ -1549,8 +1549,15 @@ def normalize_strategy_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
         else:
             normalized_permissions["fail_reasons"] = list(dict.fromkeys([
                 *normalized_permissions["fail_reasons"], *direct_execution.get("issues", [])]))
+    backtester_badge = _backtester_verification_badge(normalized_permissions, final_test_status)
+    if direct_execution.get("required"):
+        backtester_badge = (
+            _verification_badge("pass", "Backtester Final PASS", "동결된 원본, 보고서와 검증 정책을 확인했습니다.")
+            if direct_execution.get("backtesterQualified")
+            else _verification_badge("fail", "Backtester 합격 확인 필요", "실행 연결에 필요한 Final 증거를 확인할 수 없습니다.")
+        )
     verification = {
-        "backtester": _backtester_verification_badge(normalized_permissions, final_test_status),
+        "backtester": backtester_badge,
         "paper_trader": _paper_verification_badge(artifact, normalized_permissions, lifecycle_status),
         "live": _live_verification_badge(capabilities),
     }
@@ -1584,6 +1591,7 @@ def normalize_strategy_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
         "deployment_revision": _safe_int(deployment.get("revision")),
         "deployment_environment": str(deployment.get("environment") or ""),
         "deployment_mode": str(deployment.get("mode") or ""),
+        "deployment_account_binding": str(deployment.get("accountId") or ""),
         "account_id": str(_dict_value(deployment.get("permissions")).get("liveAccountAlias") or "계좌 연결 전"),
         "live_capital_policy": _dict_value(_dict_value(deployment.get("permissions")).get("liveCapitalPolicy")),
         "deployment_source": "deployment-registry" if deployment else "legacy-artifact",

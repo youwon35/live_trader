@@ -51,55 +51,8 @@ export function prepareMarketGapsForStart(selection, { accountKey, label, contin
 }
 let functionalHttpSessionFlight = null;
 let functionalHttpSessionGeneration = 0;
-const FUNCTIONAL_HTTP_MUTATION_PATHS = new Set([
-  "/api/shared-order-halt", "/api/shared-order-reconciliation",
-  "/api/toss/operation/prepare", "/api/toss/operation/start", "/api/toss/operation/stop", "/api/toss/operation/recover", "/api/toss/operation/close_owned", "/api/toss/operation/preferences",
-  "/api/tradingview/connect", "/api/tradingview/disconnect", "/api/tradingview/analyze", "/api/tradingview/chart", "/api/toss/prepare", "/api/toss/accounts",
-  "/api/reconciliation/review",
-  "/api/short-live-tests/prepare", "/api/short-live-tests/start", "/api/short-live-tests/stop",
-  "/api/preparation/market-gaps/begin", "/api/preparation/market-gaps/cancel",
-  "/api/runtime/batches/prepare", "/api/runtime/batches/start-member",
-  "/api/runtime/kis-manual-start-challenge",
-  "/api/runtime/kis-native-prepare-cancel",
-  "/api/runtime/kis-stop-and-reconcile",
-  "/api/direct-strategies/register",
-  "/api/paper-candidates/import",
-  "/api/paper-candidates/review",
-  "/api/monitor-trial/run",
-  "/api/preparation/preview",
-  "/api/safety-confirmation/challenge",
-  "/api/upbit-functional/start",
-  "/api/upbit-functional/stop",
-  "/api/upbit-functional/recover",
-  "/api/binance-spot-functional/start",
-  "/api/binance-spot-functional/stop",
-  "/api/binance-spot-functional/recover",
-  "/api/crypto-first-live/reprepare",
-]);
-const FUNCTIONAL_HTTP_SESSION_PATHS = new Set([
-  "/api/toss/operation/status", "/api/toss/operation/catalog", "/api/toss/operation/preferences",
-  "/api/tradingview/status",
-  "/api/short-live-tests/snapshot",
-  "/api/short-live-tests/catalog",
-  "/api/preparation/market-gaps/status",
-  "/api/direct-strategies",
-  "/api/paper-candidates",
-  "/api/paper-candidates/accounts",
-  "/api/preparation/sources",
-  ...FUNCTIONAL_HTTP_MUTATION_PATHS,
-  "/api/upbit-functional/status",
-  "/api/binance-spot-functional/status",
-  "/api/runtime/kis-native-prepare-status",
-  "/api/runtime/batches/status",
-]);
-
-async function trustedFunctionalHttpHeaders(path, method, observeFlight = () => {}) {
-  if (!FUNCTIONAL_HTTP_SESSION_PATHS.has(path)) {
-    return {};
-  }
-  if (String(method || "GET").toUpperCase() === "GET") {
-    // The browser supplies the HttpOnly app-session cookie. A status poll must
-    // never touch (or poison) the native CSRF bridge cache.
+async function trustedFunctionalHttpHeaders(method, observeFlight = () => {}) {
+  if (["GET", "HEAD", "OPTIONS"].includes(String(method || "GET").toUpperCase())) {
     return {};
   }
   if (!functionalHttpSessionFlight) {
@@ -961,8 +914,18 @@ export async function promoteStrategyToLive(strategyId) {
   return request("/api/strategy-live-promotion", { method: "POST", body: { strategy_id: strategyId } });
 }
 
-export async function setStrategyLifecycle(strategyId, action) {
-  return request("/api/strategy-lifecycle", { method: "POST", body: { strategy_id: strategyId, action } });
+export async function setStrategyLifecycle(strategy, action) {
+  return request("/api/strategy-lifecycle", {
+    method: "POST",
+    body: {
+      deploymentId: strategy.deployment_id,
+      expectedRevision: strategy.deployment_revision,
+      accountBinding: strategy.deployment_account_binding,
+      sourceHash: strategy.deployment_strategy_reference?.contentHash,
+      strategyInstanceId: strategy.strategy_instance_id,
+      action,
+    },
+  });
 }
 
 export async function runWatchdog() {
@@ -995,16 +958,16 @@ export async function request(path, options = {}) {
         };
         if (controller.signal.aborted) { aborted(); return; }
         controller.signal.addEventListener("abort", aborted, { once: true });
-        trustedFunctionalHttpHeaders(path, method, (flight) => { waiterFlight = flight; }).then(resolve, reject).finally(() => {
+        trustedFunctionalHttpHeaders(method, (flight) => { waiterFlight = flight; }).then(resolve, reject).finally(() => {
           controller.signal.removeEventListener("abort", aborted);
         });
-      }) : await trustedFunctionalHttpHeaders(path, method);
+      }) : await trustedFunctionalHttpHeaders(method);
     controller.signal.throwIfAborted();
     const response = await fetch(path, {
       method,
       headers: { "Content-Type": "application/json", ...functionalHeaders },
       credentials: "same-origin",
-      body: options.body ? JSON.stringify(options.body) : undefined,
+      body: ["GET", "HEAD"].includes(method.toUpperCase()) ? undefined : JSON.stringify(options.body ?? {}),
       signal: controller.signal,
     });
     const contentType = response.headers.get("content-type") ?? "";

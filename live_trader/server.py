@@ -22,6 +22,7 @@ from .functional_http_session import (
     normalize_loopback_bind_host,
 )
 from trading_runtime.artifact_metadata import ArtifactMetadataStore
+from trading_runtime.http_mutation import MutationRequestError, read_mutation_object
 from trading_runtime.order_coordination import CoordinationError, OrderCoordinator
 from trading_runtime.shared_fx import read_shared_fx
 from trading_runtime.telegram_notifications import save_shared_telegram_settings, verify_telegram_connection
@@ -687,28 +688,23 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if self.path.startswith("/") is False or parsed.scheme or parsed.netloc:
-            if parsed.path in _FUNCTIONAL_STATUS_PATHS | _FUNCTIONAL_MUTATION_PATHS:
-                self._send_functional_http_denial(
-                    "absolute-form functional request targets are forbidden"
-                )
-                return
-        # Authenticate exact high-risk paths before reading any caller body.
-        # There is no CORS/preflight/bootstrap endpoint for these secrets.
-        if parsed.path in _FUNCTIONAL_MUTATION_PATHS and not self._authorize_functional_http(
-            require_origin=True
-        ):
+        if not self.path.startswith("/") or parsed.scheme or parsed.netloc:
+            self._send_functional_http_denial("absolute-form API request targets are forbidden")
             return
-        if parsed.path in {"/api/shared-order-halt", "/api/shared-order-reconciliation"}:
-            self._shared_order_control(parsed, mutation=True)
+        if not self._authorize_functional_http(require_origin=True):
             return
-        if parsed.path in {"/api/operator-note", "/api/reconciliation/review"}:
-            origin = self.headers.get("Origin", "")
-            expected = "http://" + self.headers.get("Host", "")
-            if origin != expected or not self.headers.get("Content-Type", "").lower().startswith("application/json"):
-                self.send_json({"ok": False, "reason": "현재 앱 화면에서만 확인 기록을 저장할 수 있습니다."})
-                return
-        payload = self.read_json()
+        shared_control = parsed.path in {"/api/shared-order-halt", "/api/shared-order-reconciliation"}
+        try:
+            payload = self.read_json()
+        except MutationRequestError as exc:
+            self.close_connection = True
+            self.send_json(
+                {"ok": False, "reason": str(exc)}, status=exc.status,
+            )
+            return
+        if shared_control:
+            self._shared_order_control(parsed, payload=payload)
+            return
         if parsed.path in {"/api/toss/operation/prepare", "/api/toss/operation/start", "/api/toss/operation/stop", "/api/toss/operation/recover", "/api/toss/operation/close_owned", "/api/toss/operation/preferences"}:
             if parsed.query or not isinstance(payload, dict):
                 self.send_json({"ok": False, "reason": "TOSS_EXACT_REQUEST_REQUIRED"})
@@ -1175,7 +1171,13 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             self.send_json(state.promote_strategy_to_live(str(payload.get("strategy_id", ""))))
             return
         if parsed.path == "/api/strategy-lifecycle":
-            self.send_json(state.set_strategy_lifecycle_status(str(payload.get("strategy_id", "")), str(payload.get("action", ""))))
+            self.send_json(state.set_strategy_lifecycle_status(
+                str(payload.get("deploymentId", "")), str(payload.get("action", "")),
+                expected_revision=payload.get("expectedRevision"),
+                account_binding=payload.get("accountBinding"),
+                source_hash=payload.get("sourceHash"),
+                strategy_instance_id=payload.get("strategyInstanceId"),
+            ))
             return
         if parsed.path == "/api/watchdog":
             self.send_json(state.run_watchdog())
@@ -1292,7 +1294,7 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
                 peer_host=(self.client_address or ("", 0))[0],
                 require_origin=require_origin,
             )
-        except (FunctionalHttpSessionError, AttributeError, TypeError) as exc:
+        except (FunctionalHttpSessionError, AttributeError, TypeError, ValueError) as exc:
             self._send_functional_http_denial(str(exc))
             return False
         return True
@@ -1320,21 +1322,15 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         return
 
-    def _shared_order_control(self, parsed, *, mutation=False) -> None:
+    def _shared_order_control(self, parsed, *, payload=None) -> None:
         try:
             if parsed.query:
                 raise CoordinationError("COORDINATION_EXACT_CONTROL_REQUIRED")
             coordinator = OrderCoordinator()
-            if not mutation:
+            if payload is None:
                 result = {"status": coordinator.get_order_halt()}
             else:
-                length = self.headers.get("Content-Length", "")
-                content_type = self.headers.get("Content-Type", "").split(";", 1)[0].lower()
-                if len(length) > 3 or not length.isascii() or not length.isdigit() or not 0 < int(length) <= 512:
-                    raise CoordinationError("COORDINATION_EXACT_CONTROL_REQUIRED")
-                if content_type != "application/json":
-                    raise CoordinationError("COORDINATION_EXACT_CONTROL_REQUIRED")
-                body = self.read_json()
+                body = payload
                 if parsed.path == "/api/shared-order-reconciliation" and body == {"confirm": "reconcile"}:
                     from .order_coordination import LiveOrderCoordination
                     result = LiveOrderCoordination(coordinator).observe_interrupted_orders()
@@ -1358,24 +1354,18 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
         except (OSError, UnicodeError, sqlite3.Error):
             self.send_json({"ok": False, "reasonCode": "COORDINATION_ORDER_CONTROL_UNAVAILABLE"})
 
-    def read_json(self) -> dict[str, object]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0:
-            return {}
-        raw = self.rfile.read(length)
-        try:
-            return json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
-            return {}
-
-    def send_json(self, payload: dict[str, object]) -> None:
+    def send_json(self, payload: dict[str, object], *, status: int = 200) -> None:
         body = json.dumps(json_safe_value(payload), ensure_ascii=False, allow_nan=False).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def read_json(self) -> dict[str, object]:
+        shared_control = urlparse(self.path).path in {"/api/shared-order-halt", "/api/shared-order-reconciliation"}
+        return read_mutation_object(self.headers, self.rfile, maximum_bytes=512 if shared_control else 4 * 1024 * 1024)
 
     def serve_static(self, path: str) -> None:
         if path in {"", "/"}:

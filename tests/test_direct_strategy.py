@@ -2,6 +2,7 @@
 from __future__ import annotations
 import ast
 from copy import deepcopy
+import hashlib
 import importlib
 import json
 import os
@@ -30,7 +31,7 @@ service = importlib.import_module(PACKAGE + '.direct_strategy')
 contracts = importlib.import_module(PACKAGE + '.contracts')
 from trading_runtime.artifact_governance import (DeploymentStore, artifact_reference, stable_sha256,
     seal_strategy_artifact, seal_strategy_instance, seal_portfolio_artifact, assert_verified_strategy_instance)
-from trading_runtime.strategy_runtime_eligibility import runtime_instance_payload
+from trading_runtime.strategy_runtime_eligibility import build_backtester_qualification, runtime_instance_payload
 from trading_runtime.portfolio_runtime import load_portfolio_runtime
 
 SETTINGS = {'BINANCE_API_KEY':'offline-public-id', 'BINANCE_API_SECRET':'offline-secret'}
@@ -39,12 +40,52 @@ def write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data), encoding='utf-8')
 
-def fixture(root, *, portfolio=False, mode='real', plugin='moving_average_cross', stage='backtested'):
-    source = seal_strategy_artifact({'id':'source-one','schemaVersion':'strategy-artifact-v1',
+def final_lock(scope, manifest):
+    component = 'portfolioManifest' if scope == 'portfolio' else 'finalChampionManifest'
+    manifest_sha = hashlib.sha256(json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {'id': 'offline-lock', 'scope': scope, 'openedNow': True, 'serverManifestSha256': 'a' * 64,
+        'serverManifestDigestSchema': 'backtester-server-sealed-manifest-v1',
+        'serverManifestComponentSha256': {component: manifest_sha}}
+
+def qualify(source, *, portfolio=False, final='pass', policy_version='backtester-promotion-policy-v1'):
+    source = {key: value for key, value in source.items() if key not in {'artifactLock', 'backtesterQualification'}}
+    policy = {'schemaVersion': policy_version, 'validationProfile': 'standard'}
+    policy['policyHash'] = stable_sha256(policy)
+    metrics = {'totalReturn': 0.11}
+    report = {'status': final, 'promotionPolicy': policy, 'promotionPolicyHash': policy['policyHash'],
+        'computeEngine': 'python-server', 'computeEngineVersion': 'python-server-0.3.0',
+        'metrics': metrics, 'gates': [{'status': final}]}
+    source.update(promotionPolicy=policy, promotionPolicyHash=policy['policyHash'], metrics=metrics, finalTest=report)
+    if portfolio:
+        manifest = {'schemaVersion': 'backtester-portfolio-final-manifest-v1'}
+        for key in ('rebalance', 'baseCurrency', 'cashPolicy', 'calendarPolicy', 'optimization', 'strategyAssignments', 'strategyInstanceTemplates'):
+            if key in source.get('portfolio', {}):
+                manifest[key] = source['portfolio'][key]
+        if 'weights' in source.get('portfolio', {}):
+            manifest['targetWeights'] = source['portfolio']['weights']
+        report['schemaVersion'] = 'portfolio-final-test-v2'
+        source.update(portfolioFinalTest=report, portfolioFinalManifest=manifest, portfolioFinalLock=final_lock('portfolio', manifest))
+    else:
+        snapshot = {'contentSha256': 'c' * 64, 'versionId': 'offline-version'}
+        source['dataArtifact'] = {**(source.get('dataArtifact') or {}), 'datasetSnapshot': snapshot}
+        settings = source.get('settings', source['parameters'])
+        manifest = {'schemaVersion': 'backtester-final-champion-manifest-v1',
+            'champion': {'parameters': settings}, 'datasetSnapshot': snapshot}
+        report.update(kind='final-test', strategyId=source['strategyId'], settings=settings, holdoutState='OPENED',
+            championManifest=manifest, holdoutLock=final_lock('strategy', manifest),
+            dataset={'symbol': source['symbol'], 'interval': source['timeframe'], 'dataArtifact': source['dataArtifact']})
+    if final == 'pass' and policy_version == 'backtester-promotion-policy-v1':
+        source['backtesterQualification'] = build_backtester_qualification(source, portfolio=portfolio)
+    return (seal_portfolio_artifact if portfolio else seal_strategy_artifact)(source)
+
+def fixture(root, *, portfolio=False, mode='real', plugin='moving_average_cross', stage='backtested', final='pass',
+            policy_version='backtester-promotion-policy-v1'):
+    source = qualify({'id':'source-one','schemaVersion':'strategy-artifact-v1',
         'artifactType':'strategy','name':'Direct offline fixture','plugin':plugin,'symbol':'BTCUSDT',
+        'strategyId':plugin,
         'asset':'CRYPTO','timeframe':'1m','parameters':{'shortMa':3,'longMa':5},
-        'lifecycle_status':stage, 'data_mode':mode, 'finalTest':{'status':'fail'},
-        'permissions':{'backtester_verified':False, 'paper_trader_verified':False, 'fail_reasons':['research-return-low']}})
+        'lifecycle_status':stage, 'data_mode':mode,
+        'permissions':{'paper_trader_verified':False}}, final=final, policy_version=policy_version)
     reference = artifact_reference(source)
     write(root / 'source.json', source)
     result = None
@@ -53,8 +94,8 @@ def fixture(root, *, portfolio=False, mode='real', plugin='moving_average_cross'
             'symbol':'BTCUSDT','timeframe':'1m','marketDataProvider':'binance','brokerId':'binance'})
         embedded = {**instance, 'instanceId':'member-one', 'templateInstanceId':'template-one',
             'sourceInstanceHash':assert_verified_strategy_instance(instance)}
-        result = seal_portfolio_artifact({'id':'portfolio-one','schemaVersion':'portfolio-artifact-v1',
-            'artifactType':'portfolio','lifecycle_status':'backtested','strategyInstances':[embedded]})
+        result = qualify({'id':'portfolio-one','schemaVersion':'portfolio-artifact-v1',
+            'artifactType':'portfolio','lifecycle_status':'backtested','strategyInstances':[embedded]}, portfolio=True)
         write(root / 'strategy-instances/one.json', instance)
         write(root / 'portfolios/one.json', result)
     return source, result
@@ -78,7 +119,7 @@ class DirectStrategyTests(unittest.TestCase):
     def register(self, kind='strategy:'):
         return service.register(self.request(kind),roots=[self.root],settings=SETTINGS)
 
-    def test_research_failure_can_register_without_paper_source_mutation_or_execution(self):
+    def test_official_pass_can_register_without_paper_source_mutation_or_execution(self):
         original = (self.root/'source.json').read_bytes()
         result = self.register()
         self.assertEqual(result['mode'],'MONITOR')
@@ -90,6 +131,47 @@ class DirectStrategyTests(unittest.TestCase):
         self.assertNotIn('paperEvidenceId', deployment['permissions'])
         self.assertEqual((self.root/'source.json').read_bytes(),original)
         self.assertTrue(service.assess(self.root,self.source,deployment,settings=SETTINGS)['ready'])
+
+    def test_failure_unknown_policy_and_unverified_pass_cannot_register(self):
+        for options, reason in (
+            ({'final': 'fail'}, 'Final PASS'),
+            ({'policy_version': 'unsupported-policy-v9'}, '검증 정책 버전'),
+            ({}, '연결하는 증거'),
+        ):
+            with self.subTest(options=options):
+                source, _ = fixture(self.root, **options)
+                if not options:
+                    source.pop('backtesterQualification')
+                    write(self.root/'source.json', seal_strategy_artifact(source))
+                catalog = self.catalog()
+                self.assertEqual([], catalog['candidates'])
+                self.assertIn(reason, catalog['unavailable'][0]['reason'])
+                row = service._catalog(self.root)[0]
+                request = {**{key: catalog['unavailable'][0][key] for key in ('rootKey', 'candidateId')},
+                    'identityHash': row['identityHash'], 'registryHash': stable_sha256(service.files._registry(self.root)),
+                    'accountProfileId': catalog['accounts'][0]['profileId'], 'capitalPercent': 10}
+                with self.assertRaisesRegex(ValueError, reason):
+                    service.register(request, roots=[self.root], settings=SETTINGS)
+        self.assertEqual([], DeploymentStore(self.root).list())
+
+    def test_resealed_parameter_and_portfolio_config_cannot_reuse_a_pass(self):
+        source, portfolio = fixture(self.root, portfolio=True)
+        altered = seal_strategy_artifact({**source, 'parameters': {'shortMa': 3, 'longMa': 100}})
+        write(self.root/'source.json', altered)
+        self.assertIn('파라미터', self.catalog()['unavailable'][0]['reason'])
+        write(self.root/'source.json', source)
+        write(self.root/'portfolios/one.json', seal_portfolio_artifact({**portfolio, 'portfolio': {'weights': {'BTCUSDT': 99}}}))
+        self.assertNotIn('portfolio:portfolio-one', [row['candidateId'] for row in self.catalog()['candidates']])
+        self.assertIn('동결한 입력', self.catalog()['unavailable'][0]['reason'])
+
+    def test_shared_cash_portfolio_is_explicitly_blocked_before_registration(self):
+        _, portfolio = fixture(self.root, portfolio=True)
+        source = qualify({**portfolio, 'portfolio': {'strategyMode': 'multi', 'rebalance': 'daily'},
+            'executionPolicy': {'model': 'target-weight-diff-orders'}}, portfolio=True)
+        write(self.root/'portfolios/one.json', source)
+        catalog = self.catalog()
+        self.assertEqual(['strategy:source-one'], [row['candidateId'] for row in catalog['candidates']])
+        self.assertIn('공유 현금', catalog['unavailable'][0]['reason'])
 
     def test_same_bar_breakout_is_absent_from_live_catalog_and_rejects_old_standalone(self):
         source, _ = fixture(self.root, plugin="breakout")
@@ -152,7 +234,7 @@ class DirectStrategyTests(unittest.TestCase):
         metadata['strategyMembers'][0]['timeframe']='5m'
         self.assertFalse(service.validate_manifest(metadata))
 
-    def test_projection_does_not_require_paper_or_claim_research_pass(self):
+    def test_projection_requires_bound_final_pass_and_does_not_require_paper(self):
         result=self.register()
         deployment=DeploymentStore(self.root).get(result['deploymentId'])
         with patch.dict(os.environ,SETTINGS,clear=False):
@@ -161,7 +243,7 @@ class DirectStrategyTests(unittest.TestCase):
         self.assertFalse(enriched['_paper_live_qualification_required'])
         projected=contracts.normalize_strategy_artifact(enriched)
         self.assertFalse(projected['paper_trader_verified'])
-        self.assertFalse(projected['backtester_verified'])
+        self.assertTrue(projected['backtester_verified'])
         self.assertTrue(projected['permissions']['live_allowed'],projected['permissions'])
 
     def test_settings_only_futures_route_is_not_relabelled_as_spot(self):
@@ -184,9 +266,11 @@ class DirectStrategyTests(unittest.TestCase):
         self.assertEqual(len(candidates),2)
         self.assertTrue(all(row['members'][0]['brokerId']=='binance-futures' for row in candidates))
         self.assertEqual(spec.parameters,source['settings'])
+        self.assertEqual([], self.catalog()['candidates'])
+        self.assertTrue(all('Binance USD-M 선물' in row['reason'] for row in self.catalog()['unavailable']))
 
     def test_actual_normal_deployment_manifest_and_standalone_spec_bind(self):
-        self.source=seal_strategy_artifact({**self.source,"settings":{**self.source["parameters"],"fee":0.1,"interval":"1h"}})
+        self.source=qualify({**self.source,"settings":{**self.source["parameters"],"fee":0.1,"interval":"1h"}})
         write(self.root/"source.json",self.source)
         result=self.register();deployment=DeploymentStore(self.root).get(result['deploymentId'])
         with patch.dict(os.environ,SETTINGS,clear=False):

@@ -27,6 +27,20 @@ from trading_runtime import (
 from test_exact_paper_live_binding import exact_evidence_for_artifact
 
 
+def change_deployment_lifecycle(store, deployment_id, action, **overrides):
+    entry = store.get(deployment_id)
+    _, _, _, normalized = state.find_strategy_artifact_payload(
+        "", deployment=entry, deployment_root=store.root.parent,
+    )
+    args = {
+        "expected_revision": entry["revision"],
+        "account_binding": entry["accountId"],
+        "source_hash": entry["strategyArtifact"]["contentHash"],
+        "strategy_instance_id": normalized["strategy_instance_id"],
+    }
+    return state.set_strategy_lifecycle_status(deployment_id, action, **{**args, **overrides})
+
+
 def empty_complete_kis_order_truth() -> dict[str, object]:
     return {
         "complete": True,
@@ -244,13 +258,11 @@ class OrderGateTest(unittest.TestCase):
                 with patch("live_trader.state.snapshot", return_value={}), patch(
                     "live_trader.state.append_audit",
                 ):
-                    pause = state.set_strategy_lifecycle_status(
-                        artifact_payload["strategy_id"],
-                        "pause",
+                    pause = change_deployment_lifecycle(
+                        deployment_store, live_deployment["deploymentId"], "pause",
                     )
-                    resume = state.set_strategy_lifecycle_status(
-                        artifact_payload["strategy_id"],
-                        "resume",
+                    resume = change_deployment_lifecycle(
+                        deployment_store, live_deployment["deploymentId"], "resume",
                     )
                 registry_path = artifact_dir / "deployments" / "deployment-registry.json"
                 deployment = next(
@@ -904,6 +916,30 @@ class OrderGateTest(unittest.TestCase):
             with patch.dict(os.environ, {"TRADING_CONTROL_STATE_PATH": str(control_path)}):
                 context = state.pre_trade_context(state.snapshot(), state.default_order_intent(state.snapshot(), "BUY"), True)
         self.assertTrue(context.halted)
+
+    def test_shared_order_halt_is_visible_directly_and_through_upgraded_hub(self):
+        from trading_runtime.order_coordination import OrderCoordinator
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(state, "emergency_stop_active", return_value=False),
+            patch.object(state, "emergency_stop_status", return_value={"active": False}),
+        ):
+            root = Path(directory)
+            legacy_path = root / "control.json"
+            state.DurableControlState(legacy_path).set_global_kill(True, "legacy archived stop")
+            for hub_launch in (False, True):
+                with self.subTest(hub_launch=hub_launch), patch.dict(os.environ, {
+                    "LOCALAPPDATA": str(root),
+                    "TRADING_CONTROL_STATE_PATH": str(legacy_path) if hub_launch else "",
+                    "TRADING_CONTROL_GLOBAL_AUTHORITY": "coordinator" if hub_launch else "",
+                }):
+                    coordinator = OrderCoordinator()
+                    stopped = coordinator.set_order_halt(halted=True, actor="hub_center")
+                    self.assertTrue(state.durable_global_kill_active())
+                    self.assertEqual(stopped["revision"], state.durable_control_snapshot()["sharedOrderHalt"]["revision"])
+                    coordinator.set_order_halt(halted=False, actor="hub_center", expected_revision=stopped["revision"])
+                    self.assertFalse(state.durable_global_kill_active())
 
     def test_order_gate_blocks_buy_when_new_entries_are_blocked(self) -> None:
         state.STATE["new_entries_blocked"] = True
@@ -1760,12 +1796,15 @@ class OrderGateTest(unittest.TestCase):
             artifact_path.write_text(json.dumps(artifact_payload, ensure_ascii=False), encoding="utf-8")
             immutable_source = artifact_path.read_bytes()
             try:
-                pause = state.set_strategy_lifecycle_status("LIFE-1", "pause")
+                folder, _, source, normalized = state.find_strategy_artifact_payload("LIFE-1")
+                store, entry, _ = state.ensure_live_deployment(folder, source, normalized)
+                deployment_id = entry["deploymentId"]
+                pause = change_deployment_lifecycle(store, deployment_id, "pause")
                 registry_path = artifact_dir / "deployments" / "deployment-registry.json"
                 paused_payload = next(iter(json.loads(registry_path.read_text(encoding="utf-8"))["entries"].values()))
-                resume = state.set_strategy_lifecycle_status("LIFE-1", "resume")
+                resume = change_deployment_lifecycle(store, deployment_id, "resume")
                 resumed_payload = next(iter(json.loads(registry_path.read_text(encoding="utf-8"))["entries"].values()))
-                retire = state.set_strategy_lifecycle_status("LIFE-1", "retire")
+                retire = change_deployment_lifecycle(store, deployment_id, "retire")
                 retired_payload = next(iter(json.loads(registry_path.read_text(encoding="utf-8"))["entries"].values()))
                 immutable_after = artifact_path.read_bytes()
             finally:
@@ -1785,6 +1824,52 @@ class OrderGateTest(unittest.TestCase):
         self.assertTrue(retire["ok"])
         self.assertEqual(retired_payload["lifecycle"], "retired")
         self.assertFalse(retired_payload["permissions"]["live_small_eligible"])
+
+    def test_lifecycle_controls_only_the_selected_deployment(self):
+        source = seal_strategy_artifact({
+            "strategy_id": "shared-strategy", "symbol": "BTCUSDT", "asset": "crypto",
+            "timeframe": "1h", "plugin": "moving_average_cross",
+            "parameters": {"shortMa": 20, "longMa": 60}, "strategyInstanceId": "shared-instance",
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "strategy.json").write_text(json.dumps(source), encoding="utf-8")
+            store = DeploymentStore(root)
+            for ratio in (10, 20):
+                deployment_id = f"deployment-{ratio}"
+                store.create_definition(
+                    deployment_id=deployment_id, strategy_artifact=source, portfolio_artifact=None,
+                    account_id=f"fixture-account-{ratio}", environment="SMALL_LIVE", symbol="BTCUSDT",
+                    permissions={"liveCapitalPolicy": {"accountAllocationPct": ratio}},
+                )
+                store.transition(
+                    deployment_id, lifecycle="backtested", mode="MONITOR",
+                    actor="test", reason="fixture",
+                )
+            unchanged = store.get("deployment-10")
+            before = store.get("deployment-20")
+            with (
+                patch.object(state, "strategy_artifact_dirs", return_value=[root]),
+                patch.object(state, "snapshot", return_value={}),
+                patch.object(state, "append_audit"),
+            ):
+                for invalid in (
+                    {"expected_revision": before["revision"] - 1},
+                    {"account_binding": "fixture-account-10"},
+                    {"source_hash": "fixture-wrong-hash"},
+                    {"strategy_instance_id": "another-instance"},
+                ):
+                    self.assertFalse(change_deployment_lifecycle(store, "deployment-20", "pause", **invalid)["ok"])
+                self.assertFalse(state.set_strategy_lifecycle_status(
+                    "absent-deployment", "pause", expected_revision=1,
+                )["ok"])
+                self.assertEqual(before, store.get("deployment-20"))
+                for action, expected in (("pause", "paused"), ("resume", "backtested"), ("retire", "retired")):
+                    result = change_deployment_lifecycle(store, "deployment-20", action)
+                    self.assertTrue(result["ok"], result)
+                    self.assertFalse(result["engineStopConfirmed"])
+                    self.assertEqual(expected, store.get("deployment-20")["lifecycle"])
+                    self.assertEqual(unchanged, store.get("deployment-10"))
 
     def test_legacy_before_live_small_resume_without_forward_evidence_downgrades_to_papered(self) -> None:
         artifact = self.resume_artifact("RESUME-MISSING")

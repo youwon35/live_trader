@@ -346,6 +346,7 @@ class ContinuousDispatchStateIntegrationTest(unittest.TestCase):
                 closed, controller.supervisor.engine._evaluation_key(spec, closed), {"positionQuantity": 0})
         handler = object.__new__(LiveTraderHandler)
         handler.path = "/api/runtime/start"
+        handler._authorize_functional_http = Mock(return_value=True)
         handler.read_json = Mock(return_value={"profile_id": "crypto", "mode": "SMALL_LIVE", "strategy_id": "dispatch-safety", "deployment_id": trusted_scope.deployment_id})
         handler.send_json = Mock()
         self.router.list_positions.return_value = []

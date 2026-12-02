@@ -2575,7 +2575,7 @@ function App() {
           onRuntimeStart={runRuntimeStart}
           onRuntimeStop={(profileId, runtimeId = "", deploymentId = "", brokerId = "") => runAction(() => stopContinuousRuntime(profileId, { runtimeId, deploymentId, brokerId }))}
           onPromoteLive={(strategyId) => runAction(() => promoteStrategyToLive(strategyId))}
-          onStrategyLifecycle={(strategyId, action) => runAction(() => setStrategyLifecycle(strategyId, action))}
+          onStrategyLifecycle={(strategy, action) => runAction(() => setStrategyLifecycle(strategy, action))}
           onWatchdog={() => runAction(runWatchdog)}
           onTestIntent={() => runAction(submitTestIntent)}
           onRiskSetting={(name, value) => runAction(() => setRiskSetting(name, value))}
@@ -6345,6 +6345,10 @@ function LiveStrategySelectorPanel({
   );
   const isPaused = normalizedStage === "paused";
   const isRetired = normalizedStage === "retired";
+  const canChangeLifecycle = Boolean(
+    selectedStrategy?.deployment_id && selectedStrategy?.deployment_revision > 0
+    && selectedStrategy?.deployment_account_binding && selectedStrategy?.deployment_strategy_reference?.contentHash,
+  );
   const pausedFromLiveStage = strategyLifecycleRank(
     selectedStrategy?.lifecycle?.pausedFrom || selectedStrategy?.pausedFrom,
   ) >= strategyLifecycleRank("before-live-small");
@@ -6424,27 +6428,28 @@ function LiveStrategySelectorPanel({
             {isPaused ? (
               <ActionButton
                 className="secondary-button"
-                disabled={!selectedStrategy || isRetired}
+                disabled={!canChangeLifecycle || isRetired}
                 icon={<Play size={16} />}
                 label="재개"
-                onClick={() => onStrategyLifecycle?.(selectedStrategy.strategy_id, "resume")}
+                onClick={() => onStrategyLifecycle?.(selectedStrategy, "resume")}
               />
             ) : (
               <ActionButton
                 className="secondary-button"
-                disabled={!selectedStrategy || isRetired}
+                disabled={!canChangeLifecycle || isRetired}
                 icon={<Pause size={16} />}
                 label="일시중지"
-                onClick={() => onStrategyLifecycle?.(selectedStrategy.strategy_id, "pause")}
+                onClick={() => onStrategyLifecycle?.(selectedStrategy, "pause")}
               />
             )}
             <ActionButton
               className="danger-button"
-              disabled={!selectedStrategy || isRetired}
+              disabled={!canChangeLifecycle || isRetired}
               icon={<Trash2 size={16} />}
               label="폐기/보관"
-              onClick={() => onStrategyLifecycle?.(selectedStrategy.strategy_id, "retire")}
+              onClick={() => onStrategyLifecycle?.(selectedStrategy, "retire")}
             />
+            {canChangeLifecycle && <small>배포 등록 상태를 변경합니다. 실행 엔진은 운용 화면에서 확인하세요.</small>}
             <span>
               {isDirect
                 ? (isRetired ? "보관된 연결입니다. 실행할 수 없습니다." : isPaused ? "재개하면 원본과 계좌 연결을 다시 확인합니다."
