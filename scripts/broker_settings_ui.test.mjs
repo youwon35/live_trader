@@ -45,21 +45,28 @@ const oldWindow = globalThis.window;
 const oldFetch = globalThis.fetch;
 let calls = [];
 let respond;
-let nativeReads = 0;
+const fixtureCsrf = "broker-settings-fixture-token-".repeat(2);
+let nativeSessions = 0;
 globalThis.window = {
   setTimeout, clearTimeout,
-  get pywebview() { nativeReads += 1; throw new Error("Native calls forbidden"); },
+  pywebview: { api: {
+    async functional_http_session() {
+      nativeSessions += 1;
+      return { ok: true, available: true, csrfHeader: "X-LiveTrader-CSRF", csrfToken: fixtureCsrf };
+    },
+  } },
 };
 globalThis.fetch = async (url, options) => {
   assert.equal(url, "/api/env-settings", "only the mocked local settings API is allowed");
   assert.ok(["GET", "POST"].includes(options.method));
+  assert.equal(new Headers(options.headers).get("X-LiveTrader-CSRF"), options.method === "POST" ? fixtureCsrf : null);
   calls.push({ method: options.method, body: options.body ? JSON.parse(options.body) : undefined });
   return respond(url, options);
 };
 after(() => {
   globalThis.window = oldWindow;
   globalThis.fetch = oldFetch;
-  assert.equal(nativeReads, 0);
+  assert.ok(nativeSessions <= 1, "the authorized native session is reused across saves");
 });
 
 function settings() {
@@ -550,9 +557,16 @@ test("successful save uses returned values, clears secrets and blocks simultaneo
   view.edit("KIS_APP_KEY", "fixture-only-secret");
   view.edit("KIS_ACCOUNT_PRODUCT_CODE", " 02 ");
   let release;
-  respond = () => new Promise((resolve) => { release = resolve; });
+  const responsePending = new Promise((resolve) => { release = resolve; });
+  let markStarted;
+  const requested = new Promise((resolve) => { markStarted = resolve; });
+  respond = () => {
+    markStarted();
+    return responsePending;
+  };
   const pending = view.save();
   try {
+    await Promise.race([requested, pending.then(() => assert.fail("settings POST did not reach the fixture"))]);
     await view.save();
     view.render();
     assert.equal(view.saveButton().props.disabled, true);

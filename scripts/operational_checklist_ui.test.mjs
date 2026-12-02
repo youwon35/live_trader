@@ -8,8 +8,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "esbuild";
 import { setChecklistItem } from "../src/api.js";
 
-// Exercise the actual JSX handlers and API request serializer entirely in memory.
-// No Live process, server, account, native bridge or network can be reached.
+// Exercise the JSX handlers and API request serializer with in-memory session
+// and HTTP fixtures.
 const sourcePath = fileURLToPath(new URL("../src/OperationalChecklistPanel.jsx", import.meta.url));
 const transformed = transformSync(readFileSync(sourcePath, "utf8"), {
   loader: "jsx", jsx: "automatic", format: "cjs", target: "es2022",
@@ -19,21 +19,33 @@ const oldWindow = globalThis.window;
 const oldFetch = globalThis.fetch;
 let calls = [];
 let respond;
+const fixtureCsrf = "checklist-ui-fixture-token-".repeat(2);
+let nativeSessions = 0;
 globalThis.window = {
   setTimeout, clearTimeout,
-  get pywebview() { throw new Error("Native bridge is forbidden in checklist UI test"); },
+  pywebview: { api: {
+    async functional_http_session() {
+      nativeSessions += 1;
+      return { ok: true, available: true, csrfHeader: "X-LiveTrader-CSRF", csrfToken: fixtureCsrf };
+    },
+  } },
 };
 globalThis.fetch = async (path, options) => {
   assert.equal(path, "/api/checklist");
   assert.equal(options.method, "POST");
   assert.equal(options.credentials, "same-origin");
+  assert.equal(new Headers(options.headers).get("X-LiveTrader-CSRF"), fixtureCsrf);
   const body = JSON.parse(options.body);
   assert.ok(["risk_limits_reviewed", "notification_channel_reviewed", "operator_takeover_ready"].includes(body.name));
   assert.equal(typeof body.value, "boolean");
   calls.push(body);
   return respond(body);
 };
-after(() => { globalThis.window = oldWindow; globalThis.fetch = oldFetch; });
+after(() => {
+  globalThis.window = oldWindow;
+  globalThis.fetch = oldFetch;
+  assert.ok(nativeSessions <= 1, "the authorized native session is reused across checklist writes");
+});
 
 const item = (key, source, checked = false, required = true) => ({
   key, label: key, detail: "실제 절차를 확인하세요.", source, checked, required,
@@ -118,6 +130,7 @@ test("mount is passive; automatic and unknown checks cannot dispatch even throug
     await view.change(key, true);
   }
   assert.equal(calls.length, 0);
+  assert.equal(nativeSessions, 0);
   assert.match(view.render(), /자동 확인 대기/);
   assert.match(view.render(), /읽기 전용/);
 });
@@ -136,19 +149,29 @@ test("one explicit manual check posts the exact value and renders returned snaps
 test("pending save blocks duplicate and cross-item changes without optimistic completion", async () => {
   const view = harness();
   let release;
-  respond = () => new Promise((resolve) => { release = resolve; });
+  const responsePending = new Promise((resolve) => { release = resolve; });
+  let markStarted;
+  const requested = new Promise((resolve) => { markStarted = resolve; });
+  respond = () => {
+    markStarted();
+    return responsePending;
+  };
   const pending = view.change("risk_limits_reviewed", true);
-  for (let index = 0; index < 4; index += 1) await Promise.resolve();
-  await view.change("risk_limits_reviewed", true);
-  await view.change("operator_takeover_ready", true);
-  view.render();
-  assert.equal(calls.length, 1);
-  assert.ok(view.inputs().every((input) => input.props.disabled));
-  assert.equal(view.checkbox("risk_limits_reviewed").props.checked, false);
-  release(response({ ok: true, snapshot: { checklist: initialRows().map((row) => (
-    row.key === "risk_limits_reviewed" ? { ...row, checked: true, source: "manual" } : row
-  )) } }));
-  await pending;
+  try {
+    await Promise.race([requested, pending.then(() => assert.fail("checklist POST did not reach the fixture"))]);
+    await view.change("risk_limits_reviewed", true);
+    await view.change("operator_takeover_ready", true);
+    view.render();
+    assert.equal(calls.length, 1);
+    assert.ok(view.inputs().every((input) => input.props.disabled));
+    assert.equal(view.checkbox("risk_limits_reviewed").props.checked, false);
+    release(response({ ok: true, snapshot: { checklist: initialRows().map((row) => (
+      row.key === "risk_limits_reviewed" ? { ...row, checked: true, source: "manual" } : row
+    )) } }));
+  } finally {
+    release(response({ ok: false, reason: "fixture closed before the checklist saved" }));
+    await pending;
+  }
   view.render();
   assert.equal(view.checkbox("risk_limits_reviewed").props.checked, true);
   assert.equal(view.checkbox("operator_takeover_ready").props.disabled, false);
