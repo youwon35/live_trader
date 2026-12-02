@@ -937,9 +937,35 @@ class OrderGateTest(unittest.TestCase):
                     coordinator = OrderCoordinator()
                     stopped = coordinator.set_order_halt(halted=True, actor="hub_center")
                     self.assertTrue(state.durable_global_kill_active())
-                    self.assertEqual(stopped["revision"], state.durable_control_snapshot()["sharedOrderHalt"]["revision"])
-                    coordinator.set_order_halt(halted=False, actor="hub_center", expected_revision=stopped["revision"])
+                    snapshot = state.durable_control_snapshot()
+                    self.assertTrue(snapshot["globalKill"])
+                    self.assertEqual({**stopped, "available": True}, snapshot["sharedOrderHalt"])
+                    released = coordinator.set_order_halt(halted=False, actor="hub_center", expected_revision=stopped["revision"])
                     self.assertFalse(state.durable_global_kill_active())
+                    snapshot = state.durable_control_snapshot()
+                    self.assertFalse(snapshot["globalKill"])
+                    self.assertEqual({**released, "available": True}, snapshot["sharedOrderHalt"])
+                    with patch.object(state, "emergency_stop_status", return_value={"active": True}):
+                        local_stop = state.durable_control_snapshot()
+                        self.assertTrue(local_stop["globalKill"])
+                        self.assertEqual(snapshot["sharedOrderHalt"], local_stop["sharedOrderHalt"])
+
+    def test_unreadable_legacy_hub_state_blocks_without_hiding_shared_revision(self):
+        from trading_runtime.order_coordination import OrderCoordinator
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy_path = root / "control.json"
+            legacy_path.write_text("not JSON", encoding="utf-8")
+            with patch.dict(os.environ, {
+                "LOCALAPPDATA": str(root), "TRADING_CONTROL_STATE_PATH": str(legacy_path),
+                "TRADING_CONTROL_GLOBAL_AUTHORITY": "coordinator",
+            }), patch.object(state, "emergency_stop_status", return_value={"active": False}):
+                shared = OrderCoordinator().get_order_halt()
+                snapshot = state.durable_control_snapshot()
+                self.assertTrue(snapshot["halted"])
+                self.assertTrue(snapshot["globalKill"])
+                self.assertEqual({**shared, "available": True}, snapshot["sharedOrderHalt"])
 
     def test_order_gate_blocks_buy_when_new_entries_are_blocked(self) -> None:
         state.STATE["new_entries_blocked"] = True

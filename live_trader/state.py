@@ -21713,56 +21713,38 @@ def durable_control_halt_active(intent: OrderIntent | None = None) -> bool:
 
 def durable_control_snapshot() -> dict[str, Any]:
     emergency = emergency_stop_status()
+    emergency_active = emergency.get("active") is True
+    shared = shared_order_halt_snapshot()
+    reasons = []
+    if emergency_active:
+        reasons.append(str(emergency.get("reason") or "local-emergency-stop-active"))
+    if shared["halted"]:
+        reasons.append("shared-order-halt" if shared["available"] else "shared-order-halt-unavailable")
     path = str(os.environ.get("TRADING_CONTROL_STATE_PATH") or "").strip()
-    if not path:
-        emergency_active = emergency.get("active") is True
-        return {
-            "configured": True,
-            "halted": emergency_active,
-            "globalKill": emergency_active,
-            "scopedKills": {},
-            "reasons": (
-                [str(emergency.get("reason") or "local-emergency-stop-active")]
-                if emergency_active
-                else []
-            ),
-            "path": str(emergency.get("path") or ""),
-            "emergencyStop": emergency,
-            "hubControlConfigured": False,
-        }
-    try:
-        state = DurableControlState(path).read()
-        assessment = DurableControlState(path).halt_assessment(app="live_trader")
-        hub_halted = bool(assessment.get("halted"))
-        emergency_active = emergency.get("active") is True
-        return {
-            "configured": True,
-            "halted": hub_halted or emergency_active,
-            "globalKill": state.get("globalKill") is True or emergency_active,
-            "scopedKills": state.get("scopedKills") or {},
-            "reasons": [
-                *(
-                    [str(emergency.get("reason") or "local-emergency-stop-active")]
-                    if emergency_active
-                    else []
-                ),
-                *(assessment.get("reasons") or []),
-            ],
-            "path": path,
-            "emergencyStop": emergency,
-            "hubControlConfigured": True,
-        }
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        return {
-            "configured": True,
-            "halted": True,
-            "globalKill": True,
-            "scopedKills": {},
-            "reasons": [f"control-state-unavailable:{type(exc).__name__}"],
-            "path": path,
-            "emergencyStop": emergency,
-            "hubControlConfigured": True,
-        }
+    scoped = {}
+    legacy_global = False
+    legacy_unavailable = False
+    if path:
+        include_legacy = os.environ.get("TRADING_CONTROL_GLOBAL_AUTHORITY") != "coordinator"
+        control = DurableControlState(path)
+        try:
+            saved = control.read()
+        except (OSError, ValueError) as exc:
+            legacy_unavailable = True
+            reasons.append(f"control-state-unavailable:{type(exc).__name__}")
+        else:
+            assessment = control.halt_assessment(app="live_trader", include_global=include_legacy)
+            reasons.extend(assessment["reasons"])
+            scoped = saved.get("scopedKills") or {}
+            legacy_global = include_legacy and saved.get("globalKill") is True
+            legacy_unavailable = assessment["failClosed"]
+    return {
+        "configured": True, "halted": bool(reasons),
+        "globalKill": shared["halted"] or emergency_active or legacy_global or legacy_unavailable,
+        "scopedKills": scoped,
+        "reasons": reasons, "path": path or str(emergency.get("path") or ""),
+        "emergencyStop": emergency, "sharedOrderHalt": shared, "hubControlConfigured": bool(path),
+    }
 
 
 def asset_from_symbol(
