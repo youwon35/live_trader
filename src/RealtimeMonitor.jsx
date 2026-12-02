@@ -38,7 +38,9 @@ export default function RealtimeMonitor({ snapshot, fresh, pollError, receivedAt
   const headlineIssue = view.firstFailure || view.blockers[0];
   return <section className="panel live-monitor" aria-label="실시간 모니터">
     <header className="live-monitor-heading"><div><span className="live-monitor-eyebrow">LIVE TRADER · 5~7시간 실제 주문 시험</span><h2>주문 연결 시험 · 실시간 감시</h2></div><span className={`live-monitor-connection ${view.responseCurrent ? 'is-current' : 'is-stale'}`}><Radio size={14}/>{view.responseCurrent ? '화면 응답 수신' : '화면 상태 미확인'}</span></header>
-    <div className={`live-monitor-hero tone-${view.state.tone}`} role="status"><StateIcon size={27}/><div><span>현재 상황</span><h3>{view.state.title}</h3><p>{view.state.detail}</p>
+    <div className={`live-monitor-hero tone-${view.state.tone}`} role="status"><StateIcon size={18} aria-hidden="true"/><div>
+      <h3>{view.state.title}</h3>
+      {view.state.detail && <p>{view.state.detail}</p>}
       {headlineIssue && view.state.detail !== headlineIssue && <p className="live-monitor-stop-reason">{view.firstFailure ? '최초 중단 원인' : '확인이 필요한 사항'} · {headlineIssue}</p>}
     </div></div>
     <div className="live-monitor-metrics">

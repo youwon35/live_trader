@@ -5064,6 +5064,30 @@ body {
   min-width: 0;
 }
 
+.account-refresh-status {
+  padding: 7px 0;
+  border-block-end: 1px solid var(--border);
+}
+
+.account-refresh-status__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.account-refresh-status p {
+  margin: 5px 0 0;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.account-refresh-status [role="alert"] {
+  color: var(--moa-status-danger);
+}
+
 .accounts-page-layout .ts-account-position-table-wrap.is-compact {
   max-height: min(60vh, 720px);
 }

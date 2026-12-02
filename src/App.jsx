@@ -3239,13 +3239,15 @@ function accountObservationTime(value) {
 }
 
 function AccountRefreshStatus({ observation: view, state }) {
-  return <section className="panel account-refresh-status" aria-label="계좌 갱신 상태" aria-busy={state.pending}>
-    <AccountObservationLine label="계좌 갱신" tone={statusTone(view.tone)} value={view.label}
-      detail={`최근 전체 조회 성공 ${state.lastSuccessAt ? accountObservationTime(state.lastSuccessAt) : "이 화면에서 확인된 성공 없음"} · 계좌 관측 ${accountObservationTime(view.observedAt)}`} />
+  return <section className="account-refresh-status" aria-label="계좌 갱신 상태" aria-busy={state.pending}>
+    <div className="account-refresh-status__line" role="status">
+      <StatusPill tone={statusTone(view.tone)}>{view.label}</StatusPill>
+      {view.observedAt && view.observedAt !== state.lastSuccessAt && <span>계좌 관측 {accountObservationTime(view.observedAt)}</span>}
+      {state.lastSuccessAt && <span>최근 전체 조회 성공 {accountObservationTime(state.lastSuccessAt)}</span>}
+    </div>
     {state.error && <p role="alert">계좌 갱신 실패: {state.error}</p>}
     {state.warning && <p role="status">{state.warning}</p>}
-    <p>{view.detail}</p>
-    <p>계좌는 앱 시작 시 한 번 읽습니다. 최신 잔고는 ‘계좌 새로고침’로 확인하세요. 실행 중 주문·체결 확인은 별도로 계속됩니다.</p>
+    {view.detail && <p>{view.detail}</p>}
   </section>;
 }
 

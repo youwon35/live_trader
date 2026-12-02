@@ -91,6 +91,11 @@ try{
  await page.waitForFunction(()=>document.querySelector('.account-refresh-status')?.textContent.includes('최근 전체 조회 성공 2026. 10. 28. 오후 1:00:30'));
  assert.equal(syncCount,3);assert.equal(reconcileCount,3);
  assert.doesNotMatch(await page.locator('.account-refresh-status').innerText(),/갱신 실패/);
+ const accountLine=page.locator('.account-refresh-status');
+ assert.doesNotMatch(await accountLine.innerText(),/시작 시 한 번|자동 반복 조회/);
+ assert.equal(await accountLine.locator('p').count(),0);
+ assert.ok(await accountLine.evaluate(node=>node.getBoundingClientRect().height<=50));
+ report.checks.push('successful account refresh stays on one compact row with its observation time');
  await page.screenshot({path:resolve(output,'manual-account-recovered.png')});
  await page.clock.runFor(120001);
  assert.equal(syncCount,3,'visible account tab must not perform periodic broker reads');

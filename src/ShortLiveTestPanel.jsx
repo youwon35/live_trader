@@ -335,7 +335,10 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
     </section>
   </div>;
   return <div className="short-live-workspace" aria-label="짧은 실거래 기능시험">
-    <section className="panel monitor-compact-summary"><div><span className="short-live-eyebrow">실행 관측</span><strong>{monitorView.state.title}</strong><p>{monitorView.state.detail}</p></div><button className="secondary-button" type="button" onClick={onOpenMonitor}>실시간 감시 열기</button></section>
+    <section className="panel monitor-compact-summary" aria-label="실행 관측">
+      <div role="status"><strong>{monitorView.state.title}</strong>{monitorView.state.detail && <p>{monitorView.state.detail}</p>}</div>
+      <button className="secondary-button" type="button" onClick={onOpenMonitor}>실시간 감시 열기</button>
+    </section>
     <section className="panel short-live-intro">
       <div className="short-live-heading"><div><p className="short-live-eyebrow">5~7시간 · 실제 주문 경로 확인</p><h2>짧은 실거래 기능시험</h2></div>
         <button type="button" className="secondary-button" onClick={refresh} disabled={Boolean(busy)}><RefreshCw size={16} /> 실행 상태 새로 확인</button></div>
