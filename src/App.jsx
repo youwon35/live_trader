@@ -213,7 +213,7 @@ const pageProfiles = {
   overview: { title: "실거래 점검" },
   gate: {
     title: "운용 전략",
-    summary: "전략과 계좌를 연결한 뒤 시작 점검을 실행하세요. 주문은 별도의 실거래 시작 절차를 거칩니다.",
+    summary: "Backtester 저장본과 계좌를 연결하고, 선택한 배포의 실거래 시작 점검을 실행하세요.",
   },
   monitor: { title: "실시간 감시" },
   "functional-test": {
@@ -393,7 +393,7 @@ function disconnectedSnapshot(nativeEmergency = {}, previousSnapshot = {}) {
 }
 
 const SAFETY_CONFIRMATION_ACTION_LABELS = {
-  PAPER_CANDIDATE_REVIEW: "Paper 후보 계좌 연결 심사",
+  PAPER_CANDIDATE_REVIEW: "기존 Paper 배포 계좌 연결 심사",
   KILL_SWITCH_OFF: "전체 긴급 정지 해제",
   DRY_RUN_OFF: "Dry Run 보호 해제",
   NEW_ENTRIES_BLOCKED_OFF: "신규 진입 차단 해제",
@@ -2854,7 +2854,7 @@ function WorkspaceContent({
     return renderPage(
       <section className="deployment-promotion-layout ts-layout-stack">
         <section className="panel">
-          <PanelHeader title="Backtester 전략 연결" />
+          <PanelHeader title="Backtester 전략 직접 연결" />
           <DirectStrategyPanel onConnected={onDirectStrategyConnected} />
         </section>
         <DeploymentChanges snapshot={snapshot} scope={deploymentContext.id} />
@@ -2878,6 +2878,7 @@ function WorkspaceContent({
           onCancelOrder={onCancelOrder}
           onPromoteLive={onPromoteLive}
           onStrategyLifecycle={onStrategyLifecycle}
+          onOpenPreflight={() => onNavigate("overview")}
         />
         <CompactDisclosure
           title="운용 배포 상세 근거"
@@ -3663,6 +3664,7 @@ function LivePreparationPanel({
   onRetryPolicy,
   onPromoteLive,
   onStrategyLifecycle,
+  onOpenPreflight,
 }) {
   const [assetTab, setAssetTab] = useState("stock");
   const [internalSelectedStrategyId, setInternalSelectedStrategyId] = useState("");
@@ -3875,7 +3877,7 @@ function LivePreparationPanel({
             onMetadataSave={saveArtifactMetadata}
             onPromoteLive={onPromoteLive}
             onStrategyLifecycle={onStrategyLifecycle}
-            orders={snapshot.orders ?? []}
+            onOpenPreflight={onOpenPreflight}
             summary={snapshot.summary ?? {}}
             operatorConfirmed={Boolean(snapshot.operator_confirmed)}
           />
@@ -5847,7 +5849,7 @@ function AutomationLauncherPanel({
         <div className="validation-monitor-metrics">
           <MetricCard label="일반·단일 전략 기본 검사" value={`${validation?.generalSmokeCandidateCount ?? 0}개`} tone="info" />
           <MetricCard label="Futures 매도 포지션 정식 후보" value={`${validation?.futuresShortCandidateCount ?? 0}개`} tone={(validation?.futuresShortCandidateCount ?? 0) > 0 ? "success" : "warning"} />
-          <MetricCard label="승급 차단 매도 포지션" value={`${validation?.blockedFuturesShortCount ?? 0}개`} tone={(validation?.blockedFuturesShortCount ?? 0) > 0 ? "warning" : "success"} />
+          <MetricCard label="일반 운용 제한 매도 포지션" value={`${validation?.blockedFuturesShortCount ?? 0}개`} tone={(validation?.blockedFuturesShortCount ?? 0) > 0 ? "warning" : "success"} />
           <MetricCard label="실제 평가 가능" value={`${validation?.runtimeEvaluationReadyCount ?? 0}개`} tone="success" />
           <MetricCard label="주문 가능" value="0개" tone="success" />
         </div>
@@ -5937,7 +5939,7 @@ function AutomationLauncherPanel({
               </span>
             </div>
             <StatusPill tone={researchShort.functionalPass ? "success" : "warning"}>
-              {researchShort.functionalPass ? "기능 검증 PASS · 승급 불가" : "검증 확인 필요"}
+              {researchShort.functionalPass ? "기능 검증 통과 · 일반 운용 승인 별도" : "검증 확인 필요"}
             </StatusPill>
             <div className="research-short-strategies">
               {(researchShort.strategies ?? []).map((strategy) => (
@@ -6276,7 +6278,7 @@ function LiveStrategySelectorPanel({
   onSelect,
   onPromoteLive,
   onStrategyLifecycle,
-  orders = [],
+  onOpenPreflight,
   summary = {},
   operatorConfirmed = false,
   metadata,
@@ -6284,6 +6286,10 @@ function LiveStrategySelectorPanel({
 }) {
   const parametersText = formatKeyValueMap(selectedStrategy?.parameters);
   const artifactLifecycle = readArtifactLifecycle(selectedStrategy, { allowRawFallback: false });
+  const directConnection = selectedStrategy?.direct_execution;
+  const isDirect = directConnection?.required === true;
+  const isKisStandalone = directConnection?.binding?.brokerId === "kis"
+    && !directConnection.binding.portfolioArtifact?.artifactId;
   const promotionStage = selectedStrategy?.promotion?.stage || selectedStrategy?.promotion_stage || "unknown";
   const normalizedStage = liveStrategyLifecycleStage(selectedStrategy);
   const execution = verifiedCanaryExecution(selectedStrategy);
@@ -6292,7 +6298,7 @@ function LiveStrategySelectorPanel({
   );
   const lifecycleTimeline = buildLiveStrategyProgress(selectedStrategy);
   const canPromoteLive = Boolean(
-    selectedStrategy
+    selectedStrategy && !isDirect
       && normalizedStage === "before-live-small"
       && selectedStrategy.live_small_eligible
       && execution.verified
@@ -6334,26 +6340,21 @@ function LiveStrategySelectorPanel({
           <div className="live-strategy-summary-grid">
             <MetricCard className="metric-card" label="전략" value={selectedStrategy.plugin_label || selectedStrategy.plugin} detail={selectedStrategy.strategy_id} />
             <MetricCard className="metric-card" label="대상" value={`${selectedStrategy.symbol} · ${selectedStrategy.timeframe}`} detail={selectedStrategy.asset} />
-            <MetricCard className="metric-card" label="저장본 검증 단계" value={liveStrategyProgressLabel(selectedStrategy)} detail="원본 메타데이터에 기록된 검증 단계" />
-            <MetricCard className="metric-card" label="배포 운용 상태" value={liveDeploymentLifecycleLabel(selectedStrategy)} detail={`실행 허용 범위: ${executionApprovalLabel(promotionStage)} · ${execution.verified ? `현재 배포 체결 ${execution.successful}건 · 차단 ${execution.blocked}건` : "현재 배포의 체결·차단 집계 미확인"}`} />
-          </div>
-          {!selectedStrategy.direct_execution?.required && <div className="live-strategy-promotion-line">
-            {automaticResult && (
-              <StatusPill tone={automaticResult.action === "PROMOTE" ? "success" : automaticResult.action === "PAUSE" ? "danger" : "warning"}>
-                AUTO {automaticResult.action}
-              </StatusPill>
+            {isDirect ? (
+              <>
+                <MetricCard className="metric-card" label="연결 방식" value="Backtester 직접 연결" />
+                <MetricCard className="metric-card" label="배포 상태" value={liveDeploymentLifecycleLabel(selectedStrategy)}
+                  detail={isKisStandalone ? "KIS 단일 전략 · 관찰용" : undefined} />
+              </>
+            ) : (
+              <>
+                <MetricCard className="metric-card" label="저장본 검증 단계" value={liveStrategyProgressLabel(selectedStrategy)} detail="원본 메타데이터에 기록된 과거 검증 단계" />
+                <MetricCard className="metric-card" label="배포 운용 상태" value={liveDeploymentLifecycleLabel(selectedStrategy)} detail={`기존 배포 승인: ${executionApprovalLabel(promotionStage)} · ${execution.verified ? `현재 배포 체결 ${execution.successful}건 · 차단 ${execution.blocked}건` : "현재 배포의 체결·차단 집계 미확인"}`} />
+              </>
             )}
-            <ActionButton
-              className="secondary-button"
-              disabled={!canPromoteLive}
-              icon={<BadgeCheck size={16} />}
-              label="실전 운용 단계로 승인"
-              onClick={() => onPromoteLive?.(selectedStrategy.strategy_id)}
-              status={canPromoteLive ? "success" : undefined}
-            />
-          </div>}
-          <CompactDisclosure title="과거 검증 기록" description="원본에 남은 과거 연구·시험 기록입니다. Paper 기록은 Live 실행의 선행 조건이 아닙니다.">
-
+          </div>
+          {!isDirect && <CompactDisclosure title="기존 배포 검증 기록">
+            <p>Paper 결과로 연결한 기존 배포의 승인과 검증 기록을 확인합니다.</p>
             <div className="strategy-lifecycle-timeline live-lifecycle-timeline" aria-label="저장본 검증 단계">
               {lifecycleTimeline.map((item) => (
                 <article className={item.state} key={item.id}>
@@ -6365,8 +6366,26 @@ function LiveStrategySelectorPanel({
                 </article>
               ))}
             </div>
-          </CompactDisclosure>
+            <div className="live-strategy-promotion-line">
+              {automaticResult && (
+                <StatusPill tone={automaticResult.action === "PROMOTE" ? "success" : automaticResult.action === "PAUSE" ? "danger" : "warning"}>
+                  AUTO {automaticResult.action}
+                </StatusPill>
+              )}
+              <ActionButton
+                className="secondary-button"
+                disabled={!canPromoteLive}
+                icon={<BadgeCheck size={16} />}
+                label="기존 배포 실전 운용 승인"
+                onClick={() => onPromoteLive?.(selectedStrategy.strategy_id)}
+                status={canPromoteLive ? "success" : undefined}
+              />
+            </div>
+          </CompactDisclosure>}
           <div className="live-strategy-control-line">
+            {isDirect && directConnection.ready === true && !isKisStandalone && !isPaused && !isRetired && onOpenPreflight && (
+              <button className="primary-button" type="button" onClick={onOpenPreflight}>실거래 시작 점검 열기</button>
+            )}
             {isPaused ? (
               <ActionButton
                 className="secondary-button"
@@ -6392,21 +6411,24 @@ function LiveStrategySelectorPanel({
               onClick={() => onStrategyLifecycle?.(selectedStrategy.strategy_id, "retire")}
             />
             <span>
-              {selectedStrategy.direct_execution?.required
-                ? (isRetired ? "보관된 연결입니다. 실행할 수 없습니다." : isPaused ? "재개할 때 원본·계좌 연결을 다시 확인합니다. 실거래 시작은 별도입니다." : "Backtester 직접 연결 · Paper 결과 없이 독립적으로 준비합니다.")
+              {isDirect
+                ? (isRetired ? "보관된 연결입니다. 실행할 수 없습니다." : isPaused ? "재개하면 원본과 계좌 연결을 다시 확인합니다."
+                  : isKisStandalone ? "KIS 실거래는 이 전략을 포함한 Backtester 포트폴리오를 연결하세요."
+                  : directConnection.ready !== true ? "전략 원본과 계좌 연결을 다시 확인하세요." : null)
                 : isRetired
-                ? "retired 상태라 신규 주문과 승급이 차단됩니다."
+                ? "보관된 배포입니다. 신규 주문과 단계 변경이 차단됩니다."
                 : isPaused && pausedFromLiveStage
-                  ? "Live 단계 재개는 current-hash Paper live-forward 증거와 현재 Portfolio gate를 다시 통과해야 합니다."
+                  ? "기존 배포를 재개하려면 현재 원본과 일치하는 Paper 증거 및 포트폴리오 기준을 다시 확인해야 합니다."
                   : isPaused
                     ? "비-Live 단계로 안전 재개하며 실거래 권한은 복구하지 않습니다."
                   : resumeRevalidationRequired
-                    ? "이전 Live 권한은 복구되지 않았습니다. Paper Trader에서 연속 관찰 증거로 다시 승급하세요."
+                    ? "이전 실거래 권한을 복구하려면 이 배포에 연결된 Paper 증거를 다시 확인하세요."
                     : "상태 변경은 현재 배포의 운용 상태에 기록됩니다."}
             </span>
           </div>
           <CompactDisclosure title="전략 기술 정보">
             <p>원본 ID: {selectedStrategy.artifact_reference?.artifactId || "미확인"} · 원본 hash: <code>{selectedStrategy.artifact_reference?.artifactHash || "미확인"}</code></p>
+            {isDirect && <p>Backtester 저장본 기록: {liveStrategyProgressLabel(selectedStrategy)}</p>}
             <p>저장본 단계 표시 기준: {artifactLifecycle.source}</p>
             {artifactLifecycle.conflicts.length > 0 && <p role="status">원본 단계 표기가 서로 다릅니다: {artifactLifecycle.conflicts.join(" · ")}</p>}
             <div className="live-strategy-parameter-panel">
@@ -6482,7 +6504,7 @@ function StrategyDiscoveryToolbar({
           ["all", "전체"],
           ["favorite", "즐겨찾기"],
           ["recent-used", "최근 사용"],
-          ["recent-promoted", "최근 승급"],
+          ["recent-promoted", "기존 승인 이력"],
           ["running", "현재 실행 중"],
         ].map(([value, label]) => (
           <button className={filters.quick === value ? "active" : ""} aria-pressed={filters.quick === value} key={value} type="button" onClick={() => onFilterChange("quick", value)}>
@@ -6560,7 +6582,7 @@ function artifactQuickFilterLabel(value) {
   return {
     favorite: "즐겨찾기",
     "recent-used": "최근 사용",
-    "recent-promoted": "최근 승급",
+    "recent-promoted": "기존 승인 이력",
     running: "현재 실행 중",
   }[value] || "전체";
 }

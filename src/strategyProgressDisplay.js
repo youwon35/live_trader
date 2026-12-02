@@ -31,6 +31,9 @@ export function liveStrategyValidationStage(strategy) {
 export function liveDeploymentLifecycleLabel(strategy) {
   if (strategy?.deployment_source === 'legacy-artifact') return '배포 미등록';
   const stage = strategy?.deploymentLifecycle?.status ?? liveStrategyLifecycleStage(strategy);
+  if (strategy?.direct_execution?.required === true && canonicalStrategyLifecycleStage(stage) === 'backtested') {
+    return strategy.direct_execution.ready === true ? '연결 완료' : '연결 확인 필요';
+  }
   return canonicalStrategyLifecycleStage(stage) ? strategyLifecycleLabel(stage) : '배포 상태 미확인';
 }
 

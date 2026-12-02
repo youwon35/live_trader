@@ -35,7 +35,7 @@ test('UI exposes validation progress separately from execution scope without cha
   const source = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
   assert.match(source, /label="저장본 검증 단계" value=\{liveStrategyProgressLabel\(selectedStrategy\)\}/);
   assert.match(source, /label="배포 운용 상태" value=\{liveDeploymentLifecycleLabel\(selectedStrategy\)\}/);
-  assert.match(source, /실행 허용 범위: \$\{executionApprovalLabel\(promotionStage\)\}/);
+  assert.match(source, /기존 배포 승인: \$\{executionApprovalLabel\(promotionStage\)\}/);
   assert.match(source, /normalizedStage === "before-live-small"[\s\S]*?selectedStrategy\.live_small_eligible[\s\S]*?operatorConfirmed/);
 });
 
@@ -94,23 +94,26 @@ const selectorDependencies = {
   CompactDisclosure: 'details', BadgeCheck: 'icon', Play: 'icon', Pause: 'icon', Trash2: 'icon', EmptyRow: 'empty',
 };
 const Selector = new Function(...Object.keys(selectorDependencies), `${compiledSelector}; return LiveStrategySelectorPanel;`)(...Object.values(selectorDependencies));
-function actions(node) {
+function viewNodes(node, type) {
   if (!node || typeof node !== 'object') return [];
-  if (Array.isArray(node)) return node.flatMap(actions);
-  return [...(node.type === 'action' ? [node.props] : []), ...actions(node.props?.children)];
+  if (Array.isArray(node)) return node.flatMap((child) => viewNodes(child, type));
+  return [...(node.type === type ? [node.props] : []), ...viewNodes(node.props?.children, type)];
 }
 const eligible = {
   strategy_id: 'current-strategy', lifecycle_status: 'before-live-small', live_small_eligible: true,
   artifactLifecycle: projection('backtested'),
   canary_execution: { verified: true, scope: { eligible: true }, successful: 3, blocked: 0 },
 };
+function selectorView(strategy, overrides = {}) {
+  return Selector({ strategies: [strategy], selectedStrategy: strategy,
+    operatorConfirmed: true, onPromoteLive: () => {}, ...overrides });
+}
 function selectorActions(strategy, overrides = {}) {
-  return actions(Selector({ strategies: [strategy], selectedStrategy: strategy,
-    operatorConfirmed: true, onPromoteLive: () => {}, ...overrides }));
+  return viewNodes(selectorView(strategy, overrides), 'action');
 }
 
 test('rendered selector blocks stale approvals and preserves real promotion prerequisites', () => {
-  const promotion = (strategy, overrides) => selectorActions(strategy, overrides).find((action) => action.label === '실전 운용 단계로 승인');
+  const promotion = (strategy, overrides) => selectorActions(strategy, overrides).find((action) => action.label === '기존 배포 실전 운용 승인');
   assert.equal(promotion(eligible).disabled, false);
   assert.equal(promotion(eligible, { operatorConfirmed: false }).disabled, true);
   assert.equal(promotion(eligible, { summary: { blocker_count: 1 } }).disabled, true);
@@ -123,6 +126,28 @@ test('rendered selector blocks stale approvals and preserves real promotion prer
     assert.equal(controls.some((action) => action.label === '재개'), status === 'paused');
     if (status === 'retired') assert.ok(controls.every((action) => action.disabled));
   }
+});
+
+test('direct bindings show connection state and offer preflight without a Paper progression', () => {
+  const direct = { ...eligible, lifecycle_status: 'backtested',
+    direct_execution: { required: true, ready: true, binding: { brokerId: 'kis', portfolioArtifact: { artifactId: 'portfolio-test' } } } };
+  let calls = 0;
+  const action = '실거래 시작 점검 열기';
+  const findPreflight = (strategy) => viewNodes(selectorView(strategy, { onOpenPreflight: () => calls++ }), 'button')
+    .find((button) => button.children === action);
+  const view = selectorView(direct);
+  assert.equal(viewNodes(view, 'metric').find((card) => card.label === '배포 상태').value, '연결 완료');
+  assert.equal(viewNodes(view, 'details').some((item) => item.title === '기존 배포 검증 기록'), false);
+  assert.equal(viewNodes(view, 'action').some((item) => item.label.includes('승인')), false);
+  assert.equal(calls, 0);
+  findPreflight(direct).onClick();
+  assert.equal(calls, 1);
+  const unavailable = { ...direct, direct_execution: { ...direct.direct_execution, ready: false } };
+  assert.equal(liveDeploymentLifecycleLabel(unavailable), '연결 확인 필요');
+  assert.equal(findPreflight(unavailable), undefined);
+  assert.equal(findPreflight({ ...direct, lifecycle_status: 'paused' }), undefined);
+  const standalone = { ...direct, direct_execution: { ...direct.direct_execution, binding: { brokerId: 'kis' } } };
+  assert.equal(findPreflight(standalone), undefined);
 });
 
 test('rendered metadata and deployment cards remain distinct for the same artifact identity', () => {

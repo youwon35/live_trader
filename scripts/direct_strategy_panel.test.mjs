@@ -134,6 +134,20 @@ test("a successful save is preserved when list readback is unavailable", async (
   assert.equal(writes, 1);
 });
 
+test("KIS standalone remains bindable for observation and the portfolio requirement is visible", async () => {
+  const standalone = { ...candidate, candidateId: "strategy:alpha", name: "검사용 단일 전략" };
+  const view = harness({ api: {
+    getDirectStrategies: async () => catalog(standalone),
+    registerDirectStrategy: async () => { throw Error("unexpected metadata write"); },
+  } });
+  await view.mountTwice();
+  assert.match(view.render(), /검사용 단일 전략 · kis · 1개 실행 단위 · 관찰용/);
+  view.choose(0, "root-a:strategy:alpha");
+  view.choose(1, "account-kis");
+  assert.match(view.render(), /KIS 실거래는 이 전략을 포함한 Backtester 포트폴리오를 연결하세요/);
+  assert.equal(view.button(1).props.disabled, false);
+});
+
 test("post-registration readback waits for an in-progress account response before starting a fresh snapshot", async () => {
   const coordinator = createSnapshotReadCoordinator();
   let stopAccountRead;

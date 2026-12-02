@@ -49,6 +49,15 @@ snapshot.strategies = [{ strategy_id: 'fixture-strategy', deployment_id: 'fixtur
 snapshot.strategies[0].artifactLifecycle = { status: 'backtested', source: 'lifecycle.status', conflicts: [] };
 snapshot.strategies[0].artifact_reference = { artifactId: 'fixture-artifact', artifactHash: 'a'.repeat(64) };
 snapshot.strategies[0].deploymentLifecycle = { status: 'before-live-small', source: 'deployment-registry', updatedAt: '', history: [] };
+const originalStrategy = snapshot.strategies[0];
+const directCandidate = { rootKey: 'fixture-root', candidateId: 'portfolio:fixture', identityHash: 'fixture-identity',
+  registryHash: 'fixture-registry', name: '합성 Backtester 포트폴리오', brokerId: 'kis', members: [{}], paperRequired: false };
+const directAccount = { profileId: 'fixture-account-kis', brokerId: 'kis', alias: '가상 KIS 계좌', maskedAccount: '••21' };
+const directDeployment = { ...originalStrategy, name: directCandidate.name, strategy_id: 'direct-fixture-strategy',
+  deployment_id: 'direct:fixture-deployment', lifecycle_status: 'backtested', lifecycle: { status: 'backtested' },
+  deploymentLifecycle: { ...originalStrategy.deploymentLifecycle, status: 'backtested' }, live_small_eligible: true,
+  live_eligible: true, paper_trader_verified: false, promotion: { stage: 'unknown' },
+  direct_execution: { required: true, ready: true, binding: { brokerId: 'kis', portfolioArtifact: { artifactId: 'fixture' } } } };
 snapshot.automation_profiles = [{ id: 'stock', title: '화면 검증용 프로필', provider: 'kis', provider_label: 'KIS fixture', asset_scope: ['KR_STOCK'], broker_ids: ['kis'], strategy_count: 1, live_strategy_count: 0, ready: false, mode: 'MONITOR', enabled: false, detail: '브로커 연결 없는 화면 테스트', last_action: '대기' }];
 snapshot.continuous_runtime = { running: false, phase: 'STOPPED', profiles: {} };
 
@@ -86,16 +95,18 @@ await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen
 const origin = `http://127.0.0.1:${server.address().port}`;
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
-const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], styles: [] };
+const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [] };
 try {
   const configurations=fontReview?[1024,1920].flatMap(width=>['light','dark'].map(theme=>({viewport:{width,height:1000},theme}))):[{viewport:{width:1280,height:800},theme:'light'},{viewport:{width:1920,height:1080},theme:'light'}];
   for (const {viewport,theme} of configurations) {
+    snapshot.strategies = [originalStrategy];
     const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
     await context.addInitScript(()=>{window.pywebview={api:{functional_http_session:async()=>({ok:true,available:true,csrfHeader:'X-LiveTrader-CSRF',csrfToken:'fixture-csrf-'.repeat(4)})}};});
     const page = await context.newPage();
     const errors = [];
     let failAccountRead = false;
     let telegramChecks = 0;
+    let directRegistrations = 0;
     page.on('pageerror', (error) => errors.push(error.message));
     await context.route('**/*', async (route) => {
       const request = route.request();
@@ -137,6 +148,19 @@ try {
       else if (url.pathname === '/api/search-presets') body = { schemaVersion: 1, presets: [] };
       else if (url.pathname === '/api/artifact-metadata') body = { items: {} };
       else if (url.pathname === '/api/env-settings') body = { settings: { fields: [], groups: [] } };
+      else if (url.pathname === '/api/direct-strategies') {
+        assert.equal(request.method(), 'GET');
+        body = { ok: true, candidates: [directCandidate], accounts: [directAccount], ordersSubmitted: 0 };
+      }
+      else if (url.pathname === '/api/direct-strategies/register') {
+        assert.equal(request.method(), 'POST');
+        assert.deepEqual(request.postDataJSON(), { rootKey: directCandidate.rootKey, candidateId: directCandidate.candidateId,
+          identityHash: directCandidate.identityHash, registryHash: directCandidate.registryHash,
+          accountProfileId: directAccount.profileId, capitalPercent: 10 });
+        directRegistrations++;
+        snapshot.strategies = [originalStrategy, directDeployment];
+        body = { ok: true, deploymentId: directDeployment.deployment_id, authorizationGranted: false, ordersSubmitted: 0, mode: 'MONITOR' };
+      }
       else if (url.pathname === '/api/telegram/connection') {
         assert.equal(request.method(), 'GET');
         const checkedAt = '2026-12-02T06:00:00Z';
@@ -251,6 +275,30 @@ try {
         await page.getByRole('heading', { name: '기술 로그', exact: true }).waitFor();
         assert.equal(await page.locator('.nav-list [aria-current="page"]').textContent().then((value) => value.trim()), '작업 기록');
       }
+      if (settingsReview && label === '운용 전략') {
+        const fromRequest = report.apiRequests.length;
+        await page.getByRole('heading', { name: 'Backtester 전략 직접 연결', exact: true }).waitFor();
+        await page.getByText(/Paper Trader 모의운용은 선택 사항/).waitFor();
+        const selector = page.locator('.live-strategy-selector-panel');
+        await selector.getByRole('button', { name: /^기존 배포 검증 기록/ }).click();
+        const legacyApproval = selector.getByRole('button', { name: '기존 배포 실전 운용 승인', exact: true });
+        await legacyApproval.waitFor();
+        assert.equal(await legacyApproval.isDisabled(), true);
+        await page.getByRole('combobox', { name: /^전략 또는 포트폴리오/ }).selectOption('fixture-root:portfolio:fixture');
+        await page.getByRole('combobox', { name: /^사용할 계좌/ }).selectOption(directAccount.profileId);
+        assert.equal(directRegistrations, 0);
+        await page.getByRole('button', { name: '전략과 계좌 연결', exact: true }).click();
+        await selector.getByText('연결 완료', { exact: true }).waitFor();
+        assert.equal(await selector.getByRole('button', { name: /^기존 배포 검증 기록/ }).count(), 0);
+        assert.equal(await legacyApproval.count(), 0);
+        await page.screenshot({ path: resolve(output, `direct-connection-${viewport.width}.png`) });
+        await selector.getByRole('button', { name: '실거래 시작 점검 열기', exact: true }).click();
+        await page.getByRole('heading', { name: '실거래 시작 점검', exact: true }).waitFor();
+        assert.equal(directRegistrations, 1);
+        assert.ok(!report.apiRequests.slice(fromRequest).some((request) =>
+          /^\/api\/(paper-candidates|preflight|runtime\/start|short-live-tests\/start)/.test(request.path)));
+        report.directDeployment.push({ viewport: viewport.width, registrations: directRegistrations, paperCalls: 0, orders: 0 });
+      }
       if (label === '설정·진단') {
         await page.getByRole('tab', { name: '연결·설정', exact: true }).click();
         assert.equal(telegramChecks, 0, 'checking starts when the Telegram settings open');
@@ -303,8 +351,7 @@ try {
         await page.screenshot({path:resolve(output,`selected-doctor-${theme}-${viewport.width}.png`)});
       }
       if (label === '운용 전략') {
-        await page.getByRole('heading', { name: '모의거래에서 받은 검증 근거', exact: true }).waitFor();
-        await page.getByRole('button', { name: /전체 검증 단계/ }).click();
+        await page.getByRole('button', { name: /^기존 배포 검증 기록/ }).click();
         assert.deepEqual(await page.locator('.live-lifecycle-timeline strong').allTextContents(), ['백테스트', '모의 검증', '제한 실거래', '실전 운용']);
         assert.equal(await page.locator('.live-lifecycle-timeline article.current strong').textContent(), '백테스트');
         const cards = page.locator('.live-strategy-summary-grid');
@@ -312,7 +359,7 @@ try {
         assert.equal(await cards.getByText('백테스트 완료', { exact: true }).count(), 1);
         assert.equal(await cards.getByText('배포 운용 상태', { exact: true }).count(), 1);
         assert.equal(await cards.getByText('제한 실거래 대기', { exact: true }).count(), 1);
-        assert.equal(await page.getByRole('button', { name: '실전 운용 단계로 승인', exact: true }).isDisabled(), true);
+        assert.equal(await page.getByRole('button', { name: '기존 배포 실전 운용 승인', exact: true }).isDisabled(), true);
         await page.screenshot({ path: resolve(output, `strategy-${viewport.width}.png`) });
         if(sealedPreparation) {
           await page.getByText('모의거래 검증 근거 확인',{exact:true}).click();
