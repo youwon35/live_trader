@@ -4592,7 +4592,7 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
       <div className="doctor-hero">
         <div className="doctor-hero-copy">
           <strong role="status">{running ? "새 점검 진행 중" : failed.length ? "일부 점검 응답 확인 필요" : hasRun ? categorySummary.label : "일반 운용 점검 대기"}</strong>
-          <p>{running ? DOCTOR_CHECK_LABELS[progress.step] : failed.length ? failed.join(", ") : hasRun ? categorySummary.detail : "계좌·API와 일반 운용 조건을 확인합니다. 주문 연결 시험은 해당 탭에서 준비하세요."}</p>
+          <p>{running ? DOCTOR_CHECK_LABELS[progress.step] : failed.length ? failed.join(", ") : hasRun ? categorySummary.detail : "주문 연결 시험은 별도 탭에서 준비"}</p>
         </div>
         <ActionButton
           className="primary-button doctor-run-button"
