@@ -11,7 +11,8 @@ import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from live_trader import state
@@ -21,6 +22,7 @@ from live_trader.continuous_dispatch import (
 )
 from live_trader.continuous_live import LiveContinuousController, LiveContinuousRuntimeManager
 from live_trader.server import LiveTraderHandler
+from live_trader.safety_confirmation import SafetyConfirmationStore
 from trading_runtime.continuous_runtime import ClosedBar, StrategyBarDecision
 from live_trader.portfolio_execution import build_symbol_net_plan, SleeveTarget, LivePortfolioLedger
 from tests import test_order_dispatch_safety as safety_fixture
@@ -314,13 +316,18 @@ class ContinuousDispatchStateIntegrationTest(unittest.TestCase):
         # HTTP handler, start controls, supervisor, engine, queue, OMS and final
         # dispatch fences are the same implementations used by the application.
         from live_trader.runtime_scope import RuntimeScope
+        state.STATE["mode"] = "MONITOR"
         trusted_scope = RuntimeScope("upbit", "a" * 64, "dispatch-safety-live-deployment", "crypto")
+        session = SimpleNamespace(session_id="dispatch-safety-session", deployment_id=trusted_scope.deployment_id,
+                                  lifecycle="STARTING", mode="SMALL_LIVE", metadata={})
+        preflight = SimpleNamespace(snapshot_id="dispatch-safety-preflight")
         manager = LiveContinuousRuntimeManager(self.root, account_writer_lease_root=self.root / "isolated-account-writers", scope_resolver=lambda **kw: trusted_scope)
         controller = manager._register_scope(trusted_scope)
         poll_release, posted = threading.Event(), threading.Event()
         now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
         strategy = {
             "strategy_id": "dispatch-safety", "instance_id": "dispatch-safety",
+            "deployment_id": trusted_scope.deployment_id,
             "symbol": "KRW-BTC", "provider": "upbit", "broker_id": "upbit",
             "timeframe": "1m", "plugin": "ma-cross",
             "permissions": {"live_small_eligible": True},
@@ -329,7 +336,8 @@ class ContinuousDispatchStateIntegrationTest(unittest.TestCase):
         spec = controller._standalone_spec(strategy)
         bar = ClosedBar(spec.instrument_id, spec.symbol, spec.provider, spec.timeframe,
                         (now - timedelta(minutes=1)).isoformat(), now.isoformat(),
-                        70000, 70000, 70000, 70000, 1, received_time=now.isoformat())
+                        70000, 70000, 70000, 70000, 1, received_time=now.isoformat(),
+                        source_sequence="fixture-upbit-closed-bar")
         class Feed:
             provider_id = "upbit"
             delivered = False
@@ -345,10 +353,20 @@ class ContinuousDispatchStateIntegrationTest(unittest.TestCase):
             return StrategyBarDecision(spec.strategy_instance_id, spec.strategy_id, "BUY", "fixture signal",
                 closed, controller.supervisor.engine._evaluation_key(spec, closed), {"positionQuantity": 0})
         handler = object.__new__(LiveTraderHandler)
-        handler.path = "/api/runtime/start"
+        request = {"profile_id": "crypto", "mode": "SMALL_LIVE", "strategy_id": strategy["strategy_id"],
+                   "deployment_id": trusted_scope.deployment_id}
         handler._authorize_functional_http = Mock(return_value=True)
-        handler.read_json = Mock(return_value={"profile_id": "crypto", "mode": "SMALL_LIVE", "strategy_id": "dispatch-safety", "deployment_id": trusted_scope.deployment_id})
+        handler.read_json = Mock()
         handler.send_json = Mock()
+
+        def post(path, body):
+            handler.path = path
+            handler.read_json.return_value = body
+            handler.send_json.reset_mock()
+            handler.do_POST()
+            handler.send_json.assert_called_once()
+            return handler.send_json.call_args.args[0]
+
         self.router.list_positions.return_value = []
         ack = {"ok": True, "statusCode": 200, "json": {"uuid": "DEFERRED-ACK", "market": "KRW-BTC", "state": "wait"}}
         def broker(payload):
@@ -356,36 +374,78 @@ class ContinuousDispatchStateIntegrationTest(unittest.TestCase):
             checkpoint = controller.supervisor.engine.state_store.read()
             self.assertEqual(1, len(checkpoint["recentCycles"]))
             self.assertEqual("bar-cycle", checkpoint["checkpointReason"])
+            durable = self.fixture.ledger.order_dispatch_for_idempotency_key(payload["identifier"])
+            self.assertEqual("dispatch_pending", durable["state"])
             self.assertEqual("DISPATCHING", controller._dispatcher().journal.rows()[0]["state"])
             posted.set()
             return ack
         self.router.place_order.side_effect = broker
-        with (
-            patch("socket.socket.connect", side_effect=AssertionError("external socket forbidden")),
-            patch.object(state, "LIVE_CONTINUOUS_CONTROLLER", manager),
-            patch.object(state, "resolve_continuous_runtime_scope", return_value=trusted_scope.to_dict()),
-            patch.object(state, "LiveBrokerRouter", return_value=self.router),
-            # Generic standalone crypto remains the supported HTTP->queue path.
-            # KIS uses the separate canonical prepared-native start integration.
-            patch.object(state, "_ordinary_upbit_final_mutation_boundary", side_effect=lambda broker_id: nullcontext({"active": False})),
-            patch.object(state, "_prepare_operational_runtime_session", return_value=(None, "fixture approval")) as prepare,
-            patch.object(state, "_finish_operational_runtime_start"),
-            patch.object(state, "snapshot", return_value={}),
-            patch.object(state, "append_audit"),
-            patch.object(state, "strategy_rows", return_value=[strategy]),
-            patch.object(state, "portfolio_rows", return_value=[]),
-            patch.object(state, "paper_live_qualification_gate_for_strategy", return_value={"required": True, "ready": True, "strategyInstanceId": "dispatch-safety"}),
-            patch.object(controller, "_select_standalone_strategy", return_value=strategy),
-            patch.object(controller, "_submit_deferred_intent", side_effect=self.fixture.submit_with_passing_gate),
-            patch("live_trader.continuous_live.feeds_for_specs", return_value=(Feed(),)),
-            patch("live_trader.continuous_live.BuiltinBarSignalEvaluator", return_value=evaluate),
-        ):
+        with ExitStack() as fixtures:
+            for substitute in (
+                patch("socket.socket.connect", side_effect=AssertionError("external socket forbidden")),
+                patch.dict(os.environ, {
+                    "LIVE_TRADER_ENABLE_REAL_ORDERS": "false",
+                    "UPBIT_ACCESS_KEY": "fixture-access",
+                    "UPBIT_SECRET_KEY": "fixture-secret",
+                }),
+                patch.multiple(
+                    state, _REAL_ORDERS_PROCESS_ARMED=False, _REAL_ORDER_RUNTIME_AUTHORITIES=set(),
+                    SAFETY_CONFIRMATIONS=SafetyConfirmationStore(), LIVE_CONTINUOUS_CONTROLLER=manager,
+                ),
+                patch.object(state, "resolve_continuous_runtime_scope", return_value=trusted_scope.to_dict()),
+                patch.object(state, "LiveBrokerRouter", return_value=self.router),
+                # Generic standalone crypto remains the supported HTTP->queue path.
+                # KIS uses the separate canonical prepared-native start integration.
+                patch.object(state, "_ordinary_upbit_final_mutation_boundary", side_effect=lambda broker_id: nullcontext({"active": False})),
+                patch.object(state, "_finish_operational_runtime_start"),
+                patch.object(state, "snapshot", return_value={}),
+                patch.object(state, "append_audit"),
+                patch.object(state, "strategy_rows", return_value=[strategy]),
+                patch.object(state, "portfolio_rows", return_value=[]),
+                patch.object(state, "paper_live_qualification_gate_for_strategy", return_value={"required": True, "ready": True, "strategyInstanceId": "dispatch-safety"}),
+                patch.object(controller, "_select_standalone_strategy", return_value=strategy),
+                patch.object(controller, "_submit_deferred_intent", side_effect=self.fixture.submit_with_passing_gate),
+                patch("live_trader.continuous_live.feeds_for_specs", return_value=(Feed(),)),
+                patch("live_trader.continuous_live.BuiltinBarSignalEvaluator", return_value=evaluate),
+                patch("trading_runtime.observed_candle_archive.write_observation"),
+            ):
+                fixtures.enter_context(substitute)
+            latest_preflight = fixtures.enter_context(patch.object(
+                state.OPERATIONAL_GOVERNANCE, "latest_preflight_for_deployment", return_value=preflight,
+            ))
+            preflight_validity = fixtures.enter_context(patch.object(
+                state.OPERATIONAL_GOVERNANCE, "preflight_validity", return_value={"valid": False},
+            ))
+            prepare = fixtures.enter_context(patch.object(
+                state, "_prepare_operational_runtime_session", return_value=(session, "fixture approval"),
+            ))
             try:
-                handler.do_POST()
-                started = handler.send_json.call_args.args[0]
+                challenge = {"action": "RUNTIME_START", "context": request}
+                stale = post("/api/safety-confirmation/challenge", challenge)
+                self.assertFalse(stale["ok"], stale)
+                preflight_validity.assert_called_with(preflight.snapshot_id)
+                preflight_validity.return_value = {"valid": True}
+                missing = post("/api/runtime/start", request)
+                self.assertEqual("safety-confirmation-required", missing.get("reason"), missing)
+                prepare.assert_not_called()
+                self.assertEqual("MONITOR", state.STATE["mode"])
+                self.assertFalse(state.real_orders_enabled())
+                issued = post("/api/safety-confirmation/challenge", challenge)
+                self.assertTrue(issued["ok"], issued)
+                self.assertEqual(trusted_scope.deployment_id, issued["displayContext"]["deploymentId"])
+                start_payload = {**request, "safety_confirmation": {
+                    "challengeId": issued["challengeId"], "token": issued["token"],
+                    "typedPhrase": issued["expectedPhrase"],
+                }}
+                started = post("/api/runtime/start", start_payload)
                 self.assertTrue(started["ok"], started)
-                prepare.assert_called_once()
+                latest_preflight.assert_called_with(trusted_scope.deployment_id)
+                prepare.assert_called_once_with("crypto", "SMALL_LIVE", "", trusted_scope.deployment_id, strategy["strategy_id"])
                 self.assertEqual("SMALL_LIVE", state.STATE["mode"])
+                self.assertTrue(state.real_orders_enabled())
+                used = post("/api/runtime/start", start_payload)
+                self.assertEqual("safety-confirmation-missing-or-used", used.get("reason"), used)
+                self.assertEqual(1, prepare.call_count)
                 self.router.place_order.assert_not_called()
                 poll_release.set()
                 self.assertTrue(posted.wait(5), controller._dispatcher().last_results)
