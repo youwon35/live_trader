@@ -14,7 +14,7 @@ import { chromium } from 'playwright-core';
 import { EMPTY_FUNCTIONAL_TEST_WORKSPACE } from '../src/functionalTestModel.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const dist = resolve(root, 'dist');
+const dist = process.env.LIVE_OFFLINE_DIST || resolve(root, 'dist');
 const output = process.env.LIVE_OFFLINE_OUTPUT || resolve(root, 'output/playwright/simplified-flow');
 const sealedPreparation = process.env.SEALED_PREPARATION === '1' ? JSON.parse(await readFile(resolve(root,'output/live-tabs-20261012/preparation-ui-fixture.json'),'utf8')) : null;
 const candidateReview = process.env.CANDIDATE_REVIEW === '1' ? JSON.parse(await readFile(resolve(root,'output/sep11-functional-audit/candidate-ui/responses.json'),'utf8')) : null;
@@ -106,7 +106,15 @@ await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
 const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [], fxPopup: [], tossSettings: [] };
 try {
-  const configurations=fontReview?[1024,1920].flatMap(width=>['light','dark'].map(theme=>({viewport:{width,height:1000},theme}))):[{viewport:{width:1280,height:800},theme:'light'},{viewport:{width:1920,height:1080},theme:'light'}];
+  const configurations = fontReview
+    ? [1024, 1920].flatMap(width => ['light', 'dark'].map(theme => ({ viewport: { width, height: 1000 }, theme })))
+    : [
+      { viewport: { width: 1280, height: 800 }, theme: 'light' },
+      { viewport: { width: 1920, height: 1080 }, theme: settingsReview ? 'dark' : 'light' },
+    ];
+  if (settingsReview && process.env.LIVE_SETTINGS_NARROW === '1') {
+    configurations.splice(0, configurations.length, { viewport: { width: 1180, height: 760 }, theme: 'dark' });
+  }
   for (const {viewport,theme} of configurations) {
     snapshot.strategies = [originalStrategy];
     const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
@@ -417,8 +425,12 @@ try {
         assert.equal(telegramChecks, 0, 'checking starts when the Telegram settings open');
         assert.equal(await page.getByRole('button', { name: /^화면·레이아웃/ }).count(), 1);
         await page.getByRole('button', { name: /^텔레그램\s/ }).click();
-        const telegram = page.locator('.telegram-settings-panel');
+        if (settingsReview) assert.equal(await page.locator('html').getAttribute('data-ui-theme'), theme);
+        const telegram = page.locator('#live-telegram-settings');
         await telegram.getByRole('heading', { name: '텔레그램 알림', exact: true }).waitFor();
+        await telegram.getByRole('heading', { name: '연결 정보', exact: true }).waitFor();
+        await telegram.getByRole('heading', { name: '알림 범위', exact: true }).waitFor();
+        await telegram.getByText('실주문 체결 · 주문 대조 문제 · 긴급 정지', { exact: true }).waitFor();
         await telegram.getByText('연결 설정 필요', { exact: true }).waitFor();
         await telegram.getByText('공용 연결 설정은 허브 센터에서 관리합니다.', { exact: true }).waitFor();
         const check = telegram.getByRole('button', { name: '연결 확인', exact: true });
@@ -426,7 +438,9 @@ try {
         await telegram.getByText('연결 정상', { exact: true }).waitFor();
         await telegram.getByText('알림 꺼짐', { exact: true }).waitFor();
         await telegram.getByText('가상 봇 · 가상 채팅 접근 확인', { exact: true }).waitFor();
-        const rowHeight = await telegram.locator('.telegram-settings-row').evaluate(row => row.getBoundingClientRect().height);
+        const summary = telegram.getByRole('status').filter({ hasText: '연결 정상' });
+        assert.equal(await summary.locator('time').getAttribute('datetime'), '2026-12-02T06:00:00Z');
+        const rowHeight = await summary.evaluate(row => row.getBoundingClientRect().height);
         assert.ok(rowHeight <= 50, 'connection status is a compact row');
         await check.click();
         await telegram.getByRole('alert').getByText('가상 텔레그램 연결 오류').waitFor();
@@ -440,8 +454,12 @@ try {
         assert.equal(await telegram.locator('input').count(), 0);
         assert.equal(await telegram.getByRole('button').count(), 1, 'this client only checks the shared connection');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
-        report.telegram.push({ viewport: viewport.width, rowHeight, readOnlyChecks: telegramChecks });
+        const panelOverflow = await telegram.evaluate(panel => panel.scrollWidth - panel.clientWidth);
+        assert.ok(panelOverflow <= 1, 'Telegram settings fit the panel width');
+        report.telegram.push({ viewport: viewport.width, theme, rowHeight, panelOverflow, readOnlyChecks: telegramChecks,
+          hasScope: true, hasConnectionTime: true });
         await page.screenshot({ path: resolve(output, `telegram-settings-${viewport.width}.png`) });
+        await telegram.screenshot({ path: resolve(output, `telegram-panel-${viewport.width}.png`) });
       }
       if (settingsReview && label !== '주문 연결 시험') {
         report.views.push({ viewport: viewport.width, label, overflow });

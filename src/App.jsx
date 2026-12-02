@@ -164,6 +164,7 @@ import { createNestedTabs } from "../../../packages/design/nested-tabs.js";
 import { createMasterDetailLog } from "../../../packages/design/master-detail-log.js";
 import { createStatusPill } from "../../../packages/design/status-pill.js";
 import { createTelegramReconnectController } from "../../../packages/design/telegram-connection-status.js";
+import { createTelegramSettingsUI } from "../../../packages/design/telegram-settings-panel.js";
 import {
   createEmptyState,
   createIconButton,
@@ -186,6 +187,7 @@ const AllocationWorkspace = createAllocationWorkspace(React);
 const SharedFxReferencePanel = createSharedFxReferencePanel(React);
 const MasterDetailLog = createMasterDetailLog(React);
 const StatusPill = createStatusPill(React);
+const { TelegramSettingsPanel, TelegramConnectionSummary, TelegramSettingsGroup } = createTelegramSettingsUI(React);
 const EmptyState = createEmptyState(React);
 const IconButton = createIconButton(React);
 const MetricCard = createMetricCard(React);
@@ -5411,28 +5413,44 @@ function TelegramConnectionPanel() {
   const tone = checking ? "info" : connected ? "success" : connection.status === "error" ? "danger" : "warning";
   const checkedAt = Date.parse(connection.checkedAt);
   return (
-    <section className="panel telegram-settings-panel">
-      <PanelHeader title="텔레그램 알림" />
-      <div className="telegram-settings-row">
-        <div className="telegram-settings-status" role="status">
-          <strong>연결 상태</strong>
-          <StatusPill tone={tone}>{statusLabel}</StatusPill>
-          {typeof connection.notificationsEnabled === "boolean" && (
-            <span>알림 {connection.notificationsEnabled ? "켜짐" : "꺼짐"}</span>
+    <TelegramSettingsPanel
+      id="live-telegram-settings"
+      icon={<Bell size={18} aria-hidden="true" />}
+      status={(
+        <>
+          <TelegramConnectionSummary
+            label={statusLabel}
+            tone={tone}
+            checkedAt={Number.isFinite(checkedAt) ? connection.checkedAt : undefined}
+            checkedAtLabel={Number.isFinite(checkedAt) ? `최근 확인 ${accountObservationTime(connection.checkedAt)}` : undefined}
+          >
+            {typeof connection.notificationsEnabled === "boolean" && (
+              <span>알림 {connection.notificationsEnabled ? "켜짐" : "꺼짐"}</span>
+            )}
+          </TelegramConnectionSummary>
+          {connection.status === "error" && connection.detail && (
+            <p className="live-telegram-error" role="alert">{connection.detail}</p>
           )}
-          {Number.isFinite(checkedAt) && (
-            <time dateTime={connection.checkedAt}>최근 확인 {accountObservationTime(connection.checkedAt)}</time>
-          )}
-        </div>
-        <button className="secondary-button compact-button" type="button" disabled={checking} onClick={refreshConnection}>연결 확인</button>
-      </div>
-      {connection.status === "error" && connection.detail && <p className="telegram-settings-error" role="alert">{connection.detail}</p>}
-      <dl className="telegram-settings-details">
-        <div><dt>연결 설정</dt><dd>공용 연결 설정은 허브 센터에서 관리합니다.</dd></div>
-        {connected && connection.detail && <div><dt>연결 대상</dt><dd>{connection.detail}</dd></div>}
-        <div><dt>알림 대상</dt><dd>실주문 체결 · 주문 대조 문제 · 긴급 정지</dd></div>
-      </dl>
-    </section>
+        </>
+      )}
+      actions={(
+        <button className="secondary-button compact-button" type="button" disabled={checking} onClick={refreshConnection}>
+          <RefreshCw size={15} aria-hidden="true" />연결 확인
+        </button>
+      )}
+    >
+      <TelegramSettingsGroup id="live-telegram-connection" title="연결 정보">
+        <dl className="ts-telegram-values">
+          <div><dt>공용 연결</dt><dd>공용 연결 설정은 허브 센터에서 관리합니다.</dd></div>
+          {connected && connection.detail && <div><dt>연결 대상</dt><dd>{connection.detail}</dd></div>}
+        </dl>
+      </TelegramSettingsGroup>
+      <TelegramSettingsGroup id="live-telegram-scope" title="알림 범위">
+        <dl className="ts-telegram-values">
+          <div><dt>알림 대상</dt><dd>실주문 체결 · 주문 대조 문제 · 긴급 정지</dd></div>
+        </dl>
+      </TelegramSettingsGroup>
+    </TelegramSettingsPanel>
   );
 }
 

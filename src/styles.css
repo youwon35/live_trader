@@ -7165,47 +7165,8 @@ body {
   padding-bottom: 12px;
 }
 
-.telegram-settings-row,
-.telegram-settings-status,
-.telegram-settings-details > div {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 9px;
-  min-width: 0;
-}
-
-.telegram-settings-row {
-  justify-content: space-between;
-  align-items: center;
-  gap: 6px 12px;
-}
-
-.telegram-settings-status,
-.telegram-settings-details {
-  font-size: 0.85rem;
-  color: var(--muted);
-}
-
-.telegram-settings-status strong,
-.telegram-settings-details dt {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.telegram-settings-details {
-  display: grid;
-  gap: 5px;
-  margin: 8px 0 0;
-}
-
-.telegram-settings-details dd {
+.live-telegram-error {
   margin: 0;
-  overflow-wrap: anywhere;
-}
-
-.telegram-settings-panel .telegram-settings-error {
-  margin: 6px 0 0;
   color: var(--moa-status-danger);
   overflow-wrap: anywhere;
 }
