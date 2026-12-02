@@ -29,6 +29,10 @@ The continuous manager binds each runtime to an exact broker, account, deploymen
 
 The KIS native equity path now connects authenticated read-only capability observations, whole-share protective limit orders, reviewed execution/cost reserve policies, owned capital, final tickets and exact terminal-order recovery. The cost reserve is not a verified personal commission schedule. Production KIS authority remains closed, and a missing trusted currency conversion observation blocks a foreign-currency limit. Account funding, current broker observations, exact Paper evidence and final manual start must all pass. Preparation and local Paper validation never grant production order authority. See [account portfolio preparation](docs/account-portfolio-preparation-20261016.md).
 
+## 토스증권 연결
+
+**설정·진단 → 연결·설정 → 토스증권 연결**에서 Client ID와 Secret을 저장한 뒤 **계좌 목록 조회 (주문 없음)**를 누릅니다. 목록에서 사용할 계좌를 선택해 저장하고, 시장과 종목을 지정해 **계좌·종목 확인 (주문 없음)**을 실행할 수 있습니다. 인증정보를 교체하면 새 계좌 목록을 조회합니다.
+
 ## Run The Desktop App
 
 ```powershell

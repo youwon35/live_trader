@@ -2913,7 +2913,6 @@ function WorkspaceContent({
           nowMs={accountNowMs}
           sharedFxReference={snapshot.shared_fx_reference}
         />
-        <TossConnectionCheck onSave={onEnvSettings} />
       </section>,
     );
   }
@@ -5021,6 +5020,8 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
   const [draft, setDraft] = useState({});
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
+  const [tossCheckBusy, setTossCheckBusy] = useState(false);
+  const [tossCredentialRevision, setTossCredentialRevision] = useState(0);
   const saveInFlight = useRef(false);
 
   function responseSettings(result) {
@@ -5135,6 +5136,12 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
     ? Boolean(String(draft[field.key] ?? "").trim())
     : String(draft[field.key] ?? "") !== String(field.value ?? field.default ?? "")).length;
   const settingsReady = settingsStatus === "ready" && visibleFields.length > 0;
+  const tossCredentials = visibleFields.filter((field) => ["TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET"].includes(field.key));
+  const tossCredentialsChanged = tossCredentials.some((field) => String(draft[field.key] ?? "").trim());
+  const tossCheckBlocker = !settingsReady ? "연결 설정을 확인한 뒤 계좌를 조회하세요."
+    : tossCredentialsChanged ? "변경한 Client ID·Secret을 저장한 뒤 계좌를 조회하세요."
+    : tossCredentials.length !== 2 || tossCredentials.some((field) => field.configured !== true)
+      ? "Client ID와 Secret을 먼저 저장하세요." : "";
   const settingsLabel = settingsStatus === "loading" ? "읽는 중"
     : settingsStatus === "error" ? "확인 실패"
       : !visibleFields.length ? "항목 없음"
@@ -5156,7 +5163,8 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
     updateDraft("SHORT_LIVE_KIS_COST_OBSERVED_AT", `${localTime}${offsetMinutes >= 0 ? "+" : "-"}${offsetHours}:${offsetRemainder}`);
   }
 
-  const canSaveConnection = settingsReady && (activeGroup !== "toss" || dirtyCount > 0) && typeof onSave === "function";
+  const canSaveConnection = settingsReady && !tossCheckBusy
+    && (activeGroup !== "toss" || dirtyCount > 0) && typeof onSave === "function";
 
   async function handleSave() {
     if (!canSaveConnection || saveInFlight.current) return;
@@ -5192,7 +5200,10 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
         });
         return next;
       });
-      const nextStep = activeGroup === "toss" ? " 계좌·잔고에서 토스증권 연결을 확인하세요."
+      if (tossCredentials.some((field) => Object.hasOwn(values, field.key))) {
+        setTossCredentialRevision((revision) => revision + 1);
+      }
+      const nextStep = activeGroup === "toss" ? " 아래에서 계좌 목록을 조회하세요."
         : confirmationRequired ? " 임시 수수료는 계속 확인이 필요합니다." : "";
       setMessage(`${Object.keys(values).length}개 설정을 저장했습니다.${nextStep}`);
     } catch (error) {
@@ -5215,11 +5226,11 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
         ariaLabel="실거래 연결 설정"
         className="internal-tabs live-assistant-tabs"
         onChange={(group) => {
-          if (saveInFlight.current) return;
+          if (saveInFlight.current || tossCheckBusy) return;
           setActiveGroup(group);
           if (settingsStatus === "ready") setMessage("");
         }}
-        options={groups.map((group) => ({ id: group.id, label: group.label, title: group.detail }))}
+        options={groups.map((group) => ({ id: group.id, label: group.id === "toss" ? "토스증권 연결" : group.label, title: group.detail }))}
         variant="cards"
         value={activeGroup}
       />
@@ -5254,10 +5265,10 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
           설정 다시 확인
         </button>
       )}
-      <details className="ts-disclosure live-connection-fields-disclosure" key={activeGroup}>
+      <details className="ts-disclosure live-connection-fields-disclosure" key={activeGroup} open={activeGroup === "toss" || undefined}>
         <summary className="ts-disclosure-summary">
           <span className="ts-disclosure-copy">
-            <strong className="ts-disclosure-title">API·계좌 설정 더보기</strong>
+            <strong className="ts-disclosure-title">{activeGroup === "toss" ? "API 연결 설정" : "API·계좌 설정 더보기"}</strong>
             <span className="ts-disclosure-hint">{settingsStatus === "error" ? (settings ? "저장 결과를 다시 확인하세요." : "설정을 읽지 못했습니다. 다시 확인하세요.")
                 : settingsReady ? `${visibleFields.length}개 설정 · ${checkCount ? `확인 필요 ${checkCount}개` : "저장됨"}${dirtyCount ? ` · 미저장 ${dirtyCount}개` : ""}` : "설정 정보를 기다리는 중입니다."}</span>
           </span>
@@ -5316,6 +5327,7 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
               ) : (
                 <input
                   autoComplete={field.kind === "secret" ? "new-password" : undefined}
+                  disabled={activeGroup === "toss" && (saving || tossCheckBusy)}
                   onChange={(event) => updateDraft(field.key, event.target.value)}
                   placeholder={field.kind === "secret" && field.configured ? "저장됨 · 새 값 입력 시 교체" : field.default || field.key}
                   type={field.kind === "secret" ? "password" : "text"}
@@ -5340,6 +5352,11 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
       </div>
         </div>
       </details>
+      {activeGroup === "toss" && (
+        <TossConnectionCheck key={`${loadAttempt}:${tossCredentialRevision}`}
+          onSave={onSave} onBusyChange={setTossCheckBusy} settingsSaving={saving} blocker={tossCheckBlocker}
+          requireListedAccount={tossCredentialRevision > 0} />
+      )}
     </section>
   );
 }

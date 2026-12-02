@@ -104,7 +104,9 @@ test("default pages prioritize decisions and move technical evidence into disclo
   assert.doesNotMatch(settings, /DoctorHistoryPanel|TossConnectionCheck|StockSessionGuide|ExternalResearchPanel/);
   assert.doesNotMatch(appSource, /TradingView|ExternalResearchPanel/);
   const accountWorkspace = between(workspace, 'if (selectedNav === "accounts")', 'if (selectedNav === "orders")');
-  assert.match(accountWorkspace, /<TossConnectionCheck onSave=\{onEnvSettings\}/);
+  assert.doesNotMatch(accountWorkspace, /TossConnectionCheck|프로그램 기준 원장/);
+  const brokerAssistant = between(appSource, "function BrokerConnectionAssistant", "function TelegramConnectionPanel");
+  assert.match(brokerAssistant, /activeGroup === "toss" && \(\s*<TossConnectionCheck/);
   assert.match(appSource, /<FeatureHelp[^>]*>[\s\S]*?<StockSessionGuide \/>[\s\S]*?<\/FeatureHelp>/);
   assert.match(settings, /title="화면·레이아웃"[\s\S]*?AppearanceControlPanel[\s\S]*?<\/CompactDisclosure>/);
   assert.match(settings, /<CompactDisclosure title="텔레그램">\s*<TelegramConnectionPanel \/>\s*<\/CompactDisclosure>/);
@@ -117,7 +119,7 @@ test("default pages prioritize decisions and move technical evidence into disclo
 
   const accounts = between(appSource, "function UnifiedBrokerAccountPanel", "function OperationsReportPanel");
   assert.doesNotMatch(accounts, /onBaseline|현재 계좌를 기준 원장으로 승인/);
-  assert.match(accounts, /계좌 새로고침은 원장을 덮어쓰지 않습니다/);
+  assert.match(accounts, /onRefresh=\{onRefresh\}/);
   assert.match(accounts, /title="내 실계좌 구성"/);
 });
 

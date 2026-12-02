@@ -104,7 +104,7 @@ await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen
 const origin = `http://127.0.0.1:${server.address().port}`;
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
-const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [], fxPopup: [] };
+const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [], fxPopup: [], tossSettings: [] };
 try {
   const configurations=fontReview?[1024,1920].flatMap(width=>['light','dark'].map(theme=>({viewport:{width,height:1000},theme}))):[{viewport:{width:1280,height:800},theme:'light'},{viewport:{width:1920,height:1080},theme:'light'}];
   for (const {viewport,theme} of configurations) {
@@ -116,6 +116,17 @@ try {
     let failAccountRead = false;
     let telegramChecks = 0;
     let directRegistrations = 0;
+    let tossCredentialSaves = 0;
+    let tossSavedAccount = '1';
+    const tossSettings = () => ({
+      groups: [{ id: 'kis', label: '주식/ETF' }, { id: 'toss', label: '토스증권' }],
+      fields: [
+        { key: 'KIS_APP_KEY', label: 'KIS app key', detail: '', group: 'kis', kind: 'secret', configured: true },
+        { key: 'TOSS_CLIENT_ID', label: '토스증권 Client ID', detail: '', group: 'toss', kind: 'secret', configured: tossCredentialSaves > 0 },
+        { key: 'TOSS_CLIENT_SECRET', label: '토스증권 Client Secret', detail: '', group: 'toss', kind: 'secret', configured: tossCredentialSaves > 0 },
+        { key: 'TOSS_ACCOUNT_SEQ', label: '토스 공식 API 계좌 식별값', detail: '', group: 'toss', kind: 'secret', configured: true },
+      ],
+    });
     page.on('pageerror', (error) => errors.push(error.message));
     await context.route('**/*', async (route) => {
       const request = route.request();
@@ -146,17 +157,38 @@ try {
       else if (url.pathname === '/api/toss/accounts') {
         assert.equal(request.method(), 'POST');
         assert.deepEqual(request.postDataJSON(), {});
-        body = { ok: true, accounts: [{ accountSeq: '1', label: '화면 검증용 토스 계좌', selected: true }] };
+        assert.ok(tossCredentialSaves > 0);
+        const accounts = tossCredentialSaves === 1 ? ['1', '2'] : ['3'];
+        body = { ok: true, detail: '모의 계좌 목록', accounts: accounts.map(accountSeq =>
+          ({ accountSeq, label: `화면 검증용 토스 계좌 ${accountSeq}`, selected: tossSavedAccount === accountSeq })) };
       }
       else if (url.pathname === '/api/toss/prepare') {
         assert.equal(request.method(), 'POST');
-        assert.deepEqual(request.postDataJSON(), { symbol: '005930', marketCountry: 'KR' });
-        body = { ok: true, name: '화면 검증용 삼성전자', market: 'KRX', openOrderCount: 0, accounts: [] };
+        assert.equal(tossSavedAccount, '2');
+        assert.deepEqual(request.postDataJSON(), { symbol: 'AAPL', marketCountry: 'US' });
+        body = { ok: true, name: '화면 검증용 애플', market: 'US', openOrderCount: 0, accounts: [] };
       }
       else if (url.pathname === '/api/functional-test') body = EMPTY_FUNCTIONAL_TEST_WORKSPACE;
       else if (url.pathname === '/api/search-presets') body = { schemaVersion: 1, presets: [] };
       else if (url.pathname === '/api/artifact-metadata') body = { items: {} };
-      else if (url.pathname === '/api/env-settings') body = { settings: { fields: [], groups: [] } };
+      else if (url.pathname === '/api/env-settings') {
+        if (request.method() === 'POST') {
+          const { values, confirmed } = request.postDataJSON();
+          assert.equal(confirmed, false);
+          if (Object.hasOwn(values, 'TOSS_ACCOUNT_SEQ')) {
+            assert.equal(tossCredentialSaves, 1);
+            assert.deepEqual(values, { TOSS_ACCOUNT_SEQ: '2' });
+            tossSavedAccount = '2';
+          } else {
+            const expected = tossCredentialSaves === 0
+              ? { TOSS_CLIENT_ID: 'fixture-id', TOSS_CLIENT_SECRET: 'fixture-secret' }
+              : { TOSS_CLIENT_SECRET: 'fixture-new-secret' };
+            assert.deepEqual(values, expected);
+            tossCredentialSaves++;
+          }
+        }
+        body = { ok: true, settings: tossSettings() };
+      }
       else if (url.pathname === '/api/direct-strategies') {
         assert.equal(request.method(), 'GET');
         body = { ok: true, candidates: [directCandidate], accounts: [directAccount], ordersSubmitted: 0 };
@@ -249,7 +281,7 @@ try {
       await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
       assert.equal(await page.locator('.nav-list [aria-current="page"]').textContent().then((value) => value.trim()), parent);
       assert.equal(await page.getByText('TradingView 추가 분석·차트', { exact: true }).count(), 0);
-      assert.equal(await page.getByText('토스증권 연결 확인', { exact: true }).count(), Number(label === '계좌·잔고'));
+      assert.equal(await page.getByRole('region', { name: '토스증권 계좌·종목 확인' }).count(), 0);
       assert.equal(await page.getByRole('heading', { name: '저장된 일반 운용 진단', exact: true }).count(), Number(label === '작업 기록'));
       if (label === '운용 전략' || label === '실거래 운용') {
         await page.getByRole('button', { name: '기능 설명', exact: true }).click();
@@ -300,12 +332,6 @@ try {
         assert.equal(await trigger.evaluate(node => document.activeElement === node), true);
         await page.evaluate(value => { document.documentElement.dataset.uiTheme = value; }, theme);
         report.fxPopup.push({ viewport: viewport.width, theme: fxTheme, keyboardClosed: true, ...bounds });
-        const toss = page.locator('.live-toss-connection-check');
-        await toss.getByText('토스증권 연결 확인', { exact: true }).click();
-        await toss.getByRole('button', { name: '계좌 목록 조회 (주문 없음)', exact: true }).click();
-        await toss.getByLabel('토스에서 사용할 계좌').locator('option[value="1"]').waitFor({ state: 'attached' });
-        await toss.getByRole('button', { name: '계좌·종목 확인 (주문 없음)', exact: true }).click();
-        await toss.getByText('화면 검증용 삼성전자 · KRX · 미체결 0건', { exact: true }).waitFor();
       }
       if (label === '작업 기록') {
         await page.getByText('기록 당시 미충족 1건 · 주의 0건 · 세부 기록 보기', { exact: true }).click();
@@ -340,6 +366,54 @@ try {
       }
       if (label === '설정·진단') {
         await page.getByRole('tab', { name: '연결·설정', exact: true }).click();
+        assert.equal(report.apiRequests.filter(request => request.viewport === viewport.width &&
+          ['/api/toss/accounts', '/api/toss/prepare'].includes(request.path)).length, 0);
+        const settings = page.locator('.live-connection-assistant-panel');
+        await settings.getByRole('tab', { name: '토스증권 연결', exact: true }).click();
+        const toss = settings.getByRole('region', { name: '토스증권 계좌·종목 확인' });
+        assert.equal(await toss.count(), 1);
+        const readAccounts = toss.getByRole('button', { name: '계좌 목록 조회 (주문 없음)', exact: true });
+        const inspect = toss.getByRole('button', { name: '계좌·종목 확인 (주문 없음)', exact: true });
+        const accountSelect = toss.getByLabel('토스에서 사용할 계좌');
+        const saveCredentials = settings.getByRole('button', { name: '연결 설정 저장', exact: true });
+        const clientId = settings.locator('label').filter({ hasText: '토스증권 Client ID' }).locator('input');
+        const secret = settings.locator('label').filter({ hasText: '토스증권 Client Secret' }).locator('input');
+        await toss.getByText('Client ID와 Secret을 먼저 저장하세요.', { exact: true }).waitFor();
+        assert.equal(await readAccounts.isDisabled(), true);
+        await clientId.fill('fixture-id');
+        await secret.fill('fixture-secret');
+        await toss.getByText(/변경한 Client ID·Secret을 저장한 뒤/).waitFor();
+        assert.equal(await readAccounts.isDisabled(), true);
+        await saveCredentials.click();
+        await settings.getByText(/아래에서 계좌 목록을 조회하세요/).waitFor();
+        assert.equal(await inspect.isDisabled(), true);
+        await readAccounts.click();
+        await accountSelect.locator('option[value="2"]').waitFor({ state: 'attached' });
+        assert.equal(await accountSelect.inputValue(), '1');
+        await accountSelect.selectOption('2');
+        assert.equal(await inspect.isDisabled(), true);
+        await toss.getByRole('button', { name: '선택한 계좌 저장', exact: true }).click();
+        await toss.getByText(/선택한 계좌를 저장했습니다/).waitFor();
+        await toss.getByLabel('시장', { exact: true }).selectOption('US');
+        assert.equal(await toss.getByLabel('종목', { exact: true }).inputValue(), 'AAPL');
+        await inspect.click();
+        await toss.getByText('화면 검증용 애플 · US · 미체결 0건', { exact: true }).waitFor();
+        await secret.fill('fixture-new-secret');
+        assert.equal(await accountSelect.isDisabled(), true);
+        assert.equal(await inspect.isDisabled(), true);
+        await saveCredentials.click();
+        await accountSelect.waitFor({ state: 'detached' });
+        await readAccounts.click();
+        await accountSelect.locator('option[value="3"]').waitFor({ state: 'attached' });
+        assert.equal(await accountSelect.locator('option[value="2"]').count(), 0);
+        assert.equal(await accountSelect.inputValue(), '');
+        assert.equal(await inspect.isDisabled(), true);
+        const requests = report.apiRequests.filter(request => request.viewport === viewport.width &&
+          ['/api/toss/accounts', '/api/toss/prepare'].includes(request.path));
+        assert.deepEqual(requests.map(request => request.path), ['/api/toss/accounts', '/api/toss/prepare', '/api/toss/accounts']);
+        report.tossSettings.push({ viewport: viewport.width, accountReads: 2, accountSaved: tossSavedAccount === '2',
+          symbolChecks: 1, staleAccountsCleared: true, credentialSaves: tossCredentialSaves });
+        await page.screenshot({ path: resolve(output, `toss-settings-${viewport.width}.png`) });
         assert.equal(telegramChecks, 0, 'checking starts when the Telegram settings open');
         assert.equal(await page.getByRole('button', { name: /^화면·레이아웃/ }).count(), 1);
         await page.getByRole('button', { name: /^텔레그램\s/ }).click();

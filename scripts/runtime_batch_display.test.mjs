@@ -89,6 +89,7 @@ function loadTossPanel() {
   const loaded={exports:{}};
   Function('require','module','exports',code)(id=>{
     if(id==='react')return {};if(id==='./api.js')return {request:()=>{throw Error('No real API');}};
+    if(id==='./useProgressLogTail.js')return {useProgressLogTail:()=>{throw Error('No component effects in the presentation tests');}};
     if(id==='./signalDiagnostics.js')return {signalDiagnostics};
     if(id.endsWith('.css'))return {};throw Error('Unexpected import '+id);
   },loaded,loaded.exports);
@@ -98,6 +99,7 @@ test('Toss diagnostics translate the actual prefixed basis error without changin
   const loaded = loadTossPanel();
   assert.match(loaded.message('INDICATOR_PRICE_BASIS_REVALIDATION_REQUIRED: WARMUP_NOT_EXACT_NEUTRAL_PAIR'),/근거가 준비될 때까지 운용을 시작하지 않습니다/);
   assert.match(loaded.message('TOSS_EXIT_QUANTITY_CONTRACT_UNSUPPORTED'),/전체를 매도하는 방식만 지원/);
+  assert.match(loaded.message('TOSS_ACCOUNT_SEQ_REQUIRED'), /설정·진단 → 연결·설정 → 토스증권 연결/);
   assert.equal(loaded.message('UNKNOWN_ORIGINAL_ERROR'),'UNKNOWN_ORIGINAL_ERROR');
   assert.match(runtimeBatchReason('BATCH_MEMBER_SELECTION_BLOCKED'),/운용 설정을 확인/);
 });

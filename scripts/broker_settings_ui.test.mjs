@@ -38,7 +38,7 @@ const presentation = {
     type: "checkbox", checked, "aria-label": label, onChange,
   }),
   Save: () => React.createElement("svg"),
-  TossConnectionCheck: () => React.createElement("div", { "data-toss-query": true }),
+  TossConnectionCheck: ({ blocker }) => React.createElement("div", { "data-toss-query": true }, blocker),
   semanticSurfaceProps: (tone, className) => ({ className, "data-tone": tone }),
 };
 const oldWindow = globalThis.window;
@@ -233,13 +233,13 @@ test("obsolete live-lock settings are absent and reading never enables trading",
   } finally {view.unmount();}
 });
 
-test("broker settings does not duplicate the Toss account lookup", async () => {
+test("only the Toss settings group displays account lookup and opening it submits nothing", async () => {
   setup();
   const view = harness();
   try {
     await view.settle();
     assert.doesNotMatch(view.render(), /data-toss-query/);
-    assert.doesNotMatch(view.group("toss"), /data-toss-query/);
+    assert.match(view.group("toss"), /data-toss-query/);
     assert.doesNotMatch(view.group("kis"), /data-toss-query/);
     assert.equal(calls.filter(call => call.method === "POST").length, 0);
   } finally { view.unmount(); }
@@ -504,11 +504,13 @@ test("Toss credentials distinguish an entered draft, pending save, and protected
     view.group("toss");
     assert.equal(view.saveButton().props.disabled, true);
     assert.match(view.render(), /저장할 변경 사항이 없습니다/);
+    assert.match(view.render(), /Client ID와 Secret을 먼저 저장하세요/);
     for (const key of keys) {
       view.edit(key, "fixture-value");
       assert.match(renderToStaticMarkup(view.field(key)), /입력됨 · 저장 전/);
     }
     assert.equal(view.saveButton().props.disabled, false);
+    assert.match(view.render(), /변경한 Client ID·Secret을 저장한 뒤/);
     let release;
     let notifyStarted;
     const started = new Promise((resolve) => { notifyStarted = resolve; });
@@ -527,6 +529,7 @@ test("Toss credentials distinguish an entered draft, pending save, and protected
       release(response({ ok: true, settings: acknowledged }));
       await pending;
       assert.match(view.render(), /live-assistant-save-row[^>]*>.*2개 설정을 저장했습니다/);
+      assert.doesNotMatch(view.render(), /변경한 Client ID·Secret|Client ID와 Secret을 먼저/);
       assert.equal(view.saveButton().props.disabled, true);
       for (const key of keys) {
         const field = renderToStaticMarkup(view.field(key));
