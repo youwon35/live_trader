@@ -13,6 +13,9 @@ export function liveRuntimeModeLabel(mode) {
 export function liveStrategyLifecycleStage(strategy) {
   // Operational compatibility contract used by deployment selection and controls.
   // Stored-artifact validation is read separately below.
+  if (strategy?.deploymentLifecycle?.source === 'deployment-registry') {
+    return canonicalStrategyLifecycleStage(strategy.deploymentLifecycle.status);
+  }
   const stages = [strategy?.lifecycle?.status, strategy?.lifecycle_status]
     .filter((stage) => String(stage ?? '').trim())
     .map(canonicalStrategyLifecycleStage);

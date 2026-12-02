@@ -84,6 +84,9 @@ export function deploymentContextMatchesPreflight(
 }
 
 function isTerminalDeployment(strategy) {
+  if (strategy.deploymentLifecycle?.source === "deployment-registry") {
+    return TERMINAL_DEPLOYMENT_STAGES.has(strategyLifecycleStage(strategy));
+  }
   return strategy.archived === true
     || strategy.is_archived === true
     || strategy.retired === true
@@ -92,13 +95,23 @@ function isTerminalDeployment(strategy) {
 }
 
 function isLiveWorkspaceCandidate(strategy) {
+  if (strategy.deployment_source === "legacy-artifact") return false;
+
+  const eligible = strategy.live_allowed === true
+    || strategy.live_small_eligible === true
+    || strategy.live_eligible === true;
+  if (strategy.deployment_source === "deployment-registry") {
+    // Direct linkage can be used for observation. Live permissions and preflight
+    // remain independent of the linkage and must come from the server.
+    if (strategy.direct_execution?.required === true) return strategy.direct_execution.ready === true;
+    const qualification = strategy.paper_live_qualification;
+    return eligible || (qualification?.required !== false && qualification?.ready === true);
+  }
+
   const permissions = strategy.permissions && typeof strategy.permissions === "object"
     ? strategy.permissions
     : {};
-  return (strategy.deployment_source === "deployment-registry" && strategy.paper_live_qualification?.ready === true)
-    || strategy.live_allowed === true
-    || strategy.live_small_eligible === true
-    || strategy.live_eligible === true
+  return eligible
     || permissions.live_allowed === true
     || permissions.live_small_eligible === true
     || permissions.live_eligible === true
@@ -133,7 +146,9 @@ function optionBaseLabel(strategy) {
   const symbol = strategy.symbol || "-";
   const timeframe = strategy.timeframe || "-";
   const stageLabel = liveStrategyProgressLabel(strategy);
-  return `${portfolio} · ${symbol} ${timeframe} · ${name} · 저장본: ${stageLabel} · 배포: ${liveDeploymentLifecycleLabel(strategy)}`;
+  const needsLiveCheck = strategy.direct_execution?.ready === true
+    && strategy.live_small_eligible === false && strategy.live_eligible === false;
+  return `${portfolio} · ${symbol} ${timeframe} · ${name} · 저장본: ${stageLabel} · 배포: ${liveDeploymentLifecycleLabel(strategy)}${needsLiveCheck ? " · 실거래 점검 필요" : ""}`;
 }
 
 export function buildCurrentDeploymentOptions(strategies = [], { pinnedDeploymentIds = [] } = {}) {

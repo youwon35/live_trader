@@ -168,3 +168,39 @@ test("봉인된 Paper 근거를 가져온 검토 대기 배포는 선택만 가�
   assert.equal(options[0].strategy.permissions.live_allowed, false);
   assert.equal(options[0].strategy.permissions.live_small_eligible, false);
 });
+
+test("저장본의 과거 승급과 권한은 운용 배포 선택지를 만들지 않는다", () => {
+  const stale = {
+    live_small_eligible: false,
+    live_eligible: false,
+    permissions: { live_allowed: true },
+  };
+  const unregistered = strategy("saved", "live", { ...stale, deployment_id: "", deployment_source: "legacy-artifact" });
+  const rejected = strategy("rejected-evidence", "live", {
+    ...stale, deployment_source: "deployment-registry",
+    paper_live_qualification: { required: true, ready: false },
+  });
+  const invalidDirect = strategy("invalid-direct", "live", {
+    ...stale, deployment_source: "deployment-registry", direct_execution: { required: true, ready: false },
+    paper_live_qualification: { required: false, ready: true },
+  });
+  assert.deepEqual(buildCurrentDeploymentOptions([unregistered, rejected, invalidDirect]), []);
+  const [pinned] = buildCurrentDeploymentOptions([invalidDirect], { pinnedDeploymentIds: [invalidDirect.deployment_id] });
+  assert.equal(pinned.id, invalidDirect.deployment_id);
+});
+
+test("등록된 직접 연결은 이전 저장본 상태와 무관하며 실거래 판정을 따로 보여 준다", () => {
+  const direct = strategy("direct", "retired", {
+    deployment_source: "deployment-registry",
+    deploymentLifecycle: { source: "deployment-registry", status: "backtested" },
+    direct_execution: { required: true, ready: true },
+    live_small_eligible: false,
+    live_eligible: false,
+  });
+  const [observation] = buildCurrentDeploymentOptions([direct]);
+  assert.match(observation.label, /연결 완료 · 실거래 점검 필요/);
+  const [eligible] = buildCurrentDeploymentOptions([{ ...direct, live_eligible: true }]);
+  assert.doesNotMatch(eligible.label, /실거래 점검 필요/);
+  const paused = { ...direct, deploymentLifecycle: { ...direct.deploymentLifecycle, status: "paused" } };
+  assert.deepEqual(buildCurrentDeploymentOptions([paused]), []);
+});

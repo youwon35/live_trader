@@ -78,7 +78,7 @@ test('runtime-only or malformed projected rows cannot supply stored validation m
   const incompleteDeployment = { artifactLifecycle: projection('live'), lifecycle_status: 'live', deploymentLifecycle: { status: 'unknown', source: 'deployment-registry' } };
   assert.equal(liveStrategyProgressLabel(incompleteDeployment), '실전 운용 단계');
   assert.equal(liveDeploymentLifecycleLabel(incompleteDeployment), '배포 상태 미확인');
-  assert.equal(liveStrategyLifecycleStage(incompleteDeployment), 'live');
+  assert.equal(liveStrategyLifecycleStage(incompleteDeployment), '');
 });
 
 // Compile only the actual passive selector function. App module initialization,
