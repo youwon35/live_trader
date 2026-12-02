@@ -598,7 +598,7 @@ try {
   }
   const tossCalls = report.apiRequests.filter(({ path }) => path.startsWith('/api/toss/') && !path.startsWith('/api/toss/operation/') );
   if (process.env.CARD_ACCENT_ONLY !== '1') {
-    assert.equal(tossCalls.length, configurations.length * 2);
+    assert.equal(tossCalls.length, configurations.length * 3);
     assert.ok(tossCalls.every(({ method, path }) => method === 'POST' && ['/api/toss/accounts', '/api/toss/prepare'].includes(path)));
   }
   assert.deepEqual(report.externalRequests, [], 'all requests stay in the fixture origin');
