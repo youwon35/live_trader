@@ -5371,39 +5371,6 @@ body {
   text-align: center;
 }
 
-.account-baseline-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 11px 13px;
-  background: var(--panel-raised);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-}
-
-.account-baseline-toolbar > div {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-}
-
-.account-baseline-toolbar strong {
-  color: var(--text);
-  font-size: var(--font-size-small);
-  font-weight: var(--font-weight-bold);
-}
-
-.account-baseline-toolbar span {
-  color: var(--text-muted);
-  font-size: var(--font-size-caption);
-  line-height: 1.4;
-}
-
-.account-baseline-toolbar button {
-  flex: 0 0 auto;
-}
-
 @media (max-width: 760px) {
   .account-visual-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -5417,14 +5384,6 @@ body {
     justify-self: center;
   }
 
-  .account-baseline-toolbar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .account-baseline-toolbar button {
-    width: 100%;
-  }
 }
 
 /* Live operations information architecture ---------------------------------
@@ -7365,10 +7324,6 @@ body {
 .accounts-page-layout .live-unified-account-panel .ts-account-position-table th,
 .accounts-page-layout .live-unified-account-panel .ts-account-position-table td {
   padding: 6px 8px;
-}
-
-.account-baseline-toolbar {
-  padding: 8px 10px;
 }
 
 .audit-panel .logs-table,

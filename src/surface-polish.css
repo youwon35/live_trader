@@ -34,6 +34,35 @@
   margin-block-start: var(--ts-console-content-gap, 8px);
 }
 
+.live-shared-fx > details[data-ts-popup-active="true"] {
+  --ts-popup-width: 36rem;
+  overflow-wrap: anywhere;
+}
+
+.live-shared-fx > details > dl {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.live-shared-fx > details > dl > div {
+  display: grid;
+  grid-template-columns: minmax(76px, auto) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.live-shared-fx > details > dl dt {
+  font-weight: 650;
+}
+
+.live-shared-fx > details > dl dd {
+  margin: 0;
+}
+
+.live-shared-fx > details > :is(p, ul) {
+  margin-block: 8px 0;
+}
+
 .retry-policy-panel > .retry-matrix-panel {
   margin-block-start: var(--ts-console-content-gap, 8px);
   padding-block-start: var(--ts-console-content-gap, 8px);

@@ -3280,7 +3280,7 @@ function ThreeWayReconciliationPanel({ snapshot = {}, accountRefreshState = init
         {rows.map(row => <AccountObservationLine key={row.label} label={row.label} value={row.value} detail={row.detail} tone={row.status === "info" ? "info" : statusTone(row.status)} />)}
       </div>
       <ReconciliationChanges issues={issues} onReview={onReview} />
-      <p className="workflow-copy">REST는 API로 직접 읽는 방식입니다. 실시간 연결이 없어도 조회할 수 있으며, 조회 성공이 실제 체결이나 원장 일치를 뜻하지는 않습니다.</p>
+      <p className="workflow-copy">REST 조회 성공과 체결·원장 대조 결과는 구분합니다.</p>
       <ReconciliationEvidence snapshot={snapshot} />
     </section>
   );
@@ -6186,15 +6186,10 @@ function UnifiedBrokerAccountPanel({
         : <section className="panel account-values-unavailable"><PanelHeader title="내 실계좌 구성" />
           <p>연결 응답이 없어 현재 자산과 보유 건수를 확인할 수 없습니다. 잔고 0 또는 보유 없음으로 간주하지 않습니다.</p>
         </section>}
-      <SharedFxReferencePanel snapshot={sharedFxReference} balances={observedCash} title="공유 환율·원화 참고 환산"
-        note="계좌에서 확인한 외화 현금의 참고 환산입니다. 주문과 정산에는 각 거래처의 확인 절차를 적용합니다." />
-      <div className="account-baseline-toolbar">
-        <div>
-          <strong>프로그램 기준 원장</strong>
-          <span>계좌 새로고침은 원장을 덮어쓰지 않습니다. 차이가 있으면 위의 ‘확인할 차이’에서 거래·입출금 기록과 대조하세요.</span>
-        </div>
+      <div className="live-shared-fx">
+        <SharedFxReferencePanel snapshot={sharedFxReference} balances={observedCash} title="공유 환율·원화 참고 환산"
+          note="계좌에서 확인한 외화 현금의 참고 환산입니다. 주문과 정산에는 각 거래처의 확인 절차를 적용합니다." />
       </div>
-
     </>
   );
 }

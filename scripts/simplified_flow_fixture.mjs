@@ -60,6 +60,15 @@ const directDeployment = { ...originalStrategy, name: directCandidate.name, stra
   direct_execution: { required: true, ready: true, binding: { brokerId: 'kis', portfolioArtifact: { artifactId: 'fixture' } } } };
 snapshot.automation_profiles = [{ id: 'stock', title: '화면 검증용 프로필', provider: 'kis', provider_label: 'KIS fixture', asset_scope: ['KR_STOCK'], broker_ids: ['kis'], strategy_count: 1, live_strategy_count: 0, ready: false, mode: 'MONITOR', enabled: false, detail: '브로커 연결 없는 화면 테스트', last_action: '대기' }];
 snapshot.continuous_runtime = { running: false, phase: 'STOPPED', profiles: {} };
+snapshot.shared_fx_reference = {
+  schemaVersion: 'trading-system-shared-fx-v1',
+  quotes: {
+    USD: { currency: 'USD', quoteCurrency: 'KRW', rate: 1325.5, source: 'frankfurter-ecb', kind: 'daily-reference',
+      status: 'fresh', asOf: '2026-09-05', fetchedAt: '2026-09-05T00:00:00Z' },
+    USDT: { currency: 'USDT', quoteCurrency: 'KRW', rate: 1400, source: 'upbit', kind: 'last-trade',
+      status: 'stale', asOf: '2026-09-05T00:00:00Z', lastRefreshStatus: 'failed' },
+  },
+};
 
 snapshot.accounts = [
   { broker_id: 'kis', broker_name: 'KIS 국내', account: '합성 국내계좌', currency: 'KRW', broker_cash_value: 100000, broker_equity_value: 400000, valuation_basis: 'broker_equity' },
@@ -95,7 +104,7 @@ await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen
 const origin = `http://127.0.0.1:${server.address().port}`;
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
-const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [] };
+const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [], fxPopup: [] };
 try {
   const configurations=fontReview?[1024,1920].flatMap(width=>['light','dark'].map(theme=>({viewport:{width,height:1000},theme}))):[{viewport:{width:1280,height:800},theme:'light'},{viewport:{width:1920,height:1080},theme:'light'}];
   for (const {viewport,theme} of configurations) {
@@ -261,6 +270,36 @@ try {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1);
       assert.equal(overflow, false, `${label} horizontal viewport overflow at ${viewport.width}`);
       if (label === '계좌·잔고') {
+        assert.equal(await page.getByText('프로그램 기준 원장', { exact: true }).count(), 0);
+        const fxTheme = viewport.width <= 1280 ? 'light' : 'dark';
+        await page.evaluate(value => { document.documentElement.dataset.uiTheme = value; }, fxTheme);
+        const fx = page.locator('.live-shared-fx details');
+        const trigger = fx.locator('summary');
+        await trigger.press('Enter');
+        await page.locator('.live-shared-fx [role="dialog"]').waitFor();
+        await fx.getByText(/1,325.5원.*Frankfurter/).waitFor();
+        await fx.getByText(/기한 지난 자료.*Upbit.*최근 갱신 실패/).waitFor();
+        await fx.getByText(/외화 현금의 참고 환산/).waitFor();
+        const bounds = await fx.evaluate(node => {
+          const style = getComputedStyle(node);
+          const canvas = document.createElement('canvas');
+          canvas.width = 1;
+          canvas.height = 1;
+          const context = canvas.getContext('2d');
+          context.fillStyle = style.backgroundColor;
+          context.fillRect(0, 0, 1, 1);
+          const rect = node.getBoundingClientRect();
+          return { alpha: context.getImageData(0, 0, 1, 1).data[3], border: parseFloat(style.borderTopWidth),
+            width: rect.width, height: rect.height, overflow: node.scrollWidth - node.clientWidth };
+        });
+        assert.ok(bounds.alpha === 255 && bounds.border >= 1 && bounds.overflow <= 1, JSON.stringify(bounds));
+        assert.ok(bounds.width <= 740 && bounds.height < 260, JSON.stringify(bounds));
+        await fx.screenshot({ path: resolve(output, `shared-fx-${fxTheme}-${viewport.width}.png`) });
+        await page.keyboard.press('Escape');
+        await page.locator('.live-shared-fx [role="dialog"]').waitFor({ state: 'detached' });
+        assert.equal(await trigger.evaluate(node => document.activeElement === node), true);
+        await page.evaluate(value => { document.documentElement.dataset.uiTheme = value; }, theme);
+        report.fxPopup.push({ viewport: viewport.width, theme: fxTheme, keyboardClosed: true, ...bounds });
         const toss = page.locator('.live-toss-connection-check');
         await toss.getByText('토스증권 연결 확인', { exact: true }).click();
         await toss.getByRole('button', { name: '계좌 목록 조회 (주문 없음)', exact: true }).click();

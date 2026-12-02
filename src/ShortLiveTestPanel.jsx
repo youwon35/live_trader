@@ -363,7 +363,6 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
       {catalogError && <p className="short-live-error" role="alert">전략 목록 조회: {catalogError}</p>}
       <div className="short-live-quick-filter">
         <button type="button" className="secondary-button" aria-pressed={timeframeFilter === "1h" && profileFilter === "BOUNDED" && routeFilter === "ALL" && kindFilter === "ALL"} onClick={() => { setTimeframeFilter("1h"); setProfileFilter("BOUNDED"); setRouteFilter("ALL"); setKindFilter("ALL"); }}><Clock3 size={16} /> 1시간봉 소액 후보 보기</button>
-        <span className="short-live-meta">목록만 좁힙니다. 전략 선택이나 준비·시작은 자동으로 하지 않습니다.</span>
       </div>
       <div className="short-live-filters">
         <label>주문 경로<select aria-label="짧은 시험 주문 경로" value={routeFilter} onChange={(event) => setRouteFilter(event.target.value)}><option value="ALL">모든 경로</option>{SHORT_LIVE_ROUTES.map((row) => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>

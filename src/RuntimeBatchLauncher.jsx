@@ -76,7 +76,7 @@ export default function RuntimeBatchLauncher({options=[],onStartMember,onOpenMon
     finally{flight.current=false;setBusy(false);}
   }
   return <section className="panel runtime-batch-launcher" aria-label="여러 거래소 함께 실행">
-    <header className="monitor-workspace-header"><div><span className="live-monitor-eyebrow">전략 선택 → 거래소 자동 연결</span><h2><Layers size={21}/> 여러 거래소 함께 실행</h2></div>
+    <header className="monitor-workspace-header"><h2><Layers size={21}/> 여러 거래소 함께 실행</h2>
       <button type="button" className="secondary-button" onClick={onOpenMonitor}>실시간 감시 <ArrowUpRight size={15}/></button></header>
     <p className="monitor-chart-note">전략에 연결된 거래소와 계좌를 사용합니다. 경로별 자금·손익·운용은 분리하고 감시 화면에 함께 표시합니다. 이 기능은 일반 운용이며 6시간 주문 연결 시험의 시간·금액 조건을 대신하지 않습니다.</p>
     <div className="runtime-batch-options">{options.map(option=><label key={option.id} className="runtime-batch-option">
