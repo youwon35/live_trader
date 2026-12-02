@@ -163,7 +163,7 @@ import {
 import { createNestedTabs } from "../../../packages/design/nested-tabs.js";
 import { createMasterDetailLog } from "../../../packages/design/master-detail-log.js";
 import { createStatusPill } from "../../../packages/design/status-pill.js";
-import { createTelegramConnectionStatus } from "../../../packages/design/telegram-connection-status.js";
+import { createTelegramReconnectController } from "../../../packages/design/telegram-connection-status.js";
 import {
   createEmptyState,
   createIconButton,
@@ -186,7 +186,6 @@ const AllocationWorkspace = createAllocationWorkspace(React);
 const SharedFxReferencePanel = createSharedFxReferencePanel(React);
 const MasterDetailLog = createMasterDetailLog(React);
 const StatusPill = createStatusPill(React);
-const TelegramConnectionStatus = createTelegramConnectionStatus(React);
 const EmptyState = createEmptyState(React);
 const IconButton = createIconButton(React);
 const MetricCard = createMetricCard(React);
@@ -2979,9 +2978,7 @@ function WorkspaceContent({
     return renderPage(
       <section className="settings-page-layout ts-layout-stack">
         <BrokerConnectionAssistant brokers={snapshot.brokers} diagnostics={snapshot.broker_diagnostics} runtimeSnapshot={snapshot} onSave={onEnvSettings} />
-        <CompactDisclosure
-          title="화면·레이아웃·Telegram"
-        >
+        <CompactDisclosure title="화면·레이아웃">
           <div className="settings-summary-grid ts-panel-grid ts-panel-grid--two">
             <AppearanceControlPanel
               appearance={appearance}
@@ -2990,8 +2987,10 @@ function WorkspaceContent({
               changeLayoutMode={changeLayoutMode}
               resetWorkspaceLayout={resetWorkspaceLayout}
             />
-            <TelegramConnectionPanel />
           </div>
+        </CompactDisclosure>
+        <CompactDisclosure title="텔레그램">
+          <TelegramConnectionPanel />
         </CompactDisclosure>
       </section>,
     );
@@ -5344,57 +5343,76 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
 }
 
 function TelegramConnectionPanel() {
-  const [connection, setConnection] = useState({
-    status: "idle",
-    connected: false,
-    detail: "Bot API와 채팅 접근 권한을 확인합니다.",
-  });
+  const [connection, setConnection] = useState({ status: "checking" });
+  const requestPending = useRef(false);
+  const checking = connection.status === "checking";
 
   const refreshConnection = React.useCallback(async () => {
-    setConnection((current) => ({ ...current, status: "checking", connected: false }));
+    if (requestPending.current) return;
+    requestPending.current = true;
+    setConnection({ status: "checking" });
     try {
       const payload = await getTelegramConnection();
       setConnection(payload.connection ?? {
         status: "error",
-        connected: false,
-        detail: "Telegram 연결 응답이 비어 있습니다.",
+        detail: "텔레그램 연결 응답이 비어 있습니다.",
       });
     } catch (error) {
       setConnection({
         status: "error",
-        connected: false,
         checkedAt: new Date().toISOString(),
         detail: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      requestPending.current = false;
     }
   }, []);
+  const reconnect = useMemo(() => createTelegramReconnectController({
+    isChecking: () => requestPending.current,
+    onRefresh: refreshConnection,
+  }), [refreshConnection]);
 
   useEffect(() => {
     void refreshConnection();
-  }, [refreshConnection]);
+    if (!navigator.onLine) reconnect.markOffline();
+    window.addEventListener("offline", reconnect.markOffline);
+    window.addEventListener("online", reconnect.markOnline);
+    return () => {
+      window.removeEventListener("offline", reconnect.markOffline);
+      window.removeEventListener("online", reconnect.markOnline);
+    };
+  }, [reconnect, refreshConnection]);
+  useEffect(() => {
+    if (!checking) reconnect.flush();
+  }, [reconnect, checking]);
 
-  const notificationsMuted = connection.connected && connection.notificationsEnabled === false;
-  const statusLabel = connection.connected
-    ? notificationsMuted ? "MUTED" : "CONNECTED"
-    : connection.status === "checking" ? "CHECKING" : "CHECK";
-  const statusTone = connection.connected && !notificationsMuted
-    ? "success"
-    : connection.status === "error" ? "danger" : "warning";
-
+  const connected = connection.connected === true;
+  const statusLabel = checking ? "확인 중" : connected ? "연결 정상"
+    : connection.status === "not_configured" ? "연결 설정 필요" : "연결 확인 실패";
+  const tone = checking ? "info" : connected ? "success" : connection.status === "error" ? "danger" : "warning";
+  const checkedAt = Date.parse(connection.checkedAt);
   return (
     <section className="panel telegram-settings-panel">
-      <PanelHeader
-        title="Telegram 공통 알림"
-        suffix={(
-          <StatusPill tone={statusTone}>
-            {statusLabel}
-          </StatusPill>
-        )}
-      />
-      <p className="diagnostic-explanation">
-        실주문 체결과 주문 대조가 필요한 문제, 긴급 정지를 알립니다.
-      </p>
-      <TelegramConnectionStatus connection={connection} onRefresh={refreshConnection} />
+      <PanelHeader title="텔레그램 알림" />
+      <div className="telegram-settings-row">
+        <div className="telegram-settings-status" role="status">
+          <strong>연결 상태</strong>
+          <StatusPill tone={tone}>{statusLabel}</StatusPill>
+          {typeof connection.notificationsEnabled === "boolean" && (
+            <span>알림 {connection.notificationsEnabled ? "켜짐" : "꺼짐"}</span>
+          )}
+          {Number.isFinite(checkedAt) && (
+            <time dateTime={connection.checkedAt}>최근 확인 {accountObservationTime(connection.checkedAt)}</time>
+          )}
+        </div>
+        <button className="secondary-button compact-button" type="button" disabled={checking} onClick={refreshConnection}>연결 확인</button>
+      </div>
+      {connection.status === "error" && connection.detail && <p className="telegram-settings-error" role="alert">{connection.detail}</p>}
+      <dl className="telegram-settings-details">
+        <div><dt>연결 설정</dt><dd>공용 연결 설정은 허브 센터에서 관리합니다.</dd></div>
+        {connected && connection.detail && <div><dt>연결 대상</dt><dd>{connection.detail}</dd></div>}
+        <div><dt>알림 대상</dt><dd>실주문 체결 · 주문 대조 문제 · 긴급 정지</dd></div>
+      </dl>
     </section>
   );
 }

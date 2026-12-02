@@ -86,7 +86,7 @@ await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen
 const origin = `http://127.0.0.1:${server.address().port}`;
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
-const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [],styles: [] };
+const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], styles: [] };
 try {
   const configurations=fontReview?[1024,1920].flatMap(width=>['light','dark'].map(theme=>({viewport:{width,height:1000},theme}))):[{viewport:{width:1280,height:800},theme:'light'},{viewport:{width:1920,height:1080},theme:'light'}];
   for (const {viewport,theme} of configurations) {
@@ -95,6 +95,7 @@ try {
     const page = await context.newPage();
     const errors = [];
     let failAccountRead = false;
+    let telegramChecks = 0;
     page.on('pageerror', (error) => errors.push(error.message));
     await context.route('**/*', async (route) => {
       const request = route.request();
@@ -136,6 +137,17 @@ try {
       else if (url.pathname === '/api/search-presets') body = { schemaVersion: 1, presets: [] };
       else if (url.pathname === '/api/artifact-metadata') body = { items: {} };
       else if (url.pathname === '/api/env-settings') body = { settings: { fields: [], groups: [] } };
+      else if (url.pathname === '/api/telegram/connection') {
+        assert.equal(request.method(), 'GET');
+        const checkedAt = '2026-12-02T06:00:00Z';
+        telegramChecks++;
+        const connection = telegramChecks === 1
+          ? { status: 'not_configured', connected: false, notificationsEnabled: false, checkedAt }
+          : telegramChecks === 3
+            ? { status: 'error', connected: false, notificationsEnabled: false, checkedAt, detail: '가상 텔레그램 연결 오류' }
+            : { status: 'connected', connected: true, notificationsEnabled: false, checkedAt, detail: '가상 봇 · 가상 채팅 접근 확인' };
+        body = { ok: true, connection };
+      }
       else if (url.pathname === '/api/checklist' && request.method() === 'POST') {
         const input = request.postDataJSON();
         const item = snapshot.checklist.find((row) => row.key === input.name);
@@ -238,6 +250,37 @@ try {
         await page.getByRole('combobox', { name: '기록 종류', exact: true }).selectOption('audit');
         await page.getByRole('heading', { name: '기술 로그', exact: true }).waitFor();
         assert.equal(await page.locator('.nav-list [aria-current="page"]').textContent().then((value) => value.trim()), '작업 기록');
+      }
+      if (label === '설정·진단') {
+        await page.getByRole('tab', { name: '연결·설정', exact: true }).click();
+        assert.equal(telegramChecks, 0, 'checking starts when the Telegram settings open');
+        assert.equal(await page.getByRole('button', { name: /^화면·레이아웃/ }).count(), 1);
+        await page.getByRole('button', { name: /^텔레그램\s/ }).click();
+        const telegram = page.locator('.telegram-settings-panel');
+        await telegram.getByRole('heading', { name: '텔레그램 알림', exact: true }).waitFor();
+        await telegram.getByText('연결 설정 필요', { exact: true }).waitFor();
+        await telegram.getByText('공용 연결 설정은 허브 센터에서 관리합니다.', { exact: true }).waitFor();
+        const check = telegram.getByRole('button', { name: '연결 확인', exact: true });
+        await check.click();
+        await telegram.getByText('연결 정상', { exact: true }).waitFor();
+        await telegram.getByText('알림 꺼짐', { exact: true }).waitFor();
+        await telegram.getByText('가상 봇 · 가상 채팅 접근 확인', { exact: true }).waitFor();
+        const rowHeight = await telegram.locator('.telegram-settings-row').evaluate(row => row.getBoundingClientRect().height);
+        assert.ok(rowHeight <= 50, 'connection status is a compact row');
+        await check.click();
+        await telegram.getByRole('alert').getByText('가상 텔레그램 연결 오류').waitFor();
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event('offline'));
+          window.dispatchEvent(new Event('online'));
+          window.dispatchEvent(new Event('online'));
+        });
+        await telegram.getByText('연결 정상', { exact: true }).waitFor();
+        assert.equal(telegramChecks, 4, 'a recovered network performs one status refresh');
+        assert.equal(await telegram.locator('input').count(), 0);
+        assert.equal(await telegram.getByRole('button').count(), 1, 'this client only checks the shared connection');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+        report.telegram.push({ viewport: viewport.width, rowHeight, readOnlyChecks: telegramChecks });
+        await page.screenshot({ path: resolve(output, `telegram-settings-${viewport.width}.png`) });
       }
       if (settingsReview && label !== '주문 연결 시험') {
         report.views.push({ viewport: viewport.width, label, overflow });
@@ -377,11 +420,11 @@ try {
         }
         if(label==='설정·진단') {
           await page.getByRole('tab', { name: '연결·설정' }).click();
-          await page.getByRole('button',{name:/화면·레이아웃·Telegram/}).click();
+          await page.getByRole('button',{name:/^화면·레이아웃/}).click();
           report.styles.push(await probeRestoredUi(page,`${label} / 화면 설정`));
           await page.screenshot({path:resolve(output,`restored-settings-${theme}-${viewport.width}.png`)});
           if(process.env.SURFACE_POLISH_REVIEW==='1'){
-            const openPanel=async()=>{await page.locator('.nav-list').getByRole('button',{name:'설정·진단',exact:true}).click();await page.getByRole('tab',{name:'연결·설정',exact:true}).click();if(!await page.locator('.ts-appearance-settings').count())await page.getByRole('button',{name:/화면·레이아웃·Telegram/}).click();};
+            const openPanel=async()=>{await page.locator('.nav-list').getByRole('button',{name:'설정·진단',exact:true}).click();await page.getByRole('tab',{name:'연결·설정',exact:true}).click();if(!await page.locator('.ts-appearance-settings').count())await page.getByRole('button',{name:/^화면·레이아웃/}).click();};
             report.appearance??=[];report.appearance.push(...await verifyAppearancePolish(page,'Live 화면 테마',theme,openPanel));
             await page.screenshot({path:resolve(output,`polished-settings-${theme}-${viewport.width}.png`)});
           }

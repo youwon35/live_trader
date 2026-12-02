@@ -194,7 +194,7 @@ try {
   });
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.getByRole("button", { name: /^연결 설정/ }).click();
-  await page.getByRole("button", { name: /화면·레이아웃·Telegram/ }).click();
+  await page.getByRole("button", { name: /^화면·레이아웃/ }).click();
   const layoutEditor = page.locator('[data-layout-control="editor"]');
   await layoutEditor.waitFor({ state: "visible" });
   await layoutEditor.locator("xpath=..").getByRole("button", { name: "초기화", exact: true }).click();
@@ -283,7 +283,7 @@ try {
     issues.push("제거 요청한 전체 프로그램 여정 배너가 남아 있습니다.");
   }
   await page.getByRole("button", { name: "연결 설정", exact: true }).click();
-  await page.getByRole("button", { name: /화면·레이아웃·Telegram/ }).click();
+  await page.getByRole("button", { name: /^화면·레이아웃/ }).click();
   await layoutEditor.waitFor({ state: "visible" });
 
   await layoutEditor.click();
@@ -424,7 +424,7 @@ try {
   observations.lockedAfterTabResize = lockedAfterResize;
 
   await page.getByRole("button", { name: "연결 설정", exact: true }).click();
-  await page.getByRole("button", { name: /화면·레이아웃·Telegram/ }).click();
+  await page.getByRole("button", { name: /^화면·레이아웃/ }).click();
   await layoutEditor.locator("xpath=..").getByRole("button", { name: "초기화", exact: true }).click();
   if (await layoutEditor.getAttribute("aria-pressed") !== "true") {
     await layoutEditor.click();
@@ -594,7 +594,7 @@ try {
   }
 
   await page.getByRole("button", { name: /^연결 설정/ }).click();
-  await page.getByRole("button", { name: /화면·레이아웃·Telegram/ }).click();
+  await page.getByRole("button", { name: /^화면·레이아웃/ }).click();
   await page.getByRole("button", { name: "초기화", exact: true }).click();
   await page.getByRole("button", { name: /^위험 관리/ }).click();
   await page.locator(".operational-safeguards-panel").waitFor({ state: "visible" });

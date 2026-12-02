@@ -106,7 +106,8 @@ test("default pages prioritize decisions and move technical evidence into disclo
   const accountWorkspace = between(workspace, 'if (selectedNav === "accounts")', 'if (selectedNav === "orders")');
   assert.match(accountWorkspace, /<TossConnectionCheck onSave=\{onEnvSettings\}/);
   assert.match(appSource, /<FeatureHelp[^>]*>[\s\S]*?<StockSessionGuide \/>[\s\S]*?<\/FeatureHelp>/);
-  assert.match(settings, /title="화면·레이아웃·Telegram"/);
+  assert.match(settings, /title="화면·레이아웃"[\s\S]*?AppearanceControlPanel[\s\S]*?<\/CompactDisclosure>/);
+  assert.match(settings, /<CompactDisclosure title="텔레그램">\s*<TelegramConnectionPanel \/>\s*<\/CompactDisclosure>/);
 
   const overview = between(appSource, "function OperationsOverviewPage", "function RuntimeComponentStatusPanel");
   assert.doesNotMatch(overview, /DeploymentContextPanel/);
