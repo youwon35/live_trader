@@ -114,8 +114,62 @@ const server = createServer(async (request, response) => {
 await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
 const origin = `http://127.0.0.1:${server.address().port}`;
 await mkdir(output, { recursive: true });
+async function singleRowTabMetrics(tablist) {
+  return tablist.evaluate((row) => {
+    const tabs = [...row.querySelectorAll(':scope > [role=tab]')];
+    const tops = tabs.map((tab) => tab.getBoundingClientRect().top);
+    const clipped = tabs.flatMap((tab) => [...tab.querySelectorAll('.ts-nested-tabs__label, .ts-nested-tabs__detail')]
+      .filter((label) => label.scrollWidth > label.clientWidth + 1 || label.getClientRects().length > 1)
+      .map((label) => label.textContent));
+    return {
+      label: row.getAttribute('aria-label'),
+      tabs: tabs.length,
+      rowDifference: Math.max(...tops) - Math.min(...tops),
+      clipped,
+      nowrap: tabs.every((tab) => getComputedStyle(tab).whiteSpace === 'nowrap'),
+    };
+  });
+}
+
+async function singleRowKeyboardProbe(tablist) {
+  const tabs = tablist.locator(':scope > [role=tab]:not(:disabled)');
+  const first = tabs.first();
+  const last = tabs.last();
+  const saved = await tablist.evaluate((row) => {
+    const original = row.getAttribute('style');
+    row.style.setProperty('inline-size', '96px', 'important');
+    row.style.setProperty('max-inline-size', '96px', 'important');
+    row.scrollLeft = 0;
+    return original;
+  });
+  const inspect = (tab) => {
+    const row = tab.parentElement;
+    const viewport = row.getBoundingClientRect();
+    const button = tab.getBoundingClientRect();
+    return {
+      focused: document.activeElement === tab,
+      scrollLeft: row.scrollLeft,
+      overflow: row.scrollWidth - row.clientWidth,
+      visible: button.right > viewport.left && button.left < viewport.right,
+    };
+  };
+  try {
+    await first.focus();
+    await first.press('End');
+    const end = await last.evaluate(inspect);
+    await last.press('Home');
+    const home = await first.evaluate(inspect);
+    return { ...end, home: home.focused && home.visible && home.scrollLeft < end.scrollLeft, homeScrollLeft: home.scrollLeft };
+  } finally {
+    await tablist.evaluate((row, original) => {
+      if (original === null) row.removeAttribute('style');
+      else row.setAttribute('style', original);
+    }, saved);
+  }
+}
+
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
-const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [], fxPopup: [], tossSettings: [], koreanLabels: [] };
+const report = { ok: false, brokerIO: 0, externalRequests: [], views: [], apiRequests: [], telegram: [], directDeployment: [], styles: [], fxPopup: [], tossSettings: [], koreanLabels: [], singleRows: [], tabKeyboard: [] };
 try {
   const configurations = fontReview
     ? [1024, 1920].flatMap(width => ['light', 'dark'].map(theme => ({ viewport: { width, height: 1000 }, theme })))
@@ -495,6 +549,20 @@ try {
         await telegram.screenshot({ path: resolve(output, `telegram-panel-${viewport.width}.png`) });
       }
       if (settingsReview && label !== '주문 연결 시험') {
+        if (label === '실시간 감시') await page.getByRole('tablist', { name: '실시간 감시 종류' }).waitFor();
+        const rows = page.locator(':is(.ts-nested-tabs--single-row, .functional-test-route-tabs):visible');
+        const count = await rows.count();
+        for (let index = 0; index < count; index++) {
+          const strip = rows.nth(index);
+          const result = await singleRowTabMetrics(strip);
+          assert.ok(result.tabs > 0 && result.rowDifference <= 1 && !result.clipped.length && result.nowrap, JSON.stringify(result));
+          report.singleRows.push({ viewport: viewport.width, view: label, ...result });
+        }
+        if (label === '설정·진단') {
+          const res = await singleRowKeyboardProbe(page.getByRole('tablist', { name: '실거래 연결 설정' }));
+          assert.ok(res.focused && res.visible && res.scrollLeft > 0 && res.home, JSON.stringify(res));
+          report.tabKeyboard.push({ viewport: viewport.width, ...res });
+        }
         report.views.push({ viewport: viewport.width, label, overflow });
         continue;
       }
@@ -624,6 +692,11 @@ try {
         assert.doesNotMatch(await boundary.innerText(), /LIVE · 실계좌|promotionEligible=false/);
         if (settingsReview) report.koreanLabels.push({ viewport: viewport.width, logDisplay: true, csvCodes: true, safetyStrip: true });
         await page.locator('.functional-test-safety-strip').waitFor();
+        if (settingsReview) {
+          const result = await singleRowTabMetrics(page.getByRole('tablist', { name: '기능시험 경로' }));
+          assert.ok(result.tabs === 2 && result.rowDifference <= 1 && !result.clipped.length && result.nowrap, JSON.stringify(result));
+          report.singleRows.push({ viewport: viewport.width, view: label, ...result });
+        }
         await page.screenshot({ path: resolve(output, `broker-test-${viewport.width}.png`) });
       }
       if(fontReview){

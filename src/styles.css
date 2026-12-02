@@ -4433,7 +4433,6 @@ body {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .live-assistant-tabs,
   .live-assistant-field-grid,
   .live-assistant-summary,
   .live-assistant-save-row {
@@ -5564,7 +5563,12 @@ body {
 
 .functional-test-route-tabs {
   display: inline-grid;
-  grid-template-columns: repeat(2, minmax(104px, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(max-content, 1fr);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
   gap: 3px;
   padding: 3px;
   background: var(--panel-raised);
@@ -5574,6 +5578,8 @@ body {
 
 .functional-test-route-tabs > button {
   min-height: 32px;
+  min-inline-size: 104px;
+  white-space: nowrap;
   padding: 5px 10px;
   color: var(--text-muted);
   font-size: 12px;
@@ -5593,7 +5599,7 @@ body {
 
 .functional-test-route-tabs > button:focus-visible {
   outline: 2px solid var(--primary);
-  outline-offset: 1px;
+  outline-offset: -2px;
 }
 
 .functional-test-safety-strip {

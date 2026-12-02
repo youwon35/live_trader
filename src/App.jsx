@@ -3858,7 +3858,7 @@ function LivePreparationPanel({
     <section className={`live-prep-shell${deploymentOnly ? " is-deployment-only" : ""}`}>
       <NestedTabs
         ariaLabel="실거래 준비 자산군"
-        className="internal-tabs prep-tabs"
+        className="internal-tabs prep-tabs ts-nested-tabs--single-row"
         onChange={changeAssetTab}
         options={tabItems.map((item) => ({ id: item.id, label: item.label, detail: `전략 ${item.count}개`, title: item.detail }))}
         variant="cards"
@@ -4865,7 +4865,7 @@ function PageView({ selectedNav, onNavigate, snapshot, searchQuery, children }) 
 
   return (
     <section ref={pageRef} tabIndex={0} className={`page-view ${selectedNav}-view`} aria-labelledby="live-page-title">
-      {sectionTabs.length > 0 ? <NestedTabs ariaLabel={`${pageProfiles[navigationRoot].title} 보기`} className="live-section-tabs" variant={isSettings ? "cards" : "compact"} options={sectionTabs} value={selectedNav} onChange={onNavigate} /> : null}
+      {sectionTabs.length > 0 ? <NestedTabs ariaLabel={`${pageProfiles[navigationRoot].title} 보기`} className="live-section-tabs ts-nested-tabs--single-row" variant={isSettings ? "cards" : "compact"} options={sectionTabs} value={selectedNav} onChange={onNavigate} /> : null}
       <SearchResultsPanel query={searchQuery} results={searchResults} onNavigate={onNavigate} />
 
       {children}
@@ -5226,7 +5226,7 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
       />
       <NestedTabs
         ariaLabel="실거래 연결 설정"
-        className="internal-tabs live-assistant-tabs"
+        className="internal-tabs live-assistant-tabs ts-nested-tabs--single-row"
         onChange={(group) => {
           if (saveInFlight.current || tossCheckBusy) return;
           setActiveGroup(group);
@@ -5730,7 +5730,7 @@ function AutomationLauncherPanel({
       )}
       <NestedTabs
         ariaLabel="자동화 자산군"
-        className="internal-tabs automation-profile-tabs"
+        className="internal-tabs automation-profile-tabs ts-nested-tabs--single-row"
         onChange={setAssetTab}
         options={tabs.map((tab) => ({ id: tab.id, label: tab.label, title: tab.detail }))}
         variant="cards"

@@ -317,7 +317,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
   const monitorView = projectRealtimeMonitor(snapshot, {fresh, pollError, receivedAt, now:Date.now(), staleMs:Math.max(20000,pollMs*3)});
   const monitorTab = selectedMonitorTab || (shortLiveRunning(snapshot) && !ordinaryRuntimeActive(operationalSnapshot) ? "trial" : "ordinary");
   if (viewMode === "monitor") return <div className="short-live-workspace" aria-label="실시간 감시 작업공간">
-    <MonitorTabs ariaLabel="실시간 감시 종류" className="monitor-view-tabs" value={monitorTab} options={MONITOR_TABS} onChange={setMonitorTab} panelIdPrefix={monitorPanelId} variant="compact" />
+    <MonitorTabs ariaLabel="실시간 감시 종류" className="monitor-view-tabs ts-nested-tabs--single-row" value={monitorTab} options={MONITOR_TABS} onChange={setMonitorTab} panelIdPrefix={monitorPanelId} variant="compact" />
     <section role="tabpanel" id={monitorPanelId + "-ordinary"} aria-labelledby={monitorPanelId + "-tab-ordinary"} hidden={monitorTab !== "ordinary"} tabIndex={0}>
       <ContinuousMonitor snapshot={operationalSnapshot} onOpenExecution={onOpenExecution} visible={activeView && monitorTab === "ordinary"}/>
     </section>
