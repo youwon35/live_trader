@@ -1030,6 +1030,15 @@ export async function reviewPaperCandidate(reviewRequest) {
 
 export const getSharedOrderHalt = () => request("/api/shared-order-halt");
 export const setSharedOrderHalt = (body) => request("/api/shared-order-halt", { method: "POST", body });
+export const listPortfolioCapitalGrants = () => request("/api/portfolio-capital/list", {
+  method: "POST", timeoutMs: BROKER_REFRESH_TIMEOUT_MS,
+});
+export const previewPortfolioCapitalChange = (body) => request("/api/portfolio-capital/preview", {
+  method: "POST", body, timeoutMs: BROKER_REFRESH_TIMEOUT_MS,
+});
+export const applyPortfolioCapitalChange = (reviewId) => request("/api/portfolio-capital/apply", {
+  method: "POST", body: { reviewId }, timeoutMs: BROKER_REFRESH_TIMEOUT_MS,
+});
 export const reconcileSharedLiveOrders = () => request("/api/shared-order-reconciliation", {
   method: "POST", body: { confirm: "reconcile" }, timeoutMs: 90_000,
 });

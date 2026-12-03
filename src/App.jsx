@@ -9,6 +9,7 @@ import ReconciliationChanges from "./ReconciliationChanges.jsx";
 import { submitReconciliationReview } from "./reconciliationReviewApi.js";
 import RuntimeSharedCashExecution from "./RuntimeSharedCashExecution.jsx";
 import PortfolioManagementReads from "./PortfolioManagementReads.jsx";
+import CapitalGrantAdjustmentPanel from "./CapitalGrantAdjustmentPanel.jsx";
 import CoordinationRetirementNote from "./CoordinationRetirementNote.jsx";
 import SharedOrderHaltControls from "./SharedOrderHaltControls.jsx";
 import StartupProgress, { useStartupProgress } from "./StartupProgress.jsx";
@@ -2927,6 +2928,9 @@ function WorkspaceContent({
             <PortfolioManagementReads view={snapshot.portfolioManagement} />
           </CompactDisclosure>
         )}
+        <CompactDisclosure title="Binance 현물 자본 배정 변경">
+          <CapitalGrantAdjustmentPanel key={snapshot.config_revision} />
+        </CompactDisclosure>
       </section>,
     );
   }

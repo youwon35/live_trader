@@ -2,12 +2,14 @@
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from pathlib import Path
+import re
 from urllib.parse import parse_qsl
 
 from trading_runtime.order_coordination import CoordinationError, OrderCoordinator, currency_units
 from trading_runtime.portfolio_observation import binance_credential_hash, portfolio_account_view
 
 from .account_profiles import saved_account_profiles
+from .binance_order_authority import binance_functional_authority_open_fail_closed, binance_route_authority_serialization
 from .native_spot_quantity import decimal_value
 from .owned_deployment_capital import OwnedCapitalStore
 from .portfolio_management import BINANCE_SPOT_ORIGIN, binance_account_observation
@@ -21,22 +23,135 @@ def is_operational_binance_buy(owner_id, route, intent):
             and route in {"binance", "BINANCE_SPOT"} and normalize_side(intent.get("side")) == "BUY")
 
 
-def read_binance_spot_capital_account():
+def _exact_capital_read_request(prepared, endpoint, expected_credential_hash):
+    url, separator, query = prepared.url.partition("?")
+    try:
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True)
+    except ValueError:
+        raise CoordinationError("CAPITAL_BINANCE_SPOT_READ_UNVERIFIED") from None
+    params = dict(pairs)
+    if (prepared.provider != "binance" or prepared.method != "GET" or prepared.endpoint != endpoint
+            or not prepared.can_send or url != BINANCE_SPOT_ORIGIN + endpoint or not separator
+            or len(pairs) != 2 or set(params) != {"timestamp", "signature"}
+            or not re.fullmatch(r"[0-9]+", params["timestamp"])
+            or not re.fullmatch(r"[0-9a-f]{64}", params["signature"])
+            or binance_credential_hash(prepared.headers.get("X-MBX-APIKEY", "")) != expected_credential_hash):
+        raise CoordinationError("CAPITAL_BINANCE_SPOT_READ_UNVERIFIED")
+
+
+def read_binance_spot_capital_account(*, expected_credential_hash=None):
     """Return a private identity observation from the exact authenticated read."""
     from . import brokers
 
     request = None
+    request_started_at = None
 
     def build_account_request():
-        nonlocal request
+        nonlocal request, request_started_at
+        request_started_at = datetime.now(timezone.utc)
         request = brokers.build_binance_account_request()
+        if expected_credential_hash is not None:
+            from .live_adapters import BINANCE_ACCOUNT_ENDPOINT
+
+            _exact_capital_read_request(request, BINANCE_ACCOUNT_ENDPOINT, expected_credential_hash)
         return request
 
     account = brokers.ensure_response_ok("binance", brokers.send_binance_signed_request(build_account_request))
-    binding = binance_account_observation(account, request, observed_at=datetime.now(timezone.utc))
+    binding = binance_account_observation(account, request, observed_at=request_started_at)
     if binding is None or binding.proof is None:
         raise CoordinationError("CAPITAL_BINANCE_SPOT_UID_UNAVAILABLE")
     return account, binding
+
+
+def _read_binance_spot_open_orders(expected_credential_hash):
+    from trading_runtime.capital_review import binance_spot_open_orders_proof
+    from . import brokers
+    from .live_adapters import BINANCE_SPOT_OPEN_ORDERS_ENDPOINT, build_binance_spot_open_orders_request
+
+    request = None
+    request_started_at = None
+
+    def build_verified_request():
+        nonlocal request, request_started_at
+        request_started_at = datetime.now(timezone.utc)
+        request = build_binance_spot_open_orders_request()
+        _exact_capital_read_request(request, BINANCE_SPOT_OPEN_ORDERS_ENDPOINT, expected_credential_hash)
+        return request
+
+    try:
+        rows = brokers.ensure_response_ok("binance", brokers.send_binance_signed_request(build_verified_request))
+    except (brokers.BrokerNotReadyError, OSError):
+        return None
+    return binance_spot_open_orders_proof(
+        rows, credential_id=request.headers["X-MBX-APIKEY"], observed_at=request_started_at, live=True,
+    )
+
+
+_CAPITAL_REVIEW_FIELDS = {
+    "list": set(), "preview": {"event", "targets"}, "apply": {"reviewId"},
+}
+_CAPITAL_EVENTS = {"INCREASE", "RECALL", "CLOSE", "TRANSFER"}
+# One in-process review, protected by the Binance route lock. Retain a
+# successfully applied ID for the shared ledger's idempotent receipt lookup.
+_PENDING_CAPITAL_REVIEW = None
+
+
+def live_capital_adjustment_request(action, payload):
+    """Serve the native account panel using fresh, private signed reads."""
+    from trading_runtime.capital_review import BinanceSpotCapitalReview
+    from . import state
+
+    global _PENDING_CAPITAL_REVIEW
+    try:
+        if not isinstance(payload, dict) or action not in _CAPITAL_REVIEW_FIELDS or set(payload) != _CAPITAL_REVIEW_FIELDS[action]:
+            raise CoordinationError("CAPITAL_EXACT_REQUEST_REQUIRED")
+        if action == "preview" and (
+            not isinstance(payload["event"], str) or payload["event"] not in _CAPITAL_EVENTS
+            or not isinstance(payload["targets"], list) or len(payload["targets"]) != (2 if payload["event"] == "TRANSFER" else 1)
+            or any(not isinstance(row, dict) or set(row) != {"grantId", "activeQuote"}
+                   or not all(isinstance(value, str) for value in row.values()) for row in payload["targets"])
+        ):
+            raise CoordinationError("CAPITAL_EXACT_REQUEST_REQUIRED")
+        if action == "apply" and (not isinstance(payload["reviewId"], str) or not re.fullmatch(r"[0-9a-f]{32}", payload["reviewId"])):
+            raise CoordinationError("CAPITAL_EXACT_REQUEST_REQUIRED")
+
+        with binance_route_authority_serialization():
+            settings = runtime_settings()
+            config_revision = state.STATE.get("config_revision")
+            if not settings["BINANCE_API_KEY"] or not settings["BINANCE_API_SECRET"]:
+                raise CoordinationError("CAPITAL_BINANCE_SPOT_CREDENTIALS_REQUIRED")
+            if settings["BINANCE_BASE_URL"].rstrip("/") not in {"", BINANCE_SPOT_ORIGIN}:
+                raise CoordinationError("CAPITAL_BINANCE_SPOT_READ_UNVERIFIED")
+            credential_hash = binance_credential_hash(settings["BINANCE_API_KEY"])
+            expected_review = (payload.get("reviewId"), config_revision, credential_hash)
+            if action == "apply" and _PENDING_CAPITAL_REVIEW != expected_review:
+                raise CoordinationError("CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED")
+
+        _, observation = read_binance_spot_capital_account(expected_credential_hash=credential_hash)
+        open_orders = (_read_binance_spot_open_orders(credential_hash)
+                       if action == "apply" or (action == "preview" and payload["event"] != "INCREASE") else None)
+
+        with binance_route_authority_serialization():
+            if (observation.credential_hash != credential_hash or settings != runtime_settings()
+                    or config_revision != state.STATE.get("config_revision")):
+                raise CoordinationError("CAPITAL_BINDING_CREDENTIAL_CHANGED")
+            if action == "apply" and _PENDING_CAPITAL_REVIEW != expected_review:
+                raise CoordinationError("CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED")
+            if action != "list" and binance_functional_authority_open_fail_closed():
+                raise CoordinationError("CAPITAL_BINANCE_FUNCTIONAL_AUTHORITY_OPEN")
+            service = BinanceSpotCapitalReview(OrderCoordinator(), app_id="live_trader")
+            if action == "list":
+                result = service.list_grants(observation)
+            elif action == "preview":
+                result = service.preview(observation, event=payload["event"], targets=payload["targets"], open_orders=open_orders)
+                _PENDING_CAPITAL_REVIEW = (result["reviewId"], config_revision, credential_hash)
+            else:
+                result = service.apply(observation, review_id=payload["reviewId"], open_orders=open_orders)
+        return {"ok": True, **result, "orderAuthorityGranted": False}
+    except CoordinationError as exc:
+        return {"ok": False, "reasonCode": exc.code, "orderAuthorityGranted": False}
+    except (OSError, RuntimeError, ValueError):
+        return {"ok": False, "reasonCode": "CAPITAL_BINANCE_SPOT_REVIEW_UNAVAILABLE", "orderAuthorityGranted": False}
 
 
 def spot_order_capital_wire(prepared):

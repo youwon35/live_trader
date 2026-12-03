@@ -86,6 +86,9 @@ _FUNCTIONAL_STATUS_PATHS = frozenset(
         "/api/binance-spot-functional/status",
     }
 )
+_PORTFOLIO_CAPITAL_PATHS = frozenset(
+    f"/api/portfolio-capital/{action}" for action in ("list", "preview", "apply")
+)
 _FUNCTIONAL_MUTATION_PATHS = frozenset(
     {
         "/api/shared-order-halt", "/api/shared-order-reconciliation",
@@ -117,7 +120,7 @@ _FUNCTIONAL_MUTATION_PATHS = frozenset(
         "/api/binance-spot-functional/recover",
         "/api/crypto-first-live/reprepare",
     }
-)
+) | _PORTFOLIO_CAPITAL_PATHS
 _FUNCTIONAL_BOOTSTRAP_PATH = "/__lt_native_bootstrap"
 
 
@@ -474,6 +477,9 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
         if parsed.path == _FUNCTIONAL_BOOTSTRAP_PATH:
             self._handle_native_bootstrap(parsed)
             return
+        if parsed.path in _PORTFOLIO_CAPITAL_PATHS:
+            self.send_json({"ok": False, "reasonCode": "CAPITAL_NATIVE_POST_REQUIRED"}, status=405)
+            return
         if parsed.path in _FUNCTIONAL_STATUS_PATHS and not self._authorize_functional_http(
             require_origin=False
         ):
@@ -704,6 +710,14 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/strategy-live-promotion":
             self.send_json({"ok": False, "reason": "legacy-live-promotion-retired"}, status=410)
+            return
+        if parsed.path in _PORTFOLIO_CAPITAL_PATHS:
+            if self.path != parsed.path or not isinstance(payload, dict):
+                self.send_json({"ok": False, "reasonCode": "CAPITAL_EXACT_REQUEST_REQUIRED"})
+                return
+            from .portfolio_capital import live_capital_adjustment_request
+
+            self.send_json(live_capital_adjustment_request(parsed.path.rsplit("/", 1)[1], payload))
             return
         if shared_control:
             self._shared_order_control(parsed, payload=payload)

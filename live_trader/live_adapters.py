@@ -150,6 +150,7 @@ BINANCE_BASE_URL = "https://api.binance.com"
 BINANCE_ORDER_ENDPOINT = "/api/v3/order"
 BINANCE_TEST_ORDER_ENDPOINT = "/api/v3/order/test"
 BINANCE_ACCOUNT_ENDPOINT = "/api/v3/account"
+BINANCE_SPOT_OPEN_ORDERS_ENDPOINT = "/api/v3/openOrders"
 BINANCE_TIME_ENDPOINT = "/api/v3/time"
 BINANCE_EXCHANGE_INFO_ENDPOINT = "/api/v3/exchangeInfo"
 BINANCE_FUTURES_BASE_URL = "https://fapi.binance.com"
@@ -1214,7 +1215,7 @@ def build_kis_cancel_order_request(order: dict[str, object], *, access_token: st
     )
 
 
-def build_binance_account_request() -> PreparedRequest:
+def _build_binance_spot_signed_get(endpoint: str) -> PreparedRequest:
     blocked = missing_env("BINANCE_API_KEY", "BINANCE_API_SECRET")
     api_key = env_value("BINANCE_API_KEY")
     api_secret = env_value("BINANCE_API_SECRET")
@@ -1224,14 +1225,23 @@ def build_binance_account_request() -> PreparedRequest:
     return PreparedRequest(
         provider="binance",
         method="GET",
-        url=f"{base_url.rstrip('/')}{BINANCE_ACCOUNT_ENDPOINT}?{signed_query}",
-        endpoint=BINANCE_ACCOUNT_ENDPOINT,
+        url=f"{base_url.rstrip('/')}{endpoint}?{signed_query}",
+        endpoint=endpoint,
         headers={"X-MBX-APIKEY": api_key},
         safe_headers={"X-MBX-APIKEY_configured": bool(api_key)},
         body=None,
         query={**query, "signature": "***" if api_secret else ""},
         blocked_reasons=blocked,
     )
+
+
+def build_binance_account_request() -> PreparedRequest:
+    return _build_binance_spot_signed_get(BINANCE_ACCOUNT_ENDPOINT)
+
+
+def build_binance_spot_open_orders_request() -> PreparedRequest:
+    """Sign a read of all regular Spot open orders, with no symbol filter."""
+    return _build_binance_spot_signed_get(BINANCE_SPOT_OPEN_ORDERS_ENDPOINT)
 
 
 def _build_binance_futures_signed_request(

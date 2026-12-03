@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from trading_runtime.order_coordination import OrderCoordinator
+from trading_runtime.portfolio_observation import approve_binance_spot_capital, binance_spot_binding
+
+from live_trader import brokers, state
+from live_trader.live_adapters import build_binance_spot_open_orders_request
+from live_trader.portfolio_capital import live_capital_adjustment_request
+from live_trader.portfolio_management import BINANCE_SPOT_BINDING_SLOT
+from live_trader.server import LiveTraderHandler
+
+
+class LiveCapitalReviewTests(TestCase):
+    def setUp(self):
+        temporary = self.enterContext(TemporaryDirectory())
+        path = Path(temporary) / "isolated-coordinator.sqlite3"
+        self.coordinator = OrderCoordinator(path)
+        self.account = {"uid": 246813579, "accountType": "SPOT", "balances": [
+            {"asset": "USDT", "free": "100", "locked": "0"},
+        ]}
+        self.orders = []
+        self.requests = []
+        self.key = "isolated-binance-api-key"
+        self.enterContext(patch.dict(os.environ, {
+            "BINANCE_API_KEY": self.key, "BINANCE_API_SECRET": "isolated-binance-secret", "BINANCE_BASE_URL": "",
+        }))
+        self.enterContext(patch("live_trader.portfolio_capital.OrderCoordinator", return_value=self.coordinator))
+        self.enterContext(patch("live_trader.portfolio_capital._PENDING_CAPITAL_REVIEW", None))
+        self.functional_open = self.enterContext(patch(
+            "live_trader.portfolio_capital.binance_functional_authority_open_fail_closed", return_value=False,
+        ))
+        self.enterContext(patch.object(brokers, "send_prepared_request", side_effect=self.fake_transport))
+        observed = binance_spot_binding(self.account, credential_id=self.key, binding_slot=BINANCE_SPOT_BINDING_SLOT,
+                                        observed_at=datetime.now(timezone.utc), live=True)
+        self.grant = approve_binance_spot_capital(observed, self.coordinator, owner_id="live-runtime:isolated-session",
+            mandate_id="live-deployment:isolated-deployment", approved_quote="60")
+
+    def fake_transport(self, prepared):
+        url = urlsplit(prepared.url)
+        self.assertEqual("GET", prepared.method)
+        self.assertEqual("api.binance.com", url.netloc)
+        self.assertEqual(self.key, prepared.headers["X-MBX-APIKEY"])
+        self.assertEqual({"timestamp", "signature"}, set(parse_qs(url.query)))
+        self.requests.append(prepared.endpoint)
+        if prepared.endpoint == "/api/v3/account":
+            return {"ok": True, "json": self.account}
+        if prepared.endpoint == "/api/v3/openOrders":
+            return {"ok": True, "json": self.orders}
+        self.fail(f"Unexpected fake transport request: {prepared.endpoint}")
+
+    def preview(self, event, quote):
+        return live_capital_adjustment_request("preview", {"event": event, "targets": [
+            {"grantId": self.grant["grantId"], "activeQuote": quote},
+        ]})
+
+    def test_list_preview_apply_and_journal_replay_use_canonical_read_only_requests(self):
+        listing = live_capital_adjustment_request("list", {})
+        self.assertTrue(listing["ok"], listing)
+        self.assertEqual(["/api/v3/account"], self.requests)
+        self.assertEqual("60.00000000", listing["grants"][0]["activeQuote"])
+        self.assertEqual("60.00000000", listing["grants"][0]["operatingMaxQuote"])
+        preview = self.preview("INCREASE", "75")
+        self.assertTrue(preview["ok"], preview)
+        self.assertEqual(["/api/v3/account"] * 2, self.requests)
+        self.assertEqual("60.00000000", live_capital_adjustment_request("list", {})["grants"][0]["activeQuote"])
+        changed = live_capital_adjustment_request("apply", {"reviewId": preview["reviewId"]})
+        self.assertTrue(changed["applied"], changed)
+        repeated = live_capital_adjustment_request("apply", {"reviewId": preview["reviewId"]})
+        self.assertTrue(repeated["replayed"], repeated)
+        self.assertFalse(changed["orderAuthorityGranted"])
+        self.assertEqual(["/api/v3/account", "/api/v3/openOrders"] * 2, self.requests[-4:])
+        current = live_capital_adjustment_request("list", {})["grants"][0]
+        self.assertEqual(("60.00000000", "75.00000000", "60.00000000", 2), tuple(current[field] for field in (
+            "initialQuote", "activeQuote", "operatingMaxQuote", "revision",
+        )))
+
+    def test_recall_checks_full_open_orders_and_rejects_symbol_filtered_proof(self):
+        self.orders = [{"symbol": "ETHUSDT", "orderId": 123}]
+        self.assertEqual(self.preview("RECALL", "50")["reasonCode"], "CAPITAL_REVIEW_OPEN_ORDERS_UNVERIFIED")
+        self.orders = []
+
+        def filtered_request():
+            original = build_binance_spot_open_orders_request()
+            return replace(original, url=original.url + "&symbol=BTCUSDT")
+
+        with patch("live_trader.live_adapters.build_binance_spot_open_orders_request", side_effect=filtered_request):
+            self.assertEqual(self.preview("RECALL", "50")["reasonCode"], "CAPITAL_BINANCE_SPOT_READ_UNVERIFIED")
+        self.assertEqual(["/api/v3/account", "/api/v3/openOrders", "/api/v3/account"], self.requests)
+        preview = self.preview("RECALL", "50")
+        self.assertTrue(preview["ok"], preview)
+        self.orders = [{"symbol": "ETHUSDT", "orderId": 456}]
+        result = live_capital_adjustment_request("apply", {"reviewId": preview["reviewId"]})
+        self.assertEqual(result["reasonCode"], "CAPITAL_REVIEW_OPEN_ORDERS_UNVERIFIED")
+        self.assertEqual("60.00000000", live_capital_adjustment_request("list", {})["grants"][0]["activeQuote"])
+        self.orders = []
+        accepted = live_capital_adjustment_request("apply", {"reviewId": preview["reviewId"]})
+        self.assertTrue(accepted["applied"], accepted)
+        self.assertEqual("50.00000000", live_capital_adjustment_request("list", {})["grants"][0]["activeQuote"])
+
+    def test_custom_origin_invalid_input_and_credential_rotation_never_apply(self):
+        invalid = live_capital_adjustment_request("apply", {"reviewId": "ignored", "order": True})
+        self.assertEqual("CAPITAL_EXACT_REQUEST_REQUIRED", invalid["reasonCode"])
+        with patch.dict(os.environ, {"BINANCE_BASE_URL": "https://synthetic.example"}):
+            alternate = live_capital_adjustment_request("list", {})
+        self.assertEqual("CAPITAL_BINANCE_SPOT_READ_UNVERIFIED", alternate["reasonCode"])
+        self.assertEqual([], self.requests)
+
+        def rotated_account(prepared):
+            response = self.fake_transport(prepared)
+            os.environ["BINANCE_API_KEY"] = "rotated-key"
+            return response
+
+        with patch.object(brokers, "send_prepared_request", side_effect=rotated_account):
+            raced = self.preview("INCREASE", "75")
+        self.assertEqual("CAPITAL_BINDING_CREDENTIAL_CHANGED", raced["reasonCode"])
+        self.assertEqual(["/api/v3/account"], self.requests)
+
+    def test_settings_revision_change_and_functional_authority_block_commit(self):
+        def settings_changed(prepared):
+            response = self.fake_transport(prepared)
+            state.STATE["config_revision"] += 1
+            return response
+
+        with patch.dict(state.STATE, {"config_revision": 42}), patch.object(
+            brokers, "send_prepared_request", side_effect=settings_changed,
+        ):
+            self.assertEqual(self.preview("INCREASE", "75")["reasonCode"], "CAPITAL_BINDING_CREDENTIAL_CHANGED")
+        prepared = self.preview("INCREASE", "75")
+        self.assertTrue(prepared["ok"], prepared)
+        requests_before = list(self.requests)
+        with patch.dict(state.STATE, {"config_revision": state.STATE["config_revision"] + 1}):
+            blocked = live_capital_adjustment_request("apply", {"reviewId": prepared["reviewId"]})
+        self.assertEqual(blocked["reasonCode"], "CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED")
+        self.assertEqual(requests_before, self.requests)
+        self.functional_open.return_value = True
+        blocked = live_capital_adjustment_request("apply", {"reviewId": prepared["reviewId"]})
+        self.assertEqual(blocked["reasonCode"], "CAPITAL_BINANCE_FUNCTIONAL_AUTHORITY_OPEN")
+        self.assertEqual("60.00000000", live_capital_adjustment_request("list", {})["grants"][0]["activeQuote"])
+
+
+class LiveCapitalNativeRouteTests(TestCase):
+    def handler(self, path, *, authorized=True):
+        handler = object.__new__(LiveTraderHandler)
+        handler.path = path
+        handler._authorize_functional_http = Mock(return_value=authorized)
+        handler.read_json = Mock(return_value={})
+        handler.send_json = Mock()
+        return handler
+
+    def test_all_native_mutation_route_paths_require_origin_before_dispatch(self):
+        with patch("live_trader.portfolio_capital.live_capital_adjustment_request") as action:
+            for name in ("list", "preview", "apply"):
+                rejected = self.handler(f"/api/portfolio-capital/{name}", authorized=False)
+                rejected.do_POST()
+                rejected._authorize_functional_http.assert_called_once_with(require_origin=True)
+                rejected.read_json.assert_not_called()
+                read_only = self.handler(f"/api/portfolio-capital/{name}")
+                read_only.do_GET()
+                read_only.send_json.assert_called_once_with({"ok": False, "reasonCode": "CAPITAL_NATIVE_POST_REQUIRED"}, status=405)
+            action.assert_not_called()
+
+    def test_native_exact_post_calls_single_account_request(self):
+        path = "/api/portfolio-capital/list"
+        with patch("live_trader.portfolio_capital.live_capital_adjustment_request", return_value={"ok": True}) as action:
+            wrong = self.handler(path + "?unexpected=true")
+            wrong.do_POST()
+            wrong.send_json.assert_called_once_with({"ok": False, "reasonCode": "CAPITAL_EXACT_REQUEST_REQUIRED"})
+            action.assert_not_called()
+            valid = self.handler(path)
+            valid.do_POST()
+            action.assert_called_once_with("list", {})
+            valid.send_json.assert_called_once_with({"ok": True})

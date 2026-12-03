@@ -1067,6 +1067,54 @@ button {
   grid-column: auto;
 }
 
+.capital-adjustment-panel,
+.capital-adjustment-review,
+.capital-adjustment-fields,
+.capital-adjustment-fields > label {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.capital-adjustment-panel > p {
+  margin: 0;
+}
+
+.capital-adjustment-grants {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-inline-start: 1.25em;
+  overflow-wrap: anywhere;
+}
+
+.capital-adjustment-grants span {
+  display: block;
+  color: var(--muted);
+}
+
+.capital-adjustment-fields {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+}
+
+.capital-adjustment-fields legend {
+  padding: 0 0 6px;
+}
+
+.capital-adjustment-fields :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}
+
+.capital-adjustment-fields > button,
+.capital-adjustment-review > button {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+
 .runtime-deployment-binding span,
 .runtime-deployment-binding small {
   min-width: 0;
