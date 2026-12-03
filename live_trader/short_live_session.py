@@ -26,6 +26,7 @@ from trading_runtime.continuous_runtime import (
 )
 from trading_runtime.portfolio_runtime import BuiltinBarSignalEvaluator, required_warmup_bars
 
+from .contracts import strategy_revalidation_status
 from .short_live_contract import (
     CONFIRMATION_TEXT, PURPOSE, ROUTES, ShortLiveContractError, build_contract,
     canonical_hash, finite, leg_manifest, utc, utc_text, verify_contract,
@@ -118,6 +119,23 @@ class ShortLiveTestService:
 
     def _now(self) -> datetime:
         return utc(self.clock())
+
+    def _duration_expired(self, session: Mapping[str, Any]) -> bool:
+        return (self._now() >= datetime.fromisoformat(session["endsAt"].replace("Z", "+00:00"))
+                or self.monotonic() - session["startedMonotonic"] >= session["contract"]["durationSeconds"])
+
+    def _entry_plan_expired(self, instance_id: str, now: datetime) -> bool:
+        artifact = self._specs[instance_id].get("artifact") or {}
+        return strategy_revalidation_status(artifact, now=now)["expired"]
+
+    def _entry_authority_failure(self, session, reservation) -> str:
+        if self._duration_expired(session):
+            return "DURATION_EXPIRED"
+        observed_at = self._now()
+        if any(self._entry_plan_expired(instance, observed_at)
+               for instance, share in reservation["allocationWeights"].items() if share > 0):
+            return "ENTRY_PLAN_EXPIRED"
+        return ""
 
     def _previous_sessions(self) -> list[str]:
         if not self.store_root.exists():
@@ -462,6 +480,8 @@ class ShortLiveTestService:
                                 if leg["brokerGroup"] == "BINANCE" and readiness[leg["route"]]}
             # The unified budget belongs to one configured Binance owner; an
             # adapter must not silently substitute a different account.
+            if self._now() >= datetime.fromisoformat(self._prepared["expiresAt"].replace("Z", "+00:00")):
+                blockers.append("PREPARATION_EXPIRED")
             if len(binance_accounts) > 1:
                 blockers.append("BINANCE_SHARED_BUDGET_ACCOUNT_MISMATCH")
             if blockers:
@@ -688,8 +708,7 @@ class ShortLiveTestService:
                 self._stop_once("UI_OWNER_EXITED")
                 return self.snapshot(include_catalog=False)
             contract = self._session["contract"]
-            if (self._now() >= datetime.fromisoformat(self._session["endsAt"].replace("Z", "+00:00"))
-                    or self.monotonic() - self._session["startedMonotonic"] >= contract["durationSeconds"]):
+            if self._duration_expired(self._session):
                 self._stop_once("DURATION_EXPIRED")
                 return self.snapshot(include_catalog=False)
             try:
@@ -733,8 +752,7 @@ class ShortLiveTestService:
                 blockers = self._guard(self._session["contract"])
                 if blockers:
                     raise ShortLiveContractError(",".join(blockers))
-                if (self._now() >= datetime.fromisoformat(self._session["endsAt"].replace("Z", "+00:00"))
-                        or self.monotonic() - self._session["startedMonotonic"] >= self._session["contract"]["durationSeconds"]):
+                if self._duration_expired(self._session):
                     self._stop_once("DURATION_EXPIRED")
                 elif self._reconcile():
                     self._step_locked(route, bar)
@@ -838,6 +856,9 @@ class ShortLiveTestService:
         # A cached UI/account polling snapshot cannot authorize a mutation.
         if not self._reconcile():
             raise ShortLiveContractError("FRESH_PREORDER_RECONCILIATION_REQUIRED")
+        if self._duration_expired(session):
+            self._stop_once("DURATION_EXPIRED")
+            return
         contract = session["contract"]
         leg = leg_manifest(contract, route)
         members = [s for s in contract["specs"] if s["route"] == route and s["symbol"] == symbol]
@@ -860,6 +881,7 @@ class ShortLiveTestService:
         if abs(native_signed_quantity-ledger_signed_quantity) > max(1e-10, native_quantity*1e-8):
             raise ShortLiveContractError("EXACT_SYMBOL_SLEEVE_OWNERSHIP_RECONCILIATION_REQUIRED")
         entry_weights, exit_units = {}, {}
+        observed_at = self._now()
         for member in members:
             key = member["strategyInstanceId"]
             if key not in changed:
@@ -869,7 +891,10 @@ class ShortLiveTestService:
             if sleeve["targetWeight"] == 0 and held > 1e-10:
                 exit_units[key] = held
             elif sleeve["targetWeight"] > 0 and held <= 1e-10:
-                entry_weights[key] = sleeve["targetWeight"] / all_weight
+                if self._entry_plan_expired(key, observed_at):
+                    self._event("ENTRY_PLAN_EXPIRED", strategyInstanceId=key, route=route, symbol=symbol)
+                else:
+                    entry_weights[key] = sleeve["targetWeight"] / all_weight
         if session["newEntriesBlocked"]:
             entry_weights = {}
         if entry_weights and exit_units:
@@ -914,6 +939,13 @@ class ShortLiveTestService:
         if reducing:
             proposal["closeQuantity"] = close_quantity
         sized = self._brokers[route].size_order(deepcopy(proposal))
+        if self._duration_expired(session):
+            self._stop_once("DURATION_EXPIRED")
+            return
+        observed_at = self._now()
+        if not reducing and any(self._entry_plan_expired(key, observed_at) for key in entry_weights):
+            self._event("ENTRY_PLAN_EXPIRED", route=route, symbol=symbol)
+            return
         if not isinstance(sized, Mapping) or sized.get("ready") is not True:
             error = ShortLiveContractError("NATIVE_ORDER_SIZE_BLOCKED:" + ",".join(sized.get("blockers", []) if isinstance(sized, Mapping) else []))
             error.readDiagnostics = sanitize_read_diagnostics(sized.get("readDiagnostics") if isinstance(sized, Mapping) else None)
@@ -960,6 +992,11 @@ class ShortLiveTestService:
             reply = {"status": "UNKNOWN", "reason": type(exc).__name__,
                      "readDiagnostics": sanitize_read_diagnostics(getattr(exc, "readDiagnostics", None))}
         self._handle_order_observation(client_id, reply)
+        if session["status"] not in {"RUNNING", "PENDING_FILL"}:
+            return
+        if self._duration_expired(session):
+            self._stop_once("DURATION_EXPIRED")
+            return
         if not self._reconcile():
             self._stop_once("POST_ORDER_RECONCILIATION_BLOCKED")
 
@@ -1042,6 +1079,18 @@ class ShortLiveTestService:
         order = record["order"]
         route = order["route"]
         status = reply.get("status") if isinstance(reply, Mapping) else "UNKNOWN"
+        if (isinstance(reply, Mapping) and status == "REJECTED" and reply.get("knownNotSent") is True
+                and reply.get("clientOrderId") == client_id and not reply.get("brokerOrderId")
+                and not record["brokerOrderId"] and not record["appliedFilledQuantity"]):
+            record["status"] = "REJECTED"
+            self._event("ORDER_BLOCKED_BEFORE_SUBMIT", clientOrderId=client_id, status="REJECTED")
+            authority_failure = "" if order.get("riskReducing") is True else self._entry_authority_failure(session, record)
+            if authority_failure == "DURATION_EXPIRED":
+                self._stop_once(authority_failure)
+            elif authority_failure != "ENTRY_PLAN_EXPIRED":
+                self._failure("ORDER_BLOCKED_BEFORE_SUBMIT", read_diagnostics=reply.get("readDiagnostics"))
+                self._stop_once("ORDER_BLOCKED_BEFORE_SUBMIT")
+            return
         if status not in {"FILLED", "PARTIAL", "REJECTED", "ACCEPTED", "CANCELED"}:
             status = "UNKNOWN"
         if isinstance(reply, Mapping) and status != "UNKNOWN":
@@ -1096,6 +1145,8 @@ class ShortLiveTestService:
                 record["appliedBaseCommissionQuantity"] = commission
                 self._event("ACTUAL_BASE_ASSET_COMMISSION", clientOrderId=client_id,
                             cumulativeQuantity=commission, incrementalQuantity=increase)
+        if session["status"] not in {"RUNNING", "PENDING_FILL"}:
+            return
         if status in {"ACCEPTED", "PARTIAL"} and session["firstFailure"] is None:
             session["status"] = "PENDING_FILL"
             session["newEntriesBlocked"] = True
@@ -1302,6 +1353,7 @@ class ShortLiveTestService:
                 entry = parent.get("order", {})
                 return bool(session["status"] == "RUNNING" and self._owner() and not session["newEntriesBlocked"]
                     and parent.get("status") == "SUBMITTING" and entry.get("riskReducing") is False
+                    and not self._entry_authority_failure(session, parent)
                     and entry.get("side") in {"BUY", "SELL"}
                     and order.get("side") == ("SELL" if entry["side"] == "BUY" else "BUY")
                     and all(entry.get(field) == order.get(field) for field in
@@ -1333,7 +1385,8 @@ class ShortLiveTestService:
             if record.get("cleanup") is True:
                 return session["status"] == "STOPPING" and order.get("riskReducing") is True
             return self._owner() and session["status"] == "RUNNING" and (
-                order.get("riskReducing") is True or session["newEntriesBlocked"] is False)
+                order.get("riskReducing") is True or (
+                    session["newEntriesBlocked"] is False and not self._entry_authority_failure(session, record)))
 
     def reserve_protection(self, order):
         """Durable single-use stop authority; only a reserved entry may arm it."""
@@ -1357,6 +1410,7 @@ class ShortLiveTestService:
                 entry = parent.get("order", {})
                 if (session["status"] != "RUNNING" or session["newEntriesBlocked"] or not self._owner()
                         or parent.get("status") != "SUBMITTING" or entry.get("riskReducing") is not False
+                        or self._entry_authority_failure(session, parent)
                         or entry.get("side") not in {"BUY", "SELL"}
                         or any(entry.get(field) != order.get(field) for field in
                                ("sessionId", "manifestHash", "route", "accountId", "symbol", "positionDirection", "positionMode"))

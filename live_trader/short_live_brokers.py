@@ -16,7 +16,7 @@ import json
 import re
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import Any
 from trading_runtime.futures_accounting import margin_budget
 from .short_live_futures import FuturesProtectionError, FuturesProtectionManager, policy as futures_policy
@@ -132,18 +132,22 @@ class OfficialBrokerTransport:
         return real_orders_enabled() is True
 
     def submit(self, route: str, intent: dict[str, Any]) -> dict[str, Any]:
-        from .brokers import InstrumentOrderNotSent, PortfolioRiskOrderNotSent
+        from .brokers import InstrumentOrderNotSent, OrderAuthorityNotSent, PortfolioRiskOrderNotSent
 
         if not self.enabled():
             raise ShortLiveBrokerBlocked("REAL_ORDERS_DISABLED")
         try:
             return self.router.place_order(intent)
-        except (InstrumentOrderNotSent, PortfolioRiskOrderNotSent) as exc:
+        except (InstrumentOrderNotSent, OrderAuthorityNotSent, PortfolioRiskOrderNotSent) as exc:
             raise ShortLiveInstrumentOrderNotSent(str(exc)) from exc
 
     def submit_authorized(self, route, intent, order, guard):
-        from .short_live_order_authority import short_live_dispatch
-        with short_live_dispatch(order, intent, guard):
+        from .short_live_order_authority import ShortLiveAuthorityError, short_live_dispatch
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(short_live_dispatch(order, intent, guard))
+            except ShortLiveAuthorityError as exc:
+                raise ShortLiveInstrumentOrderNotSent(str(exc)) from exc
             return self.submit(route, intent)
 
     def preflight_reviewed_futures(self, route, intent):
@@ -1065,7 +1069,7 @@ class ShortLiveBrokerAdapter:
                 if client_id in self._claims:
                     return deepcopy(self._claims[client_id])
                 if self.authority_guard(order) is not True or self.transport.enabled() is not True:
-                    raise ShortLiveBrokerBlocked("FRESH_MANUAL_AUTHORITY_REQUIRED")
+                    raise ShortLiveInstrumentOrderNotSent("FRESH_MANUAL_AUTHORITY_REQUIRED")
                 self._fresh(order.get("observedAt"), 10)
                 self._fresh(order.get("fxObservedAt"), 15)
                 reserved_notional = order.get("estimatedNotionalKrw", order.get("notionalKrw"))
@@ -1095,6 +1099,8 @@ class ShortLiveBrokerAdapter:
                 preflight = getattr(self.transport, "preflight_reviewed_futures", None)
                 if callable(preflight) and self.route == "BINANCE_USDM_FUTURES" and not reducing:
                     # Prove the entry before provisioning a new protective order.
+                    if self.authority_guard(order) is not True:
+                        raise ShortLiveInstrumentOrderNotSent("SHORT_LIVE_ORDER_AUTHORITY_CHANGED")
                     preflight(self.route, native)
                 if self.route == "BINANCE_USDM_FUTURES" and not reducing:
                     # A completed round trip must retire its close-all stop
@@ -1108,6 +1114,8 @@ class ShortLiveBrokerAdapter:
                     with self._coordination_context(coordination_funds):
                         self._protection.ensure({**dict(order), "positionMode": checked["positionMode"]},
                             self._market(order["symbol"]), self._futures_policy)
+                if self.authority_guard(order) is not True:
+                    raise ShortLiveInstrumentOrderNotSent("SHORT_LIVE_ORDER_AUTHORITY_CHANGED")
                 self.budget.reserve(self.exchange, client_id, reserve, Decimal(0))
                 claim = {"status": "UNKNOWN", "clientOrderId": client_id, "symbol": order["symbol"],
                          "quantity": str(order["quantity"]), "side": order["side"], "brokerOrderId": ""}
@@ -1170,7 +1178,10 @@ class ShortLiveBrokerAdapter:
                     if diagnostics and not self._claims[client_id].get("readDiagnostics"):
                         self._claims[client_id]["readDiagnostics"] = diagnostics
                     return deepcopy(self._claims[client_id])
-            return {"status": "REJECTED", "blockers": [str(exc) if isinstance(exc, (ShortLiveBrokerBlocked, FuturesProtectionError)) else "ORDER_DISPATCH_BLOCKED"],
+            # The broker order callback always has a claim first. A failed
+            # protective submit may still need reconciliation under its own ID.
+            return {"status": "REJECTED", "knownNotSent": True,
+                    "blockers": [str(exc) if isinstance(exc, (ShortLiveBrokerBlocked, FuturesProtectionError)) else "ORDER_DISPATCH_BLOCKED"],
                     "clientOrderId": client_id, "readDiagnostics": diagnostics}
 
     def _read_claim_truth(self, claim):

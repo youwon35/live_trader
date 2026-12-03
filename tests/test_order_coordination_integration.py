@@ -77,6 +77,27 @@ class LiveCoordinationTests(unittest.TestCase):
         self.assertFalse(receipt["reconciled"])
         self.assertEqual(1010000000, receipt["reservationUnits"])
 
+    def test_final_authority_rechecks_after_preflight_and_cancels_unsent_reservation(self):
+        sender = Mock()
+        checked = []
+
+        def instrument_check():
+            checked.append("instrument")
+
+        def authority_check():
+            checked.append("authority")
+            raise CoordinationError("ENTRY_APPROVAL_EXPIRED")
+
+        with self.assertRaisesRegex(CoordinationError, "ENTRY_APPROVAL_EXPIRED"):
+            self.live.dispatch(owner_id="live-short:1", route="binance", intent=self.intent,
+                submit=sender, budget_evidence=self.funds(),
+                instrument_check=instrument_check, authority_check=authority_check)
+        self.assertEqual(["instrument", "authority"], checked)
+        sender.assert_not_called()
+        receipt = self.c.find_intent(owner_id="live-short:1", intent_key="stable-order-id")
+        self.assertEqual("CANCELLED_BEFORE_SUBMIT", receipt["state"])
+        self.assertTrue(receipt["reconciled"])
+
     def test_reducing_protection_needs_owned_scope_but_no_new_capital(self):
         protection = {"symbol": "SOLUSDT", "client_algo_id": "owned-stop", "close_position": True}
         reader = Mock(side_effect=AssertionError("no balance read for protection"))

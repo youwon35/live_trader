@@ -163,7 +163,8 @@ class LiveOrderCoordination:
 
     def dispatch(self, *, owner_id, route, intent, submit, budget_evidence=None,
                  funds_reader=None, reducing_only=False, capital_wire_credential_hash=None,
-                 instrument_check=None, portfolio_risk_reader=None, portfolio_check=None):
+                 instrument_check=None, portfolio_risk_reader=None, portfolio_check=None,
+                 authority_check=None):
         from .portfolio_capital import is_operational_binance_buy, record_binance_dispatch_binding
         from trading_runtime.portfolio_observation import BinanceSpotBinding
 
@@ -228,6 +229,12 @@ class LiveOrderCoordination:
         except (CoordinationError, OSError, sqlite3.Error):
             self._cancel_new_reservation(receipt, owner_id)
             raise
+        from .short_live_order_authority import (
+            ShortLiveAuthorityError, recheck_short_live_dispatch, short_live_dispatch_present,
+        )
+
+        short_dispatch = short_live_dispatch_present()
+
         @contextmanager
         def order_admission(blocked):
             from trading_runtime.instrument_eligibility import InstrumentEligibilityError
@@ -238,15 +245,23 @@ class LiveOrderCoordination:
                     portfolio_check()
                 if instrument_check is not None:
                     instrument_check()
+                if authority_check is not None:
+                    authority_check()
+                if short_dispatch:
+                    recheck_short_live_dispatch()
             except (InstrumentEligibilityError, PortfolioRiskError) as exc:
                 raise blocked(exc.code) from exc
+            except ShortLiveAuthorityError as exc:
+                raise blocked(str(exc)) from exc
             yield
 
         try:
             response = self.coordinator.dispatch_submission(
                 intent_id=receipt["intentId"], owner_id=owner_id, submit=submit,
                 classify_result=self._result,
-                **({"admission": order_admission} if instrument_check is not None or portfolio_check is not None else {}),
+                **({"admission": order_admission} if short_dispatch or any(
+                    check is not None for check in (instrument_check, portfolio_check, authority_check)
+                ) else {}),
             )
         except SubmissionBlocked:
             self._cancel_new_reservation(receipt, owner_id)

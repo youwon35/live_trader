@@ -306,6 +306,13 @@ def check_short_live_authority(exchange, *, operation=None):
     return True
 
 
+def recheck_short_live_dispatch():
+    """Recheck the active service reservation before durable broker admission."""
+    context = getattr(_LOCAL, "dispatch", None)
+    if context is not None:
+        check_short_live_authority(context["exchange"])
+
+
 def _reset_for_tests():
     with _LOCK:
         _ACTIVE.clear()

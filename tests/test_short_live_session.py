@@ -471,6 +471,74 @@ class ShortLiveSessionTests(unittest.TestCase):
                 self.owner = True
                 self.mono = 10
 
+    def test_expiry_during_native_sizing_does_not_reserve_or_send_entry(self):
+        spec = runtime_spec()
+        service, brokers, _ = self.service([spec])
+        self.start(service)
+        broker = brokers["BINANCE_SPOT"]
+        size_order = broker.size_order
+
+        def slow_size(order):
+            sized = size_order(order)
+            self.mono += 6 * 3600
+            return sized
+
+        broker.size_order = slow_size
+        self.first_buy(service, spec)
+        runtime = service.tick()["runtime"]
+        self.assertEqual("DURATION_EXPIRED", runtime["stopReason"])
+        self.assertTrue(runtime["terminalVerified"])
+        self.assertEqual(0, runtime["orderCount"])
+        self.assertEqual([], broker.submits)
+
+    def test_final_expiry_denial_is_terminal_before_wire_and_still_cleans_up(self):
+        spec = runtime_spec()
+        service, brokers, _ = self.service([spec])
+        self.start(service)
+        broker = brokers["BINANCE_SPOT"]
+        checks = []
+
+        def slow_preflight(order):
+            checks.append(service.dispatch_authorized(order))
+            self.now = datetime.fromisoformat(service._session["endsAt"].replace("Z", "+00:00"))
+            checks.append(service.dispatch_authorized(order))
+            return {"status": "REJECTED", "knownNotSent": True,
+                    "clientOrderId": order["clientOrderId"]}
+
+        broker.submit = slow_preflight
+        self.first_buy(service, spec)
+        runtime = service.tick()["runtime"]
+        self.assertEqual([True, False], checks)
+        self.assertEqual("DURATION_EXPIRED", runtime["stopReason"])
+        self.assertTrue(runtime["terminalVerified"])
+        self.assertEqual(0, runtime["unknownOrderCount"])
+        self.assertEqual("REJECTED", next(iter(service._session["orders"].values()))["status"])
+        self.assertEqual([], broker.submits)
+        self.assertEqual(1, broker.cleanups)
+
+    def test_expired_source_plan_can_reduce_owned_position_and_cannot_reenter(self):
+        spec = runtime_spec()
+        spec["parameters"]["positionSize"] = 5
+        spec["artifact"] = {"revalidation": {"required": True, "validatedUntil": stamp(NOW + timedelta(seconds=1))}}
+        service, brokers, _ = self.service([spec])
+        self.start(service)
+        self.first_buy(service, spec)
+        broker = brokers["BINANCE_SPOT"]
+        owned = broker.quantity
+        self.assertGreater(owned, 0)
+        self.now = NOW + timedelta(seconds=1)
+        instance = spec["strategyInstanceId"]
+        sleeve = service._session["sleeves"][instance]
+        sleeve["targetWeight"] = 0
+        with service._lock:
+            service._dispatch_symbol(spec["route"], spec["symbol"], 7, "expired-plan-exit", [instance])
+            sleeve["targetWeight"] = .05
+            service._dispatch_symbol(spec["route"], spec["symbol"], 7, "expired-plan-reentry", [instance])
+        self.assertEqual(["BUY", "SELL"], [order["side"] for order in broker.submits])
+        self.assertTrue(broker.submits[-1]["riskReducing"])
+        self.assertAlmostEqual(owned, broker.submits[-1]["quantity"])
+        self.assertEqual(0, broker.quantity)
+
     def test_no_terminal_from_stale_previous_flat_reconciliation(self):
         service, brokers, _ = self.service()
         self.start(service)

@@ -2,7 +2,7 @@
 from copy import deepcopy
 import ast
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 import importlib
 import importlib.util
@@ -29,8 +29,9 @@ NOW = 1792652400.0
 service_tree = ast.parse((ROOT / "short_live_session.py").read_text(encoding="utf-8-sig"))
 service_class = next(node for node in service_tree.body if isinstance(node, ast.ClassDef) and node.name == "ShortLiveTestService")
 authority_ast = ast.ClassDef(name="AuthorityService", bases=[], keywords=[], decorator_list=[], body=[
-    node for node in service_class.body if isinstance(node, ast.FunctionDef) and node.name in {"reserve_protection", "dispatch_authorized", "_reconcile_and_finish"}])
-authority_globals = {"Mapping": Mapping, "Any": Any, "Decimal": Decimal, "deepcopy": deepcopy,
+    node for node in service_class.body if isinstance(node, ast.FunctionDef) and node.name in {
+        "reserve_protection", "dispatch_authorized", "_reconcile_and_finish", "_duration_expired", "_entry_authority_failure"}])
+authority_globals = {"Mapping": Mapping, "Any": Any, "Decimal": Decimal, "deepcopy": deepcopy, "datetime": datetime,
     "canonical_hash": lambda value: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()}
 exec(compile(ast.fix_missing_locations(ast.Module(body=[authority_ast], type_ignores=[])), str(ROOT / "short_live_session.py"), "exec"), authority_globals)
 
@@ -41,12 +42,18 @@ def authority_fixture():
     entry["leverage"] = "5"
     service._lock = threading.RLock()
     service._owner = lambda: True
+    service._now = lambda: datetime.fromtimestamp(NOW, timezone.utc)
+    service.monotonic = lambda: 1
+    service._entry_plan_expired = lambda _instance, _now: False
     service._brokers = {"BINANCE_USDM_FUTURES": object(), "BINANCE_SPOT": object()}
     service.events = []
     service._event = lambda name, **values: service.events.append((name, values))
     service._route_session = lambda route: {"symbols": ["SOLUSDT"], "accountId": "fixture-account"}
     service._session = {"sessionId": "test-session", "scopeHash": "a" * 64, "status": "RUNNING", "newEntriesBlocked": False,
-        "orders": {entry["clientOrderId"]: {"status": "SUBMITTING", "order": entry}},
+        "endsAt": datetime.fromtimestamp(NOW + 60, timezone.utc).isoformat(),
+        "startedMonotonic": 1, "contract": {"durationSeconds": 60},
+        "orders": {entry["clientOrderId"]: {"status": "SUBMITTING", "order": entry,
+                                            "allocationWeights": {"owned-sleeve": 1}}},
         "protectionReservations": {}, "protectionObservations": {}, "cancelReservations": {}}
     claim = {key: entry[key] for key in ("route", "sessionId", "manifestHash", "accountId", "symbol", "positionDirection", "positionMode")}
     claim.update(operation="PROTECT", riskReducing=True, parentClientOrderId=entry["clientOrderId"],

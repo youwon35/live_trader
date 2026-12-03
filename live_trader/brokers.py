@@ -511,6 +511,10 @@ class PortfolioRiskOrderNotSent(BrokerNotReadyError):
     """Shared portfolio risk admission failed before the order callback."""
 
 
+class OrderAuthorityNotSent(BrokerNotReadyError):
+    """The coordinator declined final authority before the order callback."""
+
+
 def numeric_value(value: object, default: float = 0.0) -> float:
     try:
         return float(str(value or "").replace(",", "").strip())
@@ -2981,12 +2985,13 @@ class LiveBrokerRouter:
 
     def __init__(self, execution_stream_manager: Any | None = None, *,
                  coordination_owner_id: str | None = None, order_coordinator=None,
-                 coordination_funds_reader=None) -> None:
+                 coordination_funds_reader=None, authority_check: Callable[[], None] | None = None) -> None:
         self.execution_stream_manager = execution_stream_manager
         from .order_coordination import LiveOrderCoordination, read_dispatch_funds
         self.coordination_owner_id = coordination_owner_id
         self._order_coordination = LiveOrderCoordination(order_coordinator)
         self._coordination_funds_reader = coordination_funds_reader or read_dispatch_funds
+        self._order_authority_check = authority_check
 
     def _coordinated_send(self, intent, submit, *, protection=False, capital_wire_credential_hash=None,
                           instrument_check=None, portfolio_risk_reader=None, portfolio_check=None):
@@ -3000,13 +3005,15 @@ class LiveBrokerRouter:
         eligibility_options = ({"instrument_check": instrument_check} if instrument_check is not None else {})
         risk_options = ({"portfolio_risk_reader": portfolio_risk_reader, "portfolio_check": portfolio_check}
                         if portfolio_risk_reader is not None else {})
+        authority_check = self._order_authority_check
+        authority_options = {"authority_check": authority_check} if authority_check is not None else {}
         try:
             return self._order_coordination.dispatch(owner_id=owner_id,
                 route=route,
                 intent=intent, submit=submit, budget_evidence=context.get("budgetEvidence"),
                 funds_reader=self._coordination_funds_reader,
                 reducing_only=protection or intent.get("risk_reducing") is True,
-                **capital_options, **eligibility_options, **risk_options)
+                **capital_options, **eligibility_options, **risk_options, **authority_options)
         except CoordinationError as exc:
             if instrument_check is not None and isinstance(exc, SubmissionBlocked) and exc.code.startswith("INSTRUMENT_"):
                 raise InstrumentOrderNotSent(exc.code) from exc
@@ -3014,6 +3021,8 @@ class LiveBrokerRouter:
                 if isinstance(exc, SubmissionBlocked):
                     raise PortfolioRiskOrderNotSent(exc.code) from exc
                 raise RuntimeError("PORTFOLIO_ORDER_SUBMISSION_OUTCOME_UNKNOWN") from exc
+            if isinstance(exc, SubmissionBlocked):
+                raise OrderAuthorityNotSent(exc.code) from exc
             raise BrokerNotReadyError(exc.code) from exc
 
     def _binance_risk_admission(self, build_request, market, intent, *, futures_symbol_config=None):
