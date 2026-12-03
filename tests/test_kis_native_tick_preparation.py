@@ -1,24 +1,31 @@
 """Public ticks and UI method options only. All account/clock data synthetic."""
 from copy import deepcopy
 from datetime import datetime,timedelta,timezone
+from os import environ
 from pathlib import Path
+import sys
 import tempfile,unittest
 from types import SimpleNamespace
 from unittest.mock import Mock,patch
 
-from native_tick_fixture import inputs,ARTIFACTS,calendar_objects
-from trading_runtime.native_tick_warmup import timestamp
-from trading_runtime.native_tick_capture_store import native_tick_artifact_scope
-from trading_runtime.continuous_runtime import ClosedBar,DurableRuntimeState
-from trading_runtime.portfolio_runtime import BuiltinBarSignalEvaluator
 from live_trader.kis_native_preparation_options import parse_native_preparation_options,NativePreparationOptions
 from live_trader.kis_native_public_preparation import prepare_live_kis_native
 from live_trader.kis_native_initialization import build_live_initialization,LiveKisNativeInitializedEngine
 from live_trader.kis_native_start_registry import KisNativeStartRegistry
 from live_trader.kis_native_start_preparation_jobs import KisNativePreparationJobs
 from live_trader.runtime_scope import RuntimeScope
+from trading_runtime.native_tick_warmup import timestamp
+from trading_runtime.native_tick_capture_store import native_tick_artifact_scope
+from trading_runtime.continuous_runtime import ClosedBar,DurableRuntimeState
+from trading_runtime.portfolio_runtime import BuiltinBarSignalEvaluator
 from test_native_fixture_support import SETTINGS,native_fixture_account
 from test_kis_native_start_registry import Timer,QueuedThread
+
+
+MONOREPO_ROOT = Path(environ.get('LIVE_NATIVE_TEST_MONOREPO_ROOT') or Path(__file__).resolve().parents[3])
+SHARED_TESTS = MONOREPO_ROOT / 'packages/trading_runtime/tests'
+with patch.object(sys, 'path', [str(SHARED_TESTS), *sys.path]):
+    from native_tick_fixture import inputs, ARTIFACTS, calendar_objects
 
 
 class NativeTickOptionsTests(unittest.TestCase):

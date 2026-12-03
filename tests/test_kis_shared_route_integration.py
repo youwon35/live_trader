@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 import copy
 import os
 import sqlite3
@@ -56,6 +57,7 @@ from live_trader.kis_domestic_functional_get_client import (
     kis_domestic_functional_account_fingerprint,
 )
 from live_trader.order_management import OrderIntent
+from trading_runtime.order_coordination import OrderCoordinator
 
 
 class _SuccessfulKisResponse:
@@ -112,7 +114,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             {
                 "KIS_APP_KEY": "kis-shared-route-app-key",
                 "KIS_APP_SECRET": "kis-shared-route-app-secret",
-                "KIS_ACCOUNT_NO": "12345678-01",
+                "KIS_ACCOUNT_NO": "12345678",
                 "KIS_ACCOUNT_PRODUCT_CODE": "01",
                 "KIS_BASE_URL": "https://openapi.koreainvestment.com:9443",
                 "KIS_ENV": "real",
@@ -180,7 +182,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
         os.environ.update(self.old_env)
 
     @staticmethod
-    def order() -> dict[str, object]:
+    def order(identifier: str = "kis-shared-route-domestic") -> dict[str, object]:
         return {
             "broker_id": "kis",
             "symbol": "010140.KS",
@@ -189,7 +191,20 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             "quantity": 1,
             "price": 80000,
             "order_type": "00",
+            "identifier": identifier,
         }
+
+    def coordinated_router(self) -> LiveBrokerRouter:
+        def fake_funds(intent):
+            return {"currency": "KRW" if intent["symbol"].isdigit() else "USD",
+                    "available": "1000000000", "required": "80000",
+                    "observedAt": datetime.now(timezone.utc).isoformat()}
+
+        return LiveBrokerRouter(
+            coordination_owner_id="synthetic-kis-route-owner",
+            order_coordinator=OrderCoordinator(Path(self.temp.name) / "coordinator.sqlite3"),
+            coordination_funds_reader=fake_funds,
+        )
 
     @staticmethod
     def cancel_context() -> dict[str, object]:
@@ -922,6 +937,9 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
                 state,
                 "LiveBrokerRouter",
                 return_value=router,
+            ), patch(
+                "live_trader.kis_order_authority.kis_scoped_operational_dispatch_boundary",
+                return_value=nullcontext(),
             ), patch.object(
                 state.DECISION_TRACE_STORE,
                 "append",
@@ -943,7 +961,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
 
     def test_router_full_edge_covers_all_four_kis_mutation_routes(self) -> None:
         opener = _CountingKisOpener()
-        router = LiveBrokerRouter()
+        router = self.coordinated_router()
         overseas = {
             "broker_id": "kis",
             "symbol": "AAPL",
@@ -952,6 +970,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             "quantity": 1,
             "price": 200,
             "exchange": "NASD",
+            "identifier": "kis-shared-route-overseas",
         }
         with patch(
             "live_trader.brokers.real_orders_enabled", return_value=True
@@ -973,7 +992,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             self.assertTrue(router.place_order(self.order())["ok"])
             self.assertTrue(
                 router.cancel_order(
-                    "kis", "0000012345", **self.cancel_context()
+                    "kis", "0000012345", **{**self.cancel_context(), "symbol": "010140"}
                 )["ok"]
             )
             self.assertTrue(router.place_order(overseas)["ok"])
@@ -1003,7 +1022,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
         default_socket.assert_not_called()
 
     def test_router_place_returns_exact_nonsecret_wire_account_binding(self) -> None:
-        router = LiveBrokerRouter()
+        router = self.coordinated_router()
         with patch(
             "live_trader.brokers.real_orders_enabled", return_value=True
         ), patch(
@@ -1163,6 +1182,9 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
                     state, "LIVE_OMS", oms
                 ), patch.object(
                     state, "LiveBrokerRouter", return_value=router
+                ), patch(
+                    "live_trader.kis_order_authority.kis_scoped_operational_dispatch_boundary",
+                    return_value=nullcontext(),
                 ), patch.object(
                     state.DECISION_TRACE_STORE, "append"
                 ):
@@ -1511,7 +1533,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
 
     def test_router_place_and_cancel_hold_inherited_exact_lease_to_socket(self) -> None:
         response = {"ok": True, "statusCode": 200, "json": {"rt_cd": "0"}}
-        router = LiveBrokerRouter()
+        router = self.coordinated_router()
         with patch("live_trader.brokers.real_orders_enabled", return_value=True), patch(
             "live_trader.brokers.issue_kis_access_token",
             return_value="token-exact",
@@ -1541,7 +1563,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 response,
                 router.cancel_order(
-                    "kis", "0000012345", **self.cancel_context()
+                    "kis", "0000012345", **{**self.cancel_context(), "symbol": "010140"}
                 ),
             )
         self.assertEqual(2, socket.call_count)
@@ -1558,7 +1580,9 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             "quantity": 1,
             "price": 200,
             "exchange": "NASD",
+            "identifier": "kis-shared-route-overseas",
         }
+        router = self.coordinated_router()
         with patch("live_trader.brokers.real_orders_enabled", return_value=True), patch(
             "live_trader.brokers.issue_kis_access_token",
             return_value="token-exact",
@@ -1566,12 +1590,12 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             "live_trader.live_adapters._send_kis_http_json",
             return_value=response,
         ) as socket:
-            place = LiveBrokerRouter().place_order(order)
+            place = router.place_order(order)
             self.assertTrue(place["ok"])
             self.assertIn("kisOrderAccountBinding", place)
             self.assertEqual(
                 response,
-                LiveBrokerRouter().cancel_order(
+                router.cancel_order(
                     "kis",
                     "0000012345",
                     symbol="AAPL",
@@ -1583,7 +1607,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
         self.assertEqual(2, socket.call_count)
 
     def test_router_payload_hash_tamper_is_rejected_before_socket(self) -> None:
-        router = LiveBrokerRouter()
+        router = self.coordinated_router()
         with patch("live_trader.brokers.real_orders_enabled", return_value=True), patch(
             "live_trader.brokers.issue_kis_access_token",
             return_value="token-exact",
@@ -1912,7 +1936,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
         socket.assert_not_called()
 
     def test_owner_epoch_or_state_change_during_router_boundary_is_socket_zero(self) -> None:
-        router = LiveBrokerRouter()
+        router = self.coordinated_router()
         original = build_kis_live_order_request
 
         def change_state(intent, *, access_token=""):
@@ -1932,7 +1956,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             return_value={
                 "ok": True,
                 "statusCode": 200,
-                "json": {"rt_cd": "0"},
+                "json": {"rt_cd": "0", "output": {"ODNO": "0000012345"}},
             },
         ) as socket:
             # The final boundary samples the changed revision/epoch and still
@@ -1972,7 +1996,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             side_effect=stale_require,
         ), patch("live_trader.live_adapters._send_kis_http_json") as socket:
             with self.assertRaises(BrokerNotReadyError):
-                router.place_order(self.order())
+                router.place_order(self.order("kis-shared-route-changed-epoch"))
         socket.assert_not_called()
 
     def test_kill_cancel_requires_exact_owned_durable_intent(self) -> None:
@@ -2489,8 +2513,6 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
                 state, "append_audit"
             ), patch.object(
                 state, "snapshot", return_value={}
-            ), patch.object(
-                state, "queue_live_order_lifecycle_notification"
             ):
                 workers = [
                     threading.Thread(
@@ -2697,8 +2719,6 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
                 state, "snapshot", return_value={}
             ), patch.object(
                 state, "append_audit"
-            ), patch.object(
-                state, "queue_live_order_lifecycle_notification"
             ), patch.object(
                 state, "real_orders_enabled", return_value=False
             ), patch.object(
@@ -2973,7 +2993,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
                     "live_trader.live_adapters._send_kis_http_json"
                 ) as socket:
                     with self.assertRaises(BrokerNotReadyError):
-                        LiveBrokerRouter().place_order(self.order())
+                        self.coordinated_router().place_order(self.order())
                 token.assert_not_called()
                 socket.assert_not_called()
                 release_controller.set()
@@ -3028,7 +3048,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             ), patch.object(state, "append_audit"):
                 sender = threading.Thread(
                     target=lambda: sender_results.append(
-                        LiveBrokerRouter().place_order(self.order())
+                        self.coordinated_router().place_order(self.order())
                     )
                 )
                 watchdog = threading.Thread(
@@ -3554,7 +3574,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
                     "live_trader.live_adapters._send_kis_http_json"
                 ) as socket:
                     with self.assertRaises(BrokerNotReadyError):
-                        LiveBrokerRouter().place_order(self.order())
+                        self.coordinated_router().place_order(self.order())
                 token.assert_not_called()
                 socket.assert_not_called()
                 release_read.set()
@@ -3660,7 +3680,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             ), patch.object(state, "append_audit"):
                 sender = threading.Thread(
                     target=lambda: sender_results.append(
-                        LiveBrokerRouter().place_order(self.order())
+                        self.coordinated_router().place_order(self.order())
                     )
                 )
                 poller = threading.Thread(
@@ -3733,7 +3753,12 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             "start_continuous_runtime",
             "stop_continuous_runtime",
         }
-        delegated_kis_authority_controls = {"run_watchdog"}
+        delegated_kis_authority_controls = {
+            "cancel_kis_native_preparation",
+            "prepare_kis_scoped_manual_start",
+            "run_watchdog",
+            "runtime_batch_request",
+        }
         exchange_owned_or_final_mutations = {
             "apply_binance_futures_settings",
             "cancel_order",
@@ -3741,6 +3766,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             "recover_upbit_functional_backend_state",
             "retry_order",
             "run_strategy_cycle",
+            "short_live_test_request",
             "start_binance_futures_fill_soak",
             "start_binance_spot_functional_backend_state",
             "start_upbit_functional_backend_state",
@@ -3753,19 +3779,23 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             "test_binance_futures_canary_order",
         }
         observation_or_offline_mutations = {
+            "begin_public_market_gap_preparation",
+            "cancel_public_market_gap_preparation",
             "import_paper_candidate_metadata", "operator_note_document",
             "run_local_monitor_trial", "read_only_order_preparation",
             "export_audit",
             "issue_safety_confirmation",
-            "prepare_crypto_first_live_supervised_state",
             "preview_binance_futures_canary",
             "preview_binance_futures_fill_soak",
             "preview_binance_futures_order_risk",
             "preview_binance_futures_settings",
             "preview_binance_smoke_order",
             "preview_upbit_smoke_order",
+            "public_market_gap_start_note_current",
             "refresh_upbit_smoke_order",
+            "register_direct_strategy",
             "reprepare_crypto_first_live_functional_state",
+            "review_reconciliation_difference",
             "run_broker_check",
             "run_validation_small_live_once",
             "snapshot",
@@ -3791,9 +3821,14 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             current = function
             while current is not None:
                 marker = getattr(current, "_authority_fence", "")
-                if marker:
+                inner = getattr(current, "__wrapped__", None)
+                # functools.wraps copies the inner decorator's attributes onto
+                # wrappers that do not implement another lock of their own.
+                inherited = (marker == getattr(inner, "_authority_fence", "")
+                             and current.__code__ is not getattr(inner, "__code__", None))
+                if marker and not inherited:
                     values.append(marker)
-                current = getattr(current, "__wrapped__", None)
+                current = inner
             return values
 
         expected = {

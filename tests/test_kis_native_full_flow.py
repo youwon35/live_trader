@@ -127,7 +127,13 @@ class NativeFullFlowTests(unittest.TestCase):
         stack.enter_context(patch.object(state,'load_strategy_artifacts',return_value=rows))
         stack.enter_context(patch.object(state,'resolve_continuous_runtime_scope',return_value=fixture.scope.to_dict()))
         stack.enter_context(patch.object(state,'_operational_strategy',return_value=portfolio_row))
-        stack.enter_context(patch.object(state,'strategy_rows',return_value=[portfolio_row]))
+        deployment_row = {
+            **portfolio_row,
+            'deployment_id': fixture.scope.deployment_id,
+            'strategy_id': fixture.context['strategyId'],
+            'portfolio_gate': {'portfolioId': loaded.portfolio_id},
+        }
+        stack.enter_context(patch.object(state,'strategy_rows',return_value=[deployment_row]))
         stack.enter_context(patch.object(state,'strategy_broker_id',return_value='kis'))
         fresh={'poll':{'ok':True,'coalesced':False},'summary':{'fresh':True,'three_way_verified':True,'status':'pass','evidence_ages_seconds':{'account':0}},'errors':[]}
         stack.enter_context(patch.object(state,'refresh_preflight_reconciliation',return_value=fresh))

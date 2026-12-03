@@ -99,7 +99,7 @@ _KEY_COMPONENTS = _COMPONENTS + ("market_source", "market_archive", "owner")
 # offline reader tranche. Any producer edit requires an explicit reader update.
 PINNED_COMPONENT_FILE_HASHES = {
     "lane": "e5ff57817b8f25008454df3147d91ee93a69ff4227925fcfa03913fd1994643e",
-    "source": "ab82de0030e680edbd5be9259cbb52d4915eb74af59e9c637ee3ea180c2eb9f3",
+    "source": "05e2224f1960cfba066f6ae6c857f21a93b2e7bb1940bf19da0fbb526d23da26",
     "market_source": "85b0e2217c95e9a9364f69341af525a9410c2c2f1387dbbade7edf002a28c544",
     "market_archive": "d3eba77c5454331504d0a9ffba53250dac179771436847531aaeb6a928c0997e",
     "rolling": "949dfed9eb778ce69edef71fbeff6b02a2f76585a61de2d87e42c13e251ccb7b",

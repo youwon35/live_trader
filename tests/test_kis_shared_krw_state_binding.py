@@ -23,6 +23,7 @@ package = types.ModuleType(PACKAGE)
 package.__path__ = [str(APP / 'live_trader')]
 sys.modules[PACKAGE] = package
 profiles = importlib.import_module(PACKAGE + '.account_profiles')
+direct_execution_ready = importlib.import_module(PACKAGE + '.direct_strategy').normalized_ready
 STATE_PATH = APP / 'live_trader' / 'state.py'
 STATE_AST = ast.parse(STATE_PATH.read_text(encoding='utf-8-sig'))
 FUNCTION_NAMES = {
@@ -90,6 +91,7 @@ class StateFixture:
                 return deepcopy(outer.deployment)
         self.namespace = {
             '__package__': PACKAGE, 'Any': Any, 'Path': Path, 'json': json,
+            'direct_execution_ready': direct_execution_ready,
             'governance_sha256': stable_sha256, 'DeploymentStore': FakeDeploymentStore,
             'safe_float': lambda value, default=0: float(default if value is None else value),
             'normalize_lifecycle_status': lambda value: str(value).lower(),

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 # These namespace packages point to actual source; no implementation functions
@@ -15,11 +16,9 @@ PACKAGE = '_kis_inventory_actual_source_test'
 namespace = types.ModuleType(PACKAGE)
 namespace.__path__ = [str(ROOT / 'live_trader')]
 sys.modules[PACKAGE] = namespace
-if 'trading_runtime' not in sys.modules:
-    runtime = types.ModuleType('trading_runtime')
-    runtime.__path__ = [str(ROOT.parents[1] / 'packages/trading_runtime/trading_runtime')]
-    sys.modules['trading_runtime'] = runtime
-inventory = importlib.import_module(PACKAGE + '.kis_account_inventory_observation')
+with patch.object(sys, 'path', [str(ROOT.parents[1] / 'packages/trading_runtime'), *sys.path]):
+    importlib.import_module('trading_runtime')
+    inventory = importlib.import_module(PACKAGE + '.kis_account_inventory_observation')
 
 NOW = datetime(2026, 10, 19, 1, 0, tzinfo=timezone.utc)
 SETTINGS = {'KIS_APP_KEY': 'SYNTHETIC_KEY', 'KIS_APP_SECRET': 'SYNTHETIC_SECRET',

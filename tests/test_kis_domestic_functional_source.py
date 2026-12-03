@@ -445,6 +445,10 @@ class KisDomesticFunctionalPublicSourceTest(unittest.TestCase):
         sequences = [int(row["sourceSequence"]) for row in archive["body"]["events"]]
         self.assertEqual(list(range(1, 34)), sequences)
         self.assertEqual("34", archive["body"]["nextOpenEvent"]["sourceSequence"])
+        self.assertEqual(
+            "010140:20260813:105500:0",
+            archive["body"]["nextOpenEvent"]["feedSourceSequence"],
+        )
         self.assertFalse(archive["body"]["upstreamExchangeSequenceAvailable"])
         self.assertTrue(archive["body"]["acceptedIngressContinuityOnly"])
         self.assertEqual(
@@ -509,12 +513,14 @@ class KisDomesticFunctionalPublicSourceTest(unittest.TestCase):
         self.assertEqual(0, source.status()["observationCount"])
 
     def test_wrong_channel_symbol_and_late_observation_fail_closed(self) -> None:
-        source, _feed = _source()
-        with self.assertRaisesRegex(
-            KisDomesticFunctionalSourceBlocked,
-            "h0stcnt0-frame-required",
-        ):
-            _ingest(source, BASE, "100", tr_id="H0STCNI0")
+        for channel in ("H0STCNI0", "H0NXCNT0"):
+            with self.subTest(channel=channel):
+                source, _feed = _source()
+                with self.assertRaisesRegex(
+                    KisDomesticFunctionalSourceBlocked,
+                    "h0stcnt0-frame-required",
+                ):
+                    _ingest(source, BASE, "100", tr_id=channel)
         source, _feed = _source()
         with self.assertRaisesRegex(
             KisDomesticFunctionalSourceBlocked,

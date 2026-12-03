@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 
 from live_trader.kis_scoped_operational_authority import KisScopedAuthorityError, KisScopedOperationalAuthority
 from test_kis_scoped_operational_authority import context
+from live_trader.direct_strategy import normalized_ready as direct_execution_ready
 from live_trader.order_management import OrderIntent
 
 
@@ -42,6 +43,7 @@ class ScopedStateStartTests(unittest.TestCase):
         self.context=context()
         self.preflight=SimpleNamespace(expires_at=(datetime.now(timezone.utc)+timedelta(seconds=240)).isoformat())
         self.session=SimpleNamespace(session_id='session-a',deployment_id='deployment-alpha',lifecycle='STARTING',
+            mode='SMALL_LIVE',
             metadata={'runtimeScopeId':'runtime-alpha','portfolioId':'portfolio-alpha','strategyId':'strategy-alpha'})
         self.state={'mode':'SMALL_LIVE','active_runtime_session_ids':{'runtime-alpha':'session-a'},'new_entries_blocked':False,'kill_switch':False}
         self.controller=Mock()
@@ -60,8 +62,13 @@ class ScopedStateStartTests(unittest.TestCase):
         patcher.start();self.addCleanup(patcher.stop)
         patcher=patch('live_trader.kis_order_authority.kis_specialized_operational_fence_status',return_value={'installed':True,'routeHeld':True,'mutationInFlight':False})
         patcher.start();self.addCleanup(patcher.stop)
+        # Execute the real in-process arming check against a private environment.
+        self.runtime_environment = {'LIVE_TRADER_ENABLE_REAL_ORDERS': 'false'}
         self.namespace={'__package__':'live_trader','Any':Any,'Iterator':Iterator,'Mode':str,'wraps':wraps,
             'sqlite3':sqlite3,'time':time,'datetime':datetime,'json':json,'hashlib':hashlib,'secrets':secrets,
+            'os':SimpleNamespace(environ=self.runtime_environment),
+            '_REAL_ORDER_RUNTIME_AUTHORITIES':set(),'_REAL_ORDERS_PROCESS_ARM_LOCK':threading.RLock(),
+            '_REAL_ORDERS_PROCESS_ARMED':False,
             'STATE':self.state,'_KIS_CONTROL_RESERVATION':{},'_KIS_ROUTE_STATE_REVISION':1,
             '_KIS_CONTROL_RESERVATION_SCOPE':threading.local(),'_KIS_CONTROL_SUPERSEDED_IDS':set(),
             '_KIS_SCOPED_PENDING_STARTS':{},'kis_route_authority_serialization':lambda:nullcontext(),
@@ -75,11 +82,18 @@ class ScopedStateStartTests(unittest.TestCase):
             'functional_test_account_fingerprint':lambda value:'0'*64,'kis_functional_test_account_id':lambda:'fixture-account',
             'normalize_runtime_mode':lambda mode:mode,'_upbit_functional_durable_authority_open':lambda:False,
             'FUNCTIONAL_TEST_EXECUTION_PURPOSE':'FUNCTIONAL_TEST','_FUNCTIONAL_TEST_START_CAPABILITY':object(),
+            '_binance_functional_durable_authority_open':lambda:False,
+            'portfolio_rows':lambda:[], 'strategy_rows':lambda _:[{
+                'strategy_id':'strategy-alpha','deployment_id':'deployment-alpha',
+                'portfolio_gate':{'portfolioId':'portfolio-alpha'},'broker_id':'kis',
+            }], 'strategy_broker_id':lambda row:row['broker_id'],
             '_prepare_operational_runtime_session':lambda *a:(self.session,'fixture'),
             '_restore_previous_runtime_session_binding':Mock(),'append_audit':Mock(),'snapshot':lambda:{'mode':self.state['mode']},
             'sync_runtime_profile_mode':Mock(),'RUNTIME_MODE_RANK':{'MONITOR':0,'SMALL_LIVE':1,'FULL_LIVE':2},
             '_retire_superseded_runtime_session':lambda *a:True,'ArtifactMetadataStore':Mock()}
         names=['_advance_kis_route_state_revision','_kis_control_reservation_hash','_two_phase_kis_route_control',
+            '_selected_continuous_start_broker','_continuous_start_requires_kis_route',
+            '_arm_real_orders_for_runtime_start','_revoke_runtime_order_authority',
             '_revoke_kis_scoped_operational_authority','_reserve_kis_scoped_manual_start',
             '_finalize_kis_scoped_manual_start','_finish_operational_runtime_start','start_continuous_runtime']
         exec(compile(selected_functions(names),'<isolated state functions>','exec'),self.namespace)
@@ -331,6 +345,7 @@ class ScopedStateMaterialTests(unittest.TestCase):
             '_kis_application_owner_epoch':lambda:('epoch','f'*64,True),'load_strategy_artifacts':lambda:self.artifacts,
             '_operational_artifact_hash':lambda row:row['hash'],'governance_sha256':canonical_hash,'env_value':lambda key:'SYNTHETIC_FIXTURE'}
         self.namespace['_kis_cleanup_store'] = lambda: SimpleNamespace(pending_for_account=lambda account: [])
+        self.namespace['direct_execution_ready'] = direct_execution_ready
         exec(compile(selected_functions(['_kis_scoped_start_material']),'<current exact consent material>','exec'),self.namespace)
         patcher=patch('live_trader.native_spot_quantity.sizing_from_artifact',side_effect=lambda artifact:{'quantityContract':artifact['contract']})
         patcher.start();self.addCleanup(patcher.stop)

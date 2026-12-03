@@ -15,7 +15,17 @@ def settings():return {'KIS_APP_KEY':'private-fixture-key','KIS_APP_SECRET':'pri
 def raw_row(currency='USD'):return {'crcy_cd':currency,'natn_name':'private-country',**{k:'12345.6789' for k in margin.ROLE_FIELDS}}
 def make_source(root,*,symbol='AAPL',broker='kis'):
     flags={'evidenceClass':'FUNCTIONAL_TEST_NON_PROMOTION','promotionEligible':False,'useAsPromotionEvidence':False,'backtester_verified':True,'permissions':{'live_allowed':False,'live_small_eligible':False,'live_eligible':False}}
-    raw={**copy.deepcopy(flags),'id':'usd-test-source','artifact_schema_version':'strategy-artifact-v1','symbol':symbol,'timeframe':'5m','plugin':'moving_average_cross','parameters':{'shortMa':3,'longMa':5},'traderContract':{'canPlaceOrders':False},'sample_prices':[100+i%20 for i in range(260)],'dataArtifact':{'closedBarProvenance':{'confirmed':True,'interval':'5m','finalBarEnd':'2026-08-03T18:20:00Z','datasetUpdatedAt':'2026-08-03T18:30:00Z'}}}
+    raw={
+        **copy.deepcopy(flags), 'id':'usd-test-source', 'artifact_schema_version':'strategy-artifact-v1',
+        'symbol':symbol, 'timeframe':'5m', 'plugin':'moving_average_cross',
+        'marketDataProvider':broker, 'brokerId':broker,
+        'parameters':{'shortMa':3,'longMa':5}, 'traderContract':{'canPlaceOrders':False},
+        'sample_prices':[100+i%20 for i in range(260)],
+        'dataArtifact':{'closedBarProvenance':{
+            'confirmed':True, 'interval':'5m', 'finalBarEnd':'2026-08-03T18:20:00Z',
+            'datasetUpdatedAt':'2026-08-03T18:30:00Z',
+        }},
+    }
     source=seal_strategy_artifact(raw);ref=artifact_reference(source)
     instance=seal_strategy_instance({'instanceId':'usd-instance','sourceStrategyId':ref['artifactId'],'sourceArtifactHash':ref['artifactHash'],'symbol':symbol,'timeframe':'5m','pluginId':'moving_average_cross','parameters':raw['parameters'],'marketDataProvider':broker,'brokerId':broker})
     ih=assert_verified_strategy_instance(instance)

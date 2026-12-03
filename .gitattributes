@@ -1,0 +1,3 @@
+# The KIS authority manifests compare digests of these source files byte for byte.
+/live_trader/kis_domestic_functional_*.py text eol=lf
+/live_trader/process_safety.py text eol=lf

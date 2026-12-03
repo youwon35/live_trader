@@ -3100,7 +3100,9 @@ class KisDomesticFunctionalPublicSource:
                     )
                 self._sequences.add(trade.source_sequence)
                 self._raw_events[trade.source_sequence] = trade
-                feed_key = (trade.feed_source_sequence, trade.raw_frame_hash)
+                # The shared KIS feed namespaces live boundary IDs by channel.
+                # Keep the existing journal and archive sequence format intact.
+                feed_key = (f"{_TR_ID}:{trade.feed_source_sequence}", trade.raw_frame_hash)
                 if feed_key in self._raw_events_by_feed_sequence:
                     raise KisDomesticFunctionalSourceBlocked(
                         "h0stcnt0-feed-event-duplicate"

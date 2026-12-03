@@ -1,18 +1,16 @@
 from __future__ import annotations
 
 import copy
+import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from live_trader import kis_domestic_functional_contract as contract
 from live_trader.kis_domestic_functional_contract import (
     ACTIVE_SECONDS,
-    APPROVED_ARTIFACT_CONTENT_HASH,
-    APPROVED_ARTIFACT_FILE_SHA256,
-    APPROVED_ARTIFACT_ID,
-    APPROVED_INSTANCE_CONTENT_HASH,
-    APPROVED_INSTANCE_FILE_SHA256,
-    APPROVED_INSTANCE_ID,
     LIVE_ORIGIN,
     PDNO,
     ROUTE,
@@ -24,9 +22,101 @@ from live_trader.kis_domestic_functional_contract import (
     terminal_taxonomy_contract,
     verify_kis_domestic_functional_publication,
 )
+from trading_runtime.artifact_governance import (
+    compute_strategy_artifact_hash,
+    compute_strategy_instance_hash,
+    seal_strategy_artifact,
+    seal_strategy_instance,
+)
 
 
 KST = ZoneInfo("Asia/Seoul")
+
+
+def _synthetic_publication(directory: Path) -> dict[str, object]:
+    """Make a non-promoting contract fixture without a user's published files."""
+    artifact_id = "fixture-kis-domestic-breakout"
+    instance_id = "fixture-kis-domestic-breakout-instance"
+    asset = {
+        "asset": "KR_STOCK", "assetGroup": "kr-stock", "instrumentType": "KR_STOCK",
+    }
+    parameters = {"breakoutWindow": 10, "breakoutK": 0.3, "paperOrderQuantity": 1}
+    market = {"closedBarRequired": True, "openBoundaryAttestationRequired": "KIS_WEBSOCKET"}
+    artifact = seal_strategy_artifact({
+        **asset,
+        "id": artifact_id,
+        "strategy_id": artifact_id,
+        "artifact_schema_version": "strategy-artifact-v2",
+        "symbol": PDNO,
+        "timeframe": "5m",
+        "plugin": "breakout",
+        "strategyId": "breakout",
+        "order_quantity": 1,
+        "evidenceClass": "FUNCTIONAL_TEST_NON_PROMOTION",
+        "executionPurpose": "FUNCTIONAL_TEST",
+        "promotionEligible": False,
+        "useAsPromotionEvidence": False,
+        "fullLiveAllowed": False,
+        "parameters": parameters,
+        "settings": {"executionTiming": "next-open"},
+        "execution": {"timing": "next-open"},
+        "traderContract": {
+            "realtimeMarketDataProvider": "kis",
+            "transportProvider": "kis",
+            "brokerId": "kis",
+            "canGenerateSignals": True,
+            "canPlaceOrders": False,
+            "runtimeMarketDataContract": market,
+            "executionSizing": {
+                "mode": "fixed_quantity", "paperOrderQuantity": 1, "fractionalAllowed": False,
+            },
+        },
+        "permissions": {
+            "live_small_eligible": False,
+            "live_eligible": False,
+            "live_allowed": False,
+            "fail_reasons": ["functional-test-non-promotion"],
+        },
+        "scope": {
+            "allowed_symbols": [PDNO],
+            "allowed_asset_classes": ["KR_STOCK"],
+            "allowed_timeframes": ["5m"],
+            "allowed_brokers": ["kis"],
+        },
+    })
+    artifact_hash = compute_strategy_artifact_hash(artifact)
+    instance = seal_strategy_instance({
+        **asset,
+        "instanceId": instance_id,
+        "pluginId": "breakout",
+        "sourceStrategyId": artifact_id,
+        "sourceArtifactHash": artifact_hash,
+        "qualifiedSymbol": PDNO,
+        "qualifiedTimeframe": "5m",
+        "realtimeMarketDataProvider": "kis",
+        "brokerId": "kis",
+        "schemaVersion": "strategy-instance-template-v1",
+        "immutable": True,
+        "parameters": parameters,
+        "runtimeMarketDataContract": market,
+        "qualification": {"promotionEligible": False, "evidenceClass": "FUNCTIONAL_TEST_NON_PROMOTION"},
+    })
+    artifact_path = directory / "breakout.json"
+    instance_path = directory / "breakout-instance.json"
+    artifact_bytes = contract.canonical_json_bytes(artifact)
+    instance_bytes = contract.canonical_json_bytes(instance)
+    artifact_path.write_bytes(artifact_bytes)
+    instance_path.write_bytes(instance_bytes)
+    return {
+        "APPROVED_ARTIFACT_ID": artifact_id,
+        "APPROVED_INSTANCE_ID": instance_id,
+        "APPROVED_ARTIFACT_PATH": artifact_path,
+        "APPROVED_INSTANCE_PATH": instance_path,
+        "APPROVED_ARTIFACT_CONTENT_HASH": artifact_hash,
+        "APPROVED_ARTIFACT_FILE_SHA256": contract.sha256_hex(artifact_bytes),
+        "APPROVED_INSTANCE_CONTENT_HASH": compute_strategy_instance_hash(instance),
+        "APPROVED_INSTANCE_FILE_SHA256": contract.sha256_hex(instance_bytes),
+    }
 
 
 def _evaluation(publication, when: datetime) -> dict[str, object]:
@@ -53,16 +143,18 @@ def _evaluation(publication, when: datetime) -> dict[str, object]:
 class KisDomesticFunctionalContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        directory = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.enterClassContext(patch.multiple(contract, **_synthetic_publication(directory)))
         cls.publication = verify_kis_domestic_functional_publication()
 
-    def test_approved_existing_strategy_core_publication_is_exactly_bound(self) -> None:
+    def test_pinned_strategy_core_publication_is_exactly_bound(self) -> None:
         publication = self.publication
-        self.assertEqual(APPROVED_ARTIFACT_ID, publication.artifact["id"])
-        self.assertEqual(APPROVED_INSTANCE_ID, publication.instance["instanceId"])
-        self.assertEqual(APPROVED_ARTIFACT_CONTENT_HASH, publication.artifact_content_hash)
-        self.assertEqual(APPROVED_ARTIFACT_FILE_SHA256, publication.artifact_file_sha256)
-        self.assertEqual(APPROVED_INSTANCE_CONTENT_HASH, publication.instance_content_hash)
-        self.assertEqual(APPROVED_INSTANCE_FILE_SHA256, publication.instance_file_sha256)
+        self.assertEqual(contract.APPROVED_ARTIFACT_ID, publication.artifact["id"])
+        self.assertEqual(contract.APPROVED_INSTANCE_ID, publication.instance["instanceId"])
+        self.assertEqual(contract.APPROVED_ARTIFACT_CONTENT_HASH, publication.artifact_content_hash)
+        self.assertEqual(contract.APPROVED_ARTIFACT_FILE_SHA256, publication.artifact_file_sha256)
+        self.assertEqual(contract.APPROVED_INSTANCE_CONTENT_HASH, publication.instance_content_hash)
+        self.assertEqual(contract.APPROVED_INSTANCE_FILE_SHA256, publication.instance_file_sha256)
         self.assertEqual("breakout", publication.artifact["plugin"])
         self.assertFalse(publication.artifact["traderContract"]["canPlaceOrders"])
         self.assertFalse(publication.artifact["promotionEligible"])
@@ -76,6 +168,18 @@ class KisDomesticFunctionalContractTest(unittest.TestCase):
         self.assertEqual("5000", envelope["ownerLossMustRemainBelowKrw"])
         self.assertFalse(envelope["terminalVerifierAvailable"])
         self.assertEqual(64, len(publication.contract_envelope_hash))
+
+    def test_publication_fails_closed_for_changed_raw_or_canonical_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            replacement = Path(directory) / "changed.json"
+            replacement.write_bytes(contract.APPROVED_ARTIFACT_PATH.read_bytes() + b"\n")
+            with patch.object(contract, "APPROVED_ARTIFACT_PATH", replacement):
+                with self.assertRaisesRegex(KisDomesticFunctionalContractBlocked, "artifact raw file SHA changed"):
+                    verify_kis_domestic_functional_publication()
+
+        with patch.object(contract, "APPROVED_INSTANCE_CONTENT_HASH", "0" * 64):
+            with self.assertRaisesRegex(KisDomesticFunctionalContractBlocked, "instance canonical hash changed"):
+                verify_kis_domestic_functional_publication()
 
     def test_semantic_substitution_is_rejected_even_as_an_opaque_copy(self) -> None:
         artifact = copy.deepcopy(self.publication.artifact)
