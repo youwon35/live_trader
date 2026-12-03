@@ -15,6 +15,7 @@ from typing import Any, Callable, Literal, Mapping
 from zoneinfo import ZoneInfo
 
 from trading_runtime import compare_futures_policy_to_broker
+from trading_runtime.order_coordination import CoordinationError
 
 from .live_adapters import (
     BINANCE_FUTURES_TEST_ORDER_ENDPOINT,
@@ -2979,18 +2980,21 @@ class LiveBrokerRouter:
         self._order_coordination = LiveOrderCoordination(order_coordinator)
         self._coordination_funds_reader = coordination_funds_reader or read_dispatch_funds
 
-    def _coordinated_send(self, intent, submit, *, protection=False):
+    def _coordinated_send(self, intent, submit, *, protection=False, capital_wire_credential_hash=None):
         from .order_coordination import current_coordination_context
         from trading_runtime.order_coordination import CoordinationError
         context = current_coordination_context()
         owner_id = self.coordination_owner_id or context.get("ownerId")
         route = str(intent.get("broker_id") or intent.get("broker") or ("binance-futures" if protection else ""))
+        capital_options = ({"capital_wire_credential_hash": capital_wire_credential_hash}
+                           if capital_wire_credential_hash is not None else {})
         try:
             return self._order_coordination.dispatch(owner_id=owner_id,
                 route=route,
                 intent=intent, submit=submit, budget_evidence=context.get("budgetEvidence"),
                 funds_reader=self._coordination_funds_reader,
-                reducing_only=protection or intent.get("risk_reducing") is True)
+                reducing_only=protection or intent.get("risk_reducing") is True,
+                **capital_options)
         except CoordinationError as exc:
             raise BrokerNotReadyError(exc.code) from exc
 
@@ -3207,10 +3211,44 @@ class LiveBrokerRouter:
                 with ordinary_binance_final_mutation_boundary(
                     operation="SPOT_PLACE_ORDER"
                 ):
-                    return self._coordinated_send(self._binance_coordination_intent(normalized_intent), lambda: send_binance_signed_request(
-                        lambda: build_binance_spot_order_request(normalized_intent),
-                        retry_timestamp_error=normalized_intent.get("shared_cash_order") is not True))
-            except BinanceOrderAuthorityError as exc:
+                    from .order_coordination import current_coordination_context
+                    from .portfolio_capital import is_operational_binance_buy, spot_order_capital_wire
+
+                    owner = self.coordination_owner_id or current_coordination_context().get("ownerId")
+                    checked_intent = self._binance_coordination_intent(normalized_intent)
+                    build_request = lambda: build_binance_spot_order_request(normalized_intent)
+                    options = {}
+                    if is_operational_binance_buy(owner, broker_id, checked_intent):
+                        credential_hash, wire_order = spot_order_capital_wire(build_request())
+                        if (wire_order.get("side") != "BUY" or wire_order.get("symbol") != checked_intent.get("symbol")
+                                or wire_order.get("newClientOrderId") != checked_intent["identifier"]):
+                            raise BrokerNotReadyError("CAPITAL_BINANCE_SPOT_WIRE_ORDER_CHANGED")
+                        checked_intent["order_type"] = wire_order.get("type")
+                        if checked_intent["order_type"] == "MARKET":
+                            checked_intent["quote_order_qty"] = wire_order.get("quoteOrderQty")
+                            checked_intent.pop("quoteOrderQty", None)
+                        elif checked_intent["order_type"] == "LIMIT":
+                            checked_intent["quantity"] = wire_order.get("quantity")
+                            checked_intent["price"] = wire_order.get("price")
+                        def approved_request():
+                            request = build_request()
+                            current_credential_hash, current_wire_order = spot_order_capital_wire(request)
+                            if current_credential_hash != credential_hash:
+                                raise BrokerNotReadyError("CAPITAL_BINDING_CREDENTIAL_CHANGED")
+                            if current_wire_order != wire_order:
+                                raise BrokerNotReadyError("CAPITAL_BINANCE_SPOT_WIRE_ORDER_CHANGED")
+                            return request
+
+                        options["capital_wire_credential_hash"] = credential_hash
+                        sender = approved_request
+                    else:
+                        sender = build_request
+                    return self._coordinated_send(
+                        checked_intent, lambda: send_binance_signed_request(
+                            sender, retry_timestamp_error=normalized_intent.get("shared_cash_order") is not True,
+                        ), **options,
+                    )
+            except (BinanceOrderAuthorityError, CoordinationError) as exc:
                 raise BrokerNotReadyError(str(exc)) from exc
         if broker_id == "binance-futures":
             try:

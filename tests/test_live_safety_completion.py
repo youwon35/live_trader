@@ -791,7 +791,6 @@ class LiveSafetyCompletionTests(unittest.TestCase):
             result = state.save_environment_settings(
                 {
                     "BINANCE_API_SECRET": "never-log-this-secret",
-                    "LIVE_TRADER_ENABLE_REAL_ORDERS": False,
                 }
             )
 
@@ -847,21 +846,21 @@ class LiveSafetyCompletionTests(unittest.TestCase):
             patch.object(
                 env_settings, "save_env_settings", return_value=after
             ) as save,
+            patch.object(state, "disarm_real_orders_for_process_start") as disarm,
             patch.object(state, "append_audit"),
             patch.object(state, "snapshot", return_value={}),
         ):
             result = state.save_environment_settings(
                 {
                     "KIS_APP_KEY": "rotated-secret",
-                    "LIVE_TRADER_ENABLE_REAL_ORDERS": True,
                 },
                 confirmed=True,
             )
 
         self.assertTrue(result["ok"])
         self.assertTrue(result["real_orders_forced_disabled"])
-        submitted = save.call_args.args[0]
-        self.assertIs(False, submitted["LIVE_TRADER_ENABLE_REAL_ORDERS"])
+        disarm.assert_called_once_with()
+        save.assert_called_once_with({"KIS_APP_KEY": "rotated-secret"})
         self.assertTrue(state.STATE["new_entries_blocked"])
         self.assertTrue(state.STATE["manual_new_entries_blocked"])
         self.assertTrue(state.STATE["dry_run"])
@@ -1150,10 +1149,16 @@ class LiveSafetyCompletionTests(unittest.TestCase):
         "BINANCE_BASE_URL":"https://api.binance.com"})
     def test_real_intent_fresh_preflight_reaches_runtime_authorization(self) -> None:
         from live_trader.account_profiles import saved_account_profiles
+        from live_trader import portfolio_capital
+        from trading_runtime.order_coordination import OrderCoordinator
+        from test_portfolio_capital_approval import fixture_spot_capital_binding
         account = next(row for row in saved_account_profiles(state.runtime_settings()) if row["brokerId"] == "binance")
-        reviewed_deployment = {"route":"binance", "accountId":account["accountBindingId"], "permissions":{
+        reviewed_deployment = {"deploymentId": "dep-real-e2e", "revision": 2, "environment": "LIVE",
+            "route":"binance", "accountId":account["accountBindingId"], "permissions":{
             "liveAccountProfileId":account["profileId"], "liveAccountFingerprint":account["accountFingerprint"],
-            "liveAccountCredentialConfigurationHash":account["credentialConfigurationHash"]}}
+            "liveAccountCredentialConfigurationHash":account["credentialConfigurationHash"],
+            "liveReviewBindingHash": "d" * 64,
+            "liveCapitalPolicy": {"basis": "ACCOUNT_AVAILABLE_CASH", "percent": "60"}}}
         strategy = {
             "deployment_id": "dep-real-e2e",
             "strategy_id": "strategy-real-e2e",
@@ -1198,7 +1203,7 @@ class LiveSafetyCompletionTests(unittest.TestCase):
             "lifecycle": "before-live-small",
             "environment": "LIVE",
             "mode": "SMALL_LIVE",
-            "executionPermissionDigest": "f" * 64,
+            "executionPermissionDigest": state._normalized_execution_permission_digest(reviewed_deployment["permissions"]),
             "strategyArtifact": dict(strategy["artifact_reference"]),
             "portfolioArtifact": {
                 "artifactId": "",
@@ -1323,6 +1328,10 @@ class LiveSafetyCompletionTests(unittest.TestCase):
                 state, "append_audit"
             ), patch.object(
                 state, "LiveBrokerRouter", router_factory
+            ), patch.object(state, "APP_DATA_ROOT", Path(directory)), patch.object(
+                portfolio_capital, "OrderCoordinator", return_value=OrderCoordinator(Path(directory) / "portfolio.sqlite3")
+            ), patch.object(
+                portfolio_capital, "read_binance_spot_capital_account", return_value=(None, fixture_spot_capital_binding("fixture-key"))
             ), patch.object(state, "DeploymentStore", return_value=SimpleNamespace(get=lambda deployment_id: reviewed_deployment)):
                 preflight_result = state.run_final_preflight(
                     "dep-real-e2e",

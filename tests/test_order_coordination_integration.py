@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from trading_runtime.order_coordination import CoordinationError, OrderCoordinator, canonical_request_hash
 from live_trader.order_coordination import LiveOrderCoordination, live_order_coordination_context, read_dispatch_funds
+from test_portfolio_capital_approval import fixture_spot_capital_binding, fixture_spot_capital_grant
 
 
 class LiveCoordinationTests(unittest.TestCase):
@@ -15,6 +16,7 @@ class LiveCoordinationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.env = patch.dict("os.environ", {"LOCALAPPDATA": self.temp.name, "BINANCE_API_KEY": "synthetic-key",
+            "BINANCE_API_SECRET": "synthetic-secret",
             "UPBIT_ACCESS_KEY": "synthetic-upbit-key", "KIS_ACCOUNT_NO": "12345678", "KIS_ACCOUNT_PRODUCT_CODE": "01"})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -249,8 +251,10 @@ class LiveCoordinationTests(unittest.TestCase):
     def test_normal_monitor_stop_status_does_not_clear_filled_exposure(self):
         self.assertFalse(self.live.retirement_status("live-runtime:1")["retained"])
         self.assertFalse(self.c.path.exists())
+        fixture_spot_capital_grant(self.c, "live-runtime:1", key="synthetic-key")
         self.live.dispatch(owner_id="live-runtime:1", route="binance", intent=self.intent,
-            submit=lambda: {"orderId": 123, "status": "FILLED"}, budget_evidence=self.funds())
+            submit=lambda: {"orderId": 123, "status": "FILLED"},
+            budget_evidence=self.funds(capitalBinding=fixture_spot_capital_binding("synthetic-key")))
         view = self.live.retirement_status("live-runtime:1")
         self.assertTrue(view["retained"])
         self.assertEqual(1, view["unreconciledIntentCount"])
@@ -312,8 +316,10 @@ class LiveCoordinationTests(unittest.TestCase):
 
     def test_router_final_binance_spot_boundary_uses_coordination(self):
         from live_trader.brokers import LiveBrokerRouter, BrokerNotReadyError
+        fixture_spot_capital_grant(self.c, "live-runtime:1", key="synthetic-key")
         router = LiveBrokerRouter(coordination_owner_id="live-runtime:1", order_coordinator=self.c,
-                                  coordination_funds_reader=lambda _: self.funds())
+                                  coordination_funds_reader=lambda _: self.funds(
+                                      capitalBinding=fixture_spot_capital_binding("synthetic-key")))
         sender = Mock(return_value={"orderId": 123, "status": "NEW"})
         with patch("live_trader.brokers.real_orders_enabled", return_value=True), \
              patch("live_trader.brokers.normalize_binance_spot_intent", side_effect=lambda value: value), \

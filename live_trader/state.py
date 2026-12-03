@@ -27431,6 +27431,38 @@ def _prepare_operational_runtime_session(
     )
     runtime_key = str((runtime_scope or {}).get("runtimeScopeId") or profile_id)
     previous_session_id = str((STATE.get("active_runtime_session_ids") or {}).get(runtime_key) or "")
+    capital_options = {}
+    capital_metadata = {}
+    if mode in {"SMALL_LIVE", "FULL_LIVE"} and strategy_broker_id(strategy) == "binance":
+        from .portfolio_capital import approve_live_binance_capital
+        source = Path(str(strategy.get("artifact_source_path") or ""))
+        deployment = DeploymentStore(source.parent).get(actual_deployment)
+        if (
+            not isinstance(deployment, dict) or runtime_scope is None
+            or deployment.get("revision") != deployment_binding.get("revision")
+            or _normalized_execution_permission_digest(deployment.get("permissions") or {})
+            != deployment_binding.get("executionPermissionDigest")
+        ):
+            raise ValueError("LIVE_CAPITAL_EXACT_REVIEW_REQUIRED")
+
+        def current_capital_review():
+            return (
+                _current_live_deployment_binding(strategy, require_store=True) == deployment_binding
+                and OPERATIONAL_GOVERNANCE.preflight_validity(preflight_id).get("valid") is True
+            )
+
+        session_id = f"live-session-{secrets.token_hex(16)}"
+        approval = approve_live_binance_capital(
+            APP_DATA_ROOT, deployment=deployment, scope=runtime_scope, session_id=session_id,
+            review_current=current_capital_review,
+        )
+        capital_options["session_id"] = session_id
+        capital_metadata["capitalApproval"] = {
+            key: approval[key] for key in (
+                "grantId", "wallet", "currency", "unitScale", "principalUnits", "bindingRevision",
+                "limitRevision", "created", "executionOwnerId", "executionPrincipalUnits",
+            )
+        }
     session = OPERATIONAL_GOVERNANCE.create_runtime_session(
         deployment_id=manifest.deployment_id,
         deployment_manifest_hash=manifest.manifest_hash,
@@ -27440,6 +27472,7 @@ def _prepare_operational_runtime_session(
         preflight_snapshot_id=preflight_id if mode in {"SMALL_LIVE", "FULL_LIVE"} else "",
         metadata={
             **(runtime_scope or {}),
+            **capital_metadata,
             "previousRuntimeSessionId": previous_session_id,
             "portfolioId": str((strategy.get("portfolio_gate") or {}).get("portfolioId") or ""),
             "strategyId": str(strategy.get("strategy_id") or ""),
@@ -27455,6 +27488,7 @@ def _prepare_operational_runtime_session(
                 else {}
             ),
         },
+        **capital_options,
     )
     session = OPERATIONAL_GOVERNANCE.transition_runtime_session(
         session.session_id,

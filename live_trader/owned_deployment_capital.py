@@ -11,6 +11,7 @@ from pathlib import Path
 import json, sqlite3
 from contextlib import contextmanager
 from trading_runtime.artifact_governance import stable_sha256
+from trading_runtime.order_coordination import currency_units
 from .native_spot_quantity import decimal_value
 
 SCHEMA="live-owned-capital-v1"
@@ -57,7 +58,27 @@ class OwnedCapitalStore:
             with db:yield db
         finally:db.close()
 
-    def initialize(self,scope,observation,*,now=None):
+    def reviewed_initial_principal(self, review):
+        """Recover only the exact prior principal under the same reviewed scope."""
+        db = self._read()
+        if db is None:
+            return None
+        try:
+            row = db.execute(
+                "SELECT scope_json,principal,occurred_at,content_hash FROM principals WHERE deployment_id=?",
+                (review["deploymentId"],),
+            ).fetchone()
+        finally:
+            db.close()
+        if row is None:
+            return None
+        scope = json.loads(row[0])
+        if (not isinstance(scope, dict) or any(scope.get(key) != value for key, value in review.items())
+                or stable_sha256({"scope": scope, "principal": row[1], "occurredAt": row[2]}) != row[3]):
+            raise ValueError("LIVE_CAPITAL_EXISTING_PRINCIPAL_BINDING_INVALID")
+        return decimal_value(row[1], "prior reviewed principal", positive=True)
+
+    def initialize(self,scope,observation,*,now=None,approved_principal=None):
         """Call only from the user's reviewed manual start; never an inactive import."""
         now=now or datetime.now(timezone.utc)
         if observation.get("accountBinding")!="SAVED_CREDENTIAL_CONFIGURATION_OBSERVED" or observation.get("profileId")!=scope["accountProfileId"] or observation.get("currency")!=scope["quoteCurrency"] or observation.get("openOrders")!="SYMBOL_NONE_OBSERVED":
@@ -68,7 +89,8 @@ class OwnedCapitalStore:
         with localcontext() as context:
             context.prec=2048
             available=decimal_value(observation.get("availableCash"),"initial available cash",positive=True)
-            principal=available*decimal_value(scope["capitalPercent"],"capital percent")/100
+            principal=(available*decimal_value(scope["capitalPercent"],"capital percent")/100
+                       if approved_principal is None else decimal_value(approved_principal, "shared approved principal", positive=True))
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -80,6 +102,8 @@ class OwnedCapitalStore:
             prior=db.execute("SELECT scope_json,principal FROM principals WHERE deployment_id=?",(scope["deploymentId"],)).fetchone()
             if prior:
                 if json.loads(prior[0])!=scope:raise ValueError("OWNED_CAPITAL_SCOPE_CHANGED")
+                if approved_principal is not None and currency_units(prior[1], unit_scale=8, reserve=False) != currency_units(principal, unit_scale=8, reserve=False):
+                    raise ValueError("LIVE_CAPITAL_EXISTING_PRINCIPAL_MISMATCH")
                 return self.project(scope,{})
             # Existing allocations reserve principal until an explicit audited release
             # exists. Never silently reuse all cash for another deployment.

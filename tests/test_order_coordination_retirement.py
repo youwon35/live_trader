@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from trading_runtime.order_coordination import OrderCoordinator, CoordinationError
 from live_trader.order_coordination import LiveOrderCoordination
 from live_trader.order_coordination_retirement import OrdinaryRetirementReader, capture_ordinary_worker, ordinary_worker_stopped
+from test_portfolio_capital_approval import fixture_spot_capital_binding, fixture_spot_capital_grant
 
 
 class FakeTruth:
@@ -42,6 +43,7 @@ class OrdinaryRetirementTests(unittest.TestCase):
         self.core = OrderCoordinator(self.path)
         self.live = LiveOrderCoordination(self.core)
         self.owner = "live-runtime:durable-session"
+        fixture_spot_capital_grant(self.core, self.owner, key="synthetic")
         self.reader = FakeTruth()
         self.sender = Mock()
 
@@ -56,7 +58,9 @@ class OrdinaryRetirementTests(unittest.TestCase):
         self.sender.return_value = response
         self.live.dispatch(owner_id=self.owner, route=route, intent=intent, submit=self.sender,
             budget_evidence={"currency": "USDT", "available": "1000", "required": "10",
-                             "observedAt": time.time(), "unitScale": 8}, reducing_only=protection)
+                             "observedAt": time.time(), "unitScale": 8,
+                             "capitalBinding": fixture_spot_capital_binding("synthetic")},
+            reducing_only=protection or (route == "binance" and side == "SELL"))
         self.reader.orders[client] = {"known": True, "symbol": symbol, "clientOrderId": client,
             "brokerOrderId": response["orderId"], "side": side, "status": state,
             "filledQuantity": quantity if state == "FILLED" else "0", "baseCommissionKnown": True,

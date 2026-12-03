@@ -162,13 +162,19 @@ class LiveOrderCoordination:
         return expected
 
     def dispatch(self, *, owner_id, route, intent, submit, budget_evidence=None,
-                 funds_reader=None, reducing_only=False):
+                 funds_reader=None, reducing_only=False, capital_wire_credential_hash=None):
+        from .portfolio_capital import is_operational_binance_buy, record_binance_dispatch_binding
+        from trading_runtime.portfolio_observation import BinanceSpotBinding
+
         if not isinstance(owner_id, str) or not owner_id.strip():
             raise CoordinationError("COORDINATION_RUNTIME_OWNER_REQUIRED")
         if owner_id.startswith("live-runtime:") and owner_id in self.retirement_journal.stopped_owners():
             raise CoordinationError("COORDINATION_STOPPED_OWNER_CANNOT_SUBMIT")
         self.coordinator.assert_new_orders_enabled()
         symbol = str(intent.get("symbol") or "").upper()
+        capital_required = is_operational_binance_buy(owner_id, route, intent)
+        if capital_required and reducing_only:
+            raise CoordinationError("CAPITAL_BINANCE_SPOT_BUY_CANNOT_REDUCE")
         prior_scopes = {s["scope_key"] for s in self.coordinator.list_owned(owner_id=owner_id)["scopes"]
                         if s["status"] == "CLAIMED"}
         if reducing_only:
@@ -180,18 +186,30 @@ class LiveOrderCoordination:
                             or intent.get("client_algo_id") or "").strip()
             if not client_id:
                 raise CoordinationError("COORDINATION_CLIENT_ORDER_ID_REQUIRED")
+            capital_options = {}
             if reducing_only:
                 funds = {"currency": "USDT" if route in {"binance", "binance-futures", "BINANCE_SPOT", "BINANCE_USDM_FUTURES"} else "KRW",
                          "required": "0", "available": "0", "observedAt": 0, "unitScale": 8}
             else:
-                funds = budget_evidence if budget_evidence is not None else funds_reader(intent) if funds_reader is not None else None
+                if capital_required and funds_reader is read_dispatch_funds:
+                    funds = read_dispatch_funds(intent, require_capital_binding=True)
+                else:
+                    funds = budget_evidence if budget_evidence is not None else funds_reader(intent) if funds_reader is not None else None
                 if not isinstance(funds, dict) or funds.get("unitScale", 8) != 8:
                     raise CoordinationError("COORDINATION_FRESH_FUNDS_REQUIRED")
+                if capital_required:
+                    binding = funds.get("capitalBinding")
+                    if not isinstance(binding, BinanceSpotBinding) or binding.proof is None:
+                        raise CoordinationError("CAPITAL_BINDING_UNKNOWN")
+                    if capital_wire_credential_hash is not None and binding.credential_hash != capital_wire_credential_hash:
+                        raise CoordinationError("CAPITAL_BINDING_CREDENTIAL_CHANGED")
+                    capital_options["capital_credential_hash"] = record_binance_dispatch_binding(self.coordinator, binding)
             receipt = self.coordinator.reserve_intent(scope_key=scope["scopeKey"], owner_id=owner_id,
                 intent_key=client_id, request_hash=canonical_request_hash(dict(intent)),
                 currency=funds.get("currency", ""), amount_units=currency_units(funds.get("required"), unit_scale=8),
                 available_units=currency_units(funds.get("available"), unit_scale=8, reserve=False), unit_scale=8,
-                observed_at=funds.get("observedAt"), external_client_order_id=client_id, reducing_only=reducing_only)
+                observed_at=funds.get("observedAt"), external_client_order_id=client_id, reducing_only=reducing_only,
+                **capital_options)
         except BaseException:
             if scope["scopeKey"] not in prior_scopes:
                 try:
@@ -321,7 +339,7 @@ class LiveOrderCoordination:
         )
 
 
-def read_dispatch_funds(intent):
+def read_dispatch_funds(intent, *, require_capital_binding=False):
     """Explicit per-order balance read; never used by page rendering or startup."""
     from . import brokers as b
     broker = str(intent.get("broker_id") or intent.get("broker") or "")
@@ -329,15 +347,35 @@ def read_dispatch_funds(intent):
         from .toss_adapter import dispatch_funds
         return dispatch_funds(intent)
     symbol, side = str(intent.get("symbol") or "").upper(), str(intent.get("side") or "").upper()
+    binding = None
     quantity = _positive(intent.get("quantity") or intent.get("qty"))
-    notional = _positive(intent.get("notional") or quantity * _positive(intent.get("price")))
+    if require_capital_binding:
+        from .live_adapters import normalize_side
+        from .portfolio_capital import read_binance_spot_capital_account
+        side = normalize_side(intent.get("side"))
+        if broker != "binance" or side != "BUY":
+            raise CoordinationError("CAPITAL_APPROVAL_WALLET_MISMATCH")
+        order_type = str(intent.get("order_type") or "MARKET").strip().upper()
+        if order_type == "MARKET":
+            quote = intent.get("quote_order_qty") or intent.get("quoteOrderQty")
+            if quote is None:
+                raise CoordinationError("CAPITAL_BINANCE_BOUNDED_QUOTE_REQUIRED")
+            notional = _positive(quote)
+        elif order_type == "LIMIT":
+            notional = quantity * _positive(intent.get("price"))
+        else:
+            raise CoordinationError("CAPITAL_BINANCE_BOUNDED_QUOTE_REQUIRED")
+        raw, binding = read_binance_spot_capital_account()
+    else:
+        notional = _positive(intent.get("notional") or quantity * _positive(intent.get("price")))
     currency = "KRW" if broker in {"upbit", "kis"} else "USDT"
     required = notional * Decimal("1.01")
     if broker == "binance":
         if not symbol.endswith("USDT"):
             raise CoordinationError("COORDINATION_QUOTE_SCOPE_UNSUPPORTED")
         currency = "USDT" if side == "BUY" else symbol[:-4]
-        raw = b.ensure_response_ok(broker, b.send_binance_signed_request(b.build_binance_account_request))
+        if binding is None:
+            raw = b.ensure_response_ok(broker, b.send_binance_signed_request(b.build_binance_account_request))
         rows = [r for r in raw.get("balances", []) if r.get("asset") == currency]
         if len(rows) != 1 or "free" not in rows[0]:
             raise CoordinationError("COORDINATION_AVAILABLE_BALANCE_UNKNOWN")
@@ -390,4 +428,5 @@ def read_dispatch_funds(intent):
     else:
         raise CoordinationError("COORDINATION_ROUTE_UNSUPPORTED")
     return {"currency": currency, "available": str(available), "required": str(required),
-            "observedAt": time.time(), "unitScale": 8}
+            "observedAt": binding.observed_at if binding is not None else time.time(), "unitScale": 8,
+            **({"capitalBinding": binding} if binding is not None else {})}

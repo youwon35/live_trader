@@ -3099,7 +3099,21 @@ class LiveContinuousController:
             # Publish only after the new reviewed scope and capital pass.
             if not publish:
                 return candidate,candidate.observe_manual_start_initialization()
-            candidate.initialize_at_reviewed_manual_start()
+            if runtime_type is NativeSpotRuntime and self.runtime_scope is not None and self.runtime_scope.broker_id == "binance":
+                from . import state
+                session_id = (state.STATE.get("active_runtime_session_ids") or {}).get(self.runtime_scope.runtime_id)
+                session = state.OPERATIONAL_GOVERNANCE.get_runtime_session(session_id) if session_id else None
+                approval = (session.metadata or {}).get("capitalApproval") if session is not None else None
+                if (not isinstance(approval, dict) or session.deployment_id != deployment_id
+                        or session.lifecycle not in {"STARTING", "RUNNING"}
+                        or approval.get("executionOwnerId") != "live-runtime:" + session_id
+                        or approval.get("unitScale") != 8 or type(approval.get("executionPrincipalUnits")) is not int):
+                    raise ValueError("LIVE_CAPITAL_APPROVED_RUNTIME_REQUIRED")
+                candidate.initialize_at_reviewed_manual_start(
+                    approved_principal=Decimal(approval["executionPrincipalUnits"]).scaleb(-approval["unitScale"]),
+                )
+            else:
+                candidate.initialize_at_reviewed_manual_start()
             if publish:
                 self._native_runtime = candidate
                 self.native_context_provider = candidate.context

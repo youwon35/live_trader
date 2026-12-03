@@ -106,13 +106,13 @@ class NativeSpotRuntime:
         if before!=stable_sha256(self.reader.settings):raise ValueError("NATIVE_CAPITAL_CREDENTIAL_CONFIGURATION_CHANGED")
         return scope
 
-    def initialize_at_reviewed_manual_start(self):
+    def initialize_at_reviewed_manual_start(self, *, approved_principal=None):
         scope=self.scope()
         observation=observe_native_spot(self.reader,sizing_from_artifact(self.specs[0].artifact)["quantityContract"],side="BUY")
         if scope["quoteCurrency"] == "USDT" and self.specs[0].provider == "binance":
             from .account_currency_limits import refresh_conversion_observation
             refresh_conversion_observation(self.reader, native_currency="USDT", broker_id="binance")
-        result=self.store.initialize(scope,observation)
+        result=self.store.initialize(scope,observation,approved_principal=approved_principal)
         self._position_context=result
         return result
 
