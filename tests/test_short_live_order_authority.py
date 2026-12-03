@@ -195,14 +195,15 @@ class AuthorityTests(unittest.TestCase):
 
     def test_actual_spot_builder_preserves_exact_client_id(self):
         tree = ast.parse((ROOT / "live_adapters.py").read_text(encoding="utf-8"))
-        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_binance_spot_order_request")
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                 and n.name in {"_binance_exact_spot_quote", "build_binance_spot_order_request"}]
         namespace = {"PreparedRequest": lambda **kwargs: types.SimpleNamespace(**kwargs),
                      "missing_env": lambda *_: [], "env_value": lambda key: "" if key == "BINANCE_BASE_URL" else "unit-test-placeholder",
                      "BINANCE_BASE_URL": "https://api.binance.com", "BINANCE_ORDER_ENDPOINT": "/api/v3/order",
                      "BINANCE_TEST_ORDER_ENDPOINT": "/api/v3/order/test", "normalize_side": lambda s: s.upper(),
                      "normalize_decimal_text": lambda s: str(s), "binance_timestamp_ms": lambda: 12345,
                      "sign_binance_query": lambda q, _: urllib.parse.urlencode(q), "urllib": __import__("urllib"), "re": __import__("re")}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "spot-builder-test", "exec"), namespace)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "spot-builder-test", "exec"), namespace)
         request = namespace["build_binance_spot_order_request"](self.native)
         parsed = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(request.url).query))
         self.assertEqual(self.order["clientOrderId"], parsed["newClientOrderId"])
@@ -213,6 +214,7 @@ class AuthorityTests(unittest.TestCase):
         router = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LiveBrokerRouter")
         place = next(n for n in router.body if isinstance(n, ast.FunctionDef) and n.name == "place_order")
         sent = []
+        self.order["symbol"] = self.native["symbol"] = "KRW-BTC"
         self.activate("UPBIT_KRW_SPOT")
         request = self.prepared(provider="upbit", endpoint="/v1/orders", url="https://api.upbit.com/v1/orders",
             body={"market": self.order["symbol"], "side": "bid", "ord_type": "limit", "identifier": self.order["clientOrderId"],
@@ -221,16 +223,18 @@ class AuthorityTests(unittest.TestCase):
             "build_upbit_order_request": lambda _: request, "ordinary_upbit_final_mutation_boundary": upbit.ordinary_upbit_final_mutation_boundary,
             "UpbitOrderAuthorityError": upbit.UpbitOrderAuthorityError, "send_prepared_request": lambda value: sent.append(value) or {"ok": True}}
         exec(compile(ast.Module(body=[helper, place], type_ignores=[]), "real-router-offline", "exec"), namespace)
+        fake_router = types.SimpleNamespace(_coordinated_send=lambda _, submit: submit(),
+                                           _prepared_coordination_intent=lambda intent, _: intent)
         snapshot = {"applicationInstanceLeaseHeld": True, "functionalAuthorityOpen": False,
                     "ordinaryRoutesClosed": True, "ordinaryMutationEnabled": False}
         with patch.object(upbit, "_snapshot", return_value=snapshot):
             with self.assertRaises(auth.ShortLiveAuthorityError):
-                namespace["place_order"](None, self.native)
+                namespace["place_order"](fake_router, self.native)
             with auth.short_live_dispatch(self.order, self.native, lambda _: True):
-                self.assertTrue(namespace["place_order"](None, self.native)["ok"])
+                self.assertTrue(namespace["place_order"](fake_router, self.native)["ok"])
             with auth.short_live_dispatch(self.order, self.native, lambda _: True):
                 with self.assertRaises(auth.ShortLiveAuthorityError):
-                    namespace["place_order"](None, {**self.native, "quantity": "99"})
+                    namespace["place_order"](fake_router, {**self.native, "quantity": "99"})
         self.assertEqual([request], sent)
 
     def test_domestic_wire_endpoint_and_native_code_are_required(self):

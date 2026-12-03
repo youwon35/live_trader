@@ -15,6 +15,16 @@ service = importlib.import_module(base.PACKAGE + ".read_only_preparation")
 account = importlib.import_module(base.PACKAGE + ".read_only_account")
 
 
+def _server_path_constants(tree):
+    names = {"_FUNCTIONAL_STATUS_PATHS", "_FUNCTIONAL_MUTATION_PATHS",
+             "_FUNCTIONAL_BOOTSTRAP_PATH", "_PORTFOLIO_CAPITAL_PATHS"}
+    assignments = [node for node in tree.body if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)]
+    namespace = {}
+    exec(compile(ast.Module(body=assignments, type_ignores=[]), "<server-paths>", "exec"), namespace)
+    return namespace
+
+
 class PreparationTests(unittest.TestCase):
     def setUp(self):
         import tempfile
@@ -104,10 +114,9 @@ class PreparationTests(unittest.TestCase):
     def test_real_post_route_authenticates_before_body_and_calls_only_preparation(self):
         tree=ast.parse((base.APP_ROOT/"live_trader/server.py").read_text(encoding="utf-8-sig"))
         method=next(node for cls in tree.body if isinstance(cls,ast.ClassDef) for node in cls.body if isinstance(node,ast.FunctionDef) and node.name=="do_POST")
-        paths_node=next(node.value for node in tree.body if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="_FUNCTIONAL_MUTATION_PATHS" for t in node.targets))
-        paths=eval(compile(ast.Expression(paths_node),"<paths>","eval"),{"frozenset":frozenset})
         run=Mock(side_effect=lambda payload: service.preparation_response(payload,roots=[self.root]))
-        namespace={"urlparse":urlparse,"_FUNCTIONAL_STATUS_PATHS":set(),"_FUNCTIONAL_MUTATION_PATHS":paths,"state":types.SimpleNamespace(read_only_order_preparation=run)}
+        namespace = _server_path_constants(tree)
+        namespace.update(urlparse=urlparse, state=types.SimpleNamespace(read_only_order_preparation=run))
         cls=ast.ClassDef(name="Handler",bases=[],keywords=[],body=[method],decorator_list=[]);ast.fix_missing_locations(cls)
         exec(compile(ast.Module(body=[cls],type_ignores=[]),"<isolated-http>","exec"),namespace)
         handler=namespace["Handler"]();handler.path="/api/preparation/preview";handler.read_json=Mock(return_value=self.request);handler.send_json=Mock();handler._authorize_functional_http=Mock(return_value=False)
@@ -120,11 +129,10 @@ class PreparationTests(unittest.TestCase):
     def test_dedicated_get_route_does_not_scan_legacy_candidates_and_requires_session(self):
         tree=ast.parse((base.APP_ROOT/"live_trader/server.py").read_text(encoding="utf-8-sig"))
         method=next(node for cls in tree.body if isinstance(cls,ast.ClassDef) for node in cls.body if isinstance(node,ast.FunctionDef) and node.name=="do_GET")
-        paths_node=next(node.value for node in tree.body if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="_FUNCTIONAL_STATUS_PATHS" for t in node.targets))
-        paths=eval(compile(ast.Expression(paths_node),"<paths>","eval"),{"frozenset":frozenset})
         with patch.object(service,"dedicated_preparation_roots",return_value=[self.root]), patch.object(base.service,"list_paper_candidates",side_effect=AssertionError("legacy scan forbidden")):
             run=Mock(side_effect=service.preparation_sources_response)
-            namespace={"urlparse":urlparse,"_FUNCTIONAL_STATUS_PATHS":paths,"_FUNCTIONAL_MUTATION_PATHS":set(),"_FUNCTIONAL_BOOTSTRAP_PATH":"/bootstrap","state":types.SimpleNamespace(read_only_preparation_sources=run)}
+            namespace = _server_path_constants(tree)
+            namespace.update(urlparse=urlparse, state=types.SimpleNamespace(read_only_preparation_sources=run))
             cls=ast.ClassDef(name="Handler",bases=[],keywords=[],body=[method],decorator_list=[]);ast.fix_missing_locations(cls)
             exec(compile(ast.Module(body=[cls],type_ignores=[]),"<isolated-get>","exec"),namespace)
             handler=namespace["Handler"]();handler.path="/api/preparation/sources";handler.send_json=Mock();handler._authorize_functional_http=Mock(return_value=False)
