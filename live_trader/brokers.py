@@ -160,6 +160,7 @@ def send_binance_signed_request(
     *,
     futures: bool = False,
     retry_timestamp_error: bool = True,
+    retry_authority_check: Callable[[], None] | None = None,
 ) -> dict[str, object]:
     from .short_live_order_authority import short_live_dispatch_present, validate_short_live_prepared_request
     prepared = builder()
@@ -169,6 +170,15 @@ def send_binance_signed_request(
     payload = response.get("json") if isinstance(response.get("json"), dict) else {}
     if not short_mutation and retry_timestamp_error and int(payload.get("code") or 0) == -1021:
         refresh_binance_time_offset(futures=futures)
+        if retry_authority_check is not None:
+            from trading_runtime.order_coordination import CoordinationError
+
+            try:
+                retry_authority_check()
+            except CoordinationError:
+                # The first request was definitively rejected. Keep that
+                # outcome when the fresh authority disallows a second POST.
+                return response
         response = send_prepared_request(builder())
     return response
 
@@ -3165,6 +3175,8 @@ class LiveBrokerRouter:
             raise BrokerNotReadyError("실행 시작 확인 또는 정확한 주문 예약 권한이 필요합니다.")
         broker_id = str(intent.get("broker_id") or intent.get("broker") or "").lower()
         needs_eligibility = targeted_symbol(intent.get("symbol"))
+        retry_check = getattr(self, "_order_authority_check", None)
+        retry_options = {"retry_authority_check": retry_check} if retry_check is not None else {}
         if needs_eligibility and broker_id not in {"toss", "kis", "binance", "binance-futures"}:
             raise BrokerNotReadyError("INSTRUMENT_ROUTE_UNVERIFIED")
         if broker_id == "toss":
@@ -3309,6 +3321,7 @@ class LiveBrokerRouter:
                     return self._coordinated_send(
                         checked_intent, lambda: send_binance_signed_request(
                             sender, retry_timestamp_error=normalized_intent.get("shared_cash_order") is not True,
+                            **retry_options,
                         ), **options,
                     )
             except (BinanceOrderAuthorityError, CoordinationError, InstrumentEligibilityError) as exc:
@@ -3380,7 +3393,7 @@ class LiveBrokerRouter:
                         except InstrumentEligibilityError as exc:
                             raise InstrumentOrderNotSent(exc.code) from exc
                     return self._coordinated_send(checked_intent,
-                        lambda: send_binance_signed_request(sender, futures=True), **options)
+                        lambda: send_binance_signed_request(sender, futures=True, **retry_options), **options)
             except (BinanceOrderAuthorityError, InstrumentEligibilityError) as exc:
                 raise BrokerNotReadyError(str(exc)) from exc
         if broker_id == "upbit":

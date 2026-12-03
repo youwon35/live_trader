@@ -98,6 +98,31 @@ class LiveCoordinationTests(unittest.TestCase):
         self.assertEqual("CANCELLED_BEFORE_SUBMIT", receipt["state"])
         self.assertTrue(receipt["reconciled"])
 
+    def test_binance_timestamp_retry_keeps_first_rejection_when_approval_expires(self):
+        from live_trader import brokers
+
+        rejection = {"ok": False, "statusCode": 400, "json": {"code": -1021}}
+        acknowledgement = {"ok": True, "statusCode": 200, "json": {"orderId": 123, "status": "NEW"}}
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                prepared = SimpleNamespace(method="POST")
+                builder = Mock(return_value=prepared)
+                effects = []
+
+                def check():
+                    effects.append("authority")
+                    if expired:
+                        raise CoordinationError("ENTRY_APPROVAL_EXPIRED")
+
+                with patch.object(brokers, "send_prepared_request", side_effect=[rejection, acknowledgement]) as send, \
+                     patch.object(brokers, "refresh_binance_time_offset", side_effect=lambda **_: effects.append("refresh")):
+                    result = brokers.send_binance_signed_request(builder, retry_authority_check=check)
+                self.assertEqual(["refresh", "authority"], effects)
+                self.assertEqual(1 if expired else 2, send.call_count)
+                self.assertEqual(send.call_count, builder.call_count)
+                self.assertIs(rejection if expired else acknowledgement, result)
+                self.assertEqual("REJECTED" if expired else "ACKNOWLEDGED", self.live._result(result)[0])
+
     def test_reducing_protection_needs_owned_scope_but_no_new_capital(self):
         protection = {"symbol": "SOLUSDT", "client_algo_id": "owned-stop", "close_position": True}
         reader = Mock(side_effect=AssertionError("no balance read for protection"))
