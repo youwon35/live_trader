@@ -4412,7 +4412,9 @@ def _kis_scoped_operational_dispatch_assessment(intent: object, *, broker_payloa
     controls_allowed, controls_reason = live_broker_dispatch_allowed(intent, dry_run=False)
     if not controls_allowed:
         raise ValueError(controls_reason)
-    allowed, reason, _authorization = operational_runtime_dispatch_allowed(intent)
+    allowed, reason, _authorization = operational_runtime_dispatch_allowed(
+        intent, pending_dispatch_key=str(broker_payload["identifier"]),
+    )
     if not allowed:
         raise ValueError(reason)
     _key, session = _active_session_for_intent(intent)
@@ -4420,7 +4422,11 @@ def _kis_scoped_operational_dispatch_assessment(intent: object, *, broker_payloa
         raise ValueError("kis-operational-exact-running-session-required")
     metadata = dict(session.metadata)
     context, _preflight = _kis_scoped_start_material("stock", session.mode,
-        str(metadata.get("portfolioId") or ""), str(session.deployment_id), str(metadata.get("strategyId") or ""), usd_operation="RENEWAL")
+        str(metadata.get("portfolioId") or ""), str(session.deployment_id), str(metadata.get("strategyId") or ""),
+        usd_operation="RENEWAL",
+        **({"require_fresh_preflight": False} if _authorization.get("operation") == "REDUCE_OWNED_POSITION"
+           and "preflight-expired" in _authorization.get("entryBlockedReasons", []) else {}),
+    )
     _require_kis_scoped_runtime_clock_integrity(context["runtimeScopeId"])
     validate_ticket(intent, settings=runtime_settings())
     lease = held_process_lease_status("live-trader:kis-account:" + context["wireAccountFingerprint"])
@@ -20198,8 +20204,8 @@ def evaluate_order_gate_with_report(
     if (
         not functional_execution
         and not direct_execution_ready(strategy)
-        and intent.side == "BUY"
         and revalidation.get("expired") is True
+        and (intent.side == "BUY" if dry_run else not futures_risk_reducing_verified(checks, intent))
     ):
         report = PreTradeRiskReport(
             report.checked_at,
@@ -20739,6 +20745,13 @@ def intent_readiness_blocker_count(
         )
     )
     scoped = reconciliation_summary or reconciliation_summary_for_broker(broker_id)
+    selected = strategy_for_order_intent(checks, intent)
+    required_permission = "live_eligible" if intent.mode == "FULL_LIVE" else "live_small_eligible"
+    if (_entry_expiry_only_strategy_eligibility(selected, required_permission)
+            and futures_risk_reducing_verified(checks, intent)):
+        # Readiness can proceed to the order gates for this exact reduction.
+        # Final admission independently verifies the owned deployment quantity.
+        checks = {**checks, "strategies": [*checks["strategies"], {**selected, required_permission: True}]}
     blockers = profile_readiness_blocker_count(
         checks,
         profile_id,
@@ -23463,7 +23476,78 @@ def functional_test_runtime_dispatch_allowed(
         )
 
 
-def operational_runtime_dispatch_allowed(intent: OrderIntent) -> tuple[bool, str, dict[str, Any]]:
+def _entry_expiry_only_strategy_eligibility(strategy: dict[str, Any], permission: str) -> bool:
+    revalidation = strategy.get("revalidation") or {}
+    if revalidation.get("expired") is not True or (revalidation.get("eligibilityBeforeExpiry") or {}).get(permission) is not True:
+        return False
+    portfolio = strategy.get("portfolio_gate") or {}
+    evidence = strategy.get("paper_portfolio_evidence_gate") or {}
+    qualification = strategy.get("paper_live_qualification_gate") or {}
+    return (not portfolio.get("active") or portfolio.get("allowed") is True) and all(
+        not gate.get("required") or gate.get("ready") is True for gate in (evidence, qualification)
+    )
+
+
+def _operational_owned_reduction_after_expiry(
+    intent: OrderIntent, *, runtime_key: str, broker_id: str, deployment_id: str, pending_dispatch_key: str,
+) -> bool:
+    """Verify the reviewed cash deployment's remaining position without submitting or refreshing authority."""
+    from .native_order_ticket import validate_native_ticket
+    from .verified_terminal_cache import terminal_identity
+
+    metadata = intent.metadata
+    if (broker_id not in {"binance", "upbit", "kis"} or intent.side != "SELL"
+            or not isinstance(metadata, dict) or not futures_risk_reducing_verified({}, intent)):
+        return False
+    manager = LIVE_CONTINUOUS_CONTROLLER
+    controller = manager.runtimes.get(runtime_key)
+    lease = manager._writer_leases.get(runtime_key)
+    native = getattr(controller, "_native_runtime", None)
+    active_scope = getattr(controller, "runtime_scope", None)
+    if (native is None or active_scope is None or lease is None or lease.held is not True
+            or active_scope.broker_id != broker_id or active_scope.deployment_id != deployment_id):
+        return False
+    try:
+        validate_native_ticket(intent)
+        scope = native.scope()
+        if (scope["deploymentId"] != deployment_id or scope["accountFingerprint"] != active_scope.account_fingerprint
+                or scope["credentialConfigurationHash"] != active_scope.credential_configuration_hash
+                or metadata.get("native_account_fingerprint") != scope["accountFingerprint"]
+                or (metadata.get("native_preflight") or {}).get("capitalScopeHash") != scope["scopeHash"]):
+            return False
+        specs = {spec.strategy_instance_id: spec for spec in native.specs}
+        member = specs.get(metadata.get("strategy_instance_id"))
+        if member is None or (member.strategy_id, member.symbol) != (intent.strategy_id, intent.symbol):
+            return False
+        rows = PROGRAM_LEDGER.order_dispatch_rows(1_000_000)
+        if len(rows) >= 1_000_000:
+            return False
+        for row in rows:
+            row_metadata = row.get("metadata") or {}
+            if row_metadata.get("deployment_id") != deployment_id:
+                continue
+            broker_order_id = str(row.get("broker_order_id") or "")
+            if broker_order_id in {"", "-"}:
+                if row.get("state") in {"risk_blocked", "adapter_blocked", "rejected"}:
+                    continue
+                if (pending_dispatch_key and row.get("idempotency_key") == pending_dispatch_key
+                        and row.get("state") == "dispatch_pending"):
+                    continue  # The currently checked reservation has not reached the broker.
+                return False
+            source = specs.get(row_metadata.get("strategy_instance_id"))
+            if source is None or native.terminal_cache.get(terminal_identity(scope, source, row)) is None:
+                return False
+        projection = native.store.project(scope, {})
+        owned = Decimal(projection["ownedPositions"][member.strategy_instance_id])
+        quantity = Decimal(str(intent.quantity))
+        return owned.is_finite() and quantity.is_finite() and 0 < quantity <= owned
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError):
+        return False
+
+
+def operational_runtime_dispatch_allowed(
+    intent: OrderIntent, *, pending_dispatch_key: str = "",
+) -> tuple[bool, str, dict[str, Any]]:
     """Revalidate immutable live session identity at the final side-effect edge."""
 
     if intent.mode not in {"SMALL_LIVE", "FULL_LIVE"}:
@@ -23477,7 +23561,7 @@ def operational_runtime_dispatch_allowed(intent: OrderIntent) -> tuple[bool, str
     ).strip().lower()
     profile_id = "stock" if broker_id == "kis" else "crypto"
     try:
-        _runtime_key, selected_session = _active_session_for_intent(intent)
+        runtime_key, selected_session = _active_session_for_intent(intent)
     except (OSError, sqlite3.Error, ValueError):
         return False, "operational-runtime-session-unreadable", {}
     session_id = str(getattr(selected_session, "session_id", "") or "")
@@ -23486,12 +23570,12 @@ def operational_runtime_dispatch_allowed(intent: OrderIntent) -> tuple[bool, str
     try:
         authorization = OPERATIONAL_GOVERNANCE.runtime_authorization(
             session_id,
-            # A runtime may stay alive longer than its launch preflight TTL.
-            # Revalidate freshness again at every broker side-effect edge so
-            # an expired launch approval cannot authorize a later order.
+            # Keep every recorded preflight check. Only the expiry reason can
+            # be handled by the separately verified owned-position exit path.
             require_fresh_preflight=True,
         )
-        if authorization.get("allowed") is not True:
+        preflight_expired = authorization.get("reasons") == ["preflight-expired"]
+        if authorization.get("allowed") is not True and not preflight_expired:
             return (
                 False,
                 "operational-runtime-authorization-blocked:"
@@ -23767,8 +23851,23 @@ def operational_runtime_dispatch_allowed(intent: OrderIntent) -> tuple[bool, str
         if strategy is None:
             return False, "operational-current-strategy-missing", authorization
         required_permission = "live_eligible" if intent.mode == "FULL_LIVE" else "live_small_eligible"
-        if strategy.get(required_permission) is not True:
+        eligible_before_expiry = _entry_expiry_only_strategy_eligibility(strategy, required_permission)
+        if strategy.get(required_permission) is not True and not eligible_before_expiry:
             return False, "operational-current-deployment-permission-revoked", authorization
+        revalidation = strategy_revalidation_status(
+            strategy, lifecycle_status=strategy.get("lifecycle_status"),
+        )
+        strategy_expired = eligible_before_expiry or (
+            not direct_execution_ready(strategy) and revalidation["expired"] is True
+        )
+        if preflight_expired or strategy_expired:
+            if not _operational_owned_reduction_after_expiry(
+                intent, runtime_key=runtime_key, broker_id=broker_id, deployment_id=str(manifest.deployment_id),
+                pending_dispatch_key=pending_dispatch_key,
+            ):
+                reason = ("operational-runtime-authorization-blocked:preflight-expired"
+                          if preflight_expired else "operational-strategy-revalidation-expired")
+                return False, reason, authorization
         current_inputs = _operational_manifest_inputs(strategy)
         if manifest.portfolio_artifact_hash:
             canonical_members = (current_inputs.get("metadata") or {}).get("strategyMembers") or []
@@ -23821,6 +23920,12 @@ def operational_runtime_dispatch_allowed(intent: OrderIntent) -> tuple[bool, str
             return False, "operational-config-revision-changed", authorization
         if current_inputs["config_hash"] != manifest.config_hash:
             return False, "operational-config-changed", authorization
+        if preflight_expired or strategy_expired:
+            reasons = (["preflight-expired"] if preflight_expired else []) + (
+                ["strategy-revalidation-expired"] if strategy_expired else []
+            )
+            authorization = {**authorization, "allowed": True, "reasons": [],
+                             "entryBlockedReasons": reasons, "operation": "REDUCE_OWNED_POSITION"}
         return True, "operational-runtime-authorized", authorization
     except (OSError, sqlite3.Error, ValueError) as exc:
         return False, f"operational-runtime-authorization-error:{type(exc).__name__}", {}
@@ -24146,7 +24251,7 @@ def dispatch_live_order_with_checkpoint(
         governance_allowed, governance_reason, governance_authorization = (
             functional_test_runtime_dispatch_allowed(intent)
             if functional_execution
-            else operational_runtime_dispatch_allowed(intent)
+            else operational_runtime_dispatch_allowed(intent, pending_dispatch_key=str(order.get("idempotency_key") or ""))
         )
         order["runtime_authorization"] = governance_authorization
         if not governance_allowed:
@@ -24391,6 +24496,24 @@ def dispatch_live_order_with_checkpoint(
                         from .kis_order_authority import kis_scoped_operational_dispatch_boundary
                         with kis_scoped_operational_dispatch_boundary(intent, broker_payload):
                             broker_response = LiveBrokerRouter(coordination_owner_id=coordination_owner_id).place_order(broker_payload)
+                    elif not functional_execution and not bool(order.get("dry_run")):
+                        from trading_runtime.order_coordination import CoordinationError
+
+                        def check_operational_authority():
+                            allowed, reason = live_broker_dispatch_allowed(intent, dry_run=False)
+                            if allowed:
+                                allowed, reason, current = operational_runtime_dispatch_allowed(
+                                    intent, pending_dispatch_key=str(order.get("idempotency_key") or ""),
+                                )
+                                current_session = current.get("session") or {}
+                                if allowed and current_session.get("sessionId") != coordination_session_id:
+                                    raise CoordinationError("operational-runtime-session-changed-before-submit")
+                            if not allowed:
+                                raise CoordinationError(reason)
+
+                        broker_response = LiveBrokerRouter(
+                            coordination_owner_id=coordination_owner_id, authority_check=check_operational_authority,
+                        ).place_order(broker_payload)
                     else:
                         broker_response = LiveBrokerRouter(coordination_owner_id=coordination_owner_id).place_order(broker_payload)
                     if broker_id == "kis":

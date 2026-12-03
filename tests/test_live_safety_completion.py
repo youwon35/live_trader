@@ -6,6 +6,7 @@ import copy
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1379,6 +1380,24 @@ class LiveSafetyCompletionTests(unittest.TestCase):
                 allowed, reason, authorization = (
                     state.operational_runtime_dispatch_allowed(intent)
                 )
+                with patch.dict(strategy, {
+                    "live_small_eligible": False,
+                    "revalidation": {
+                        "required": True, "expired": True,
+                        "validatedUntil": (datetime.now().astimezone() - timedelta(seconds=1)).isoformat(),
+                        "eligibilityBeforeExpiry": {"live_small_eligible": True},
+                    },
+                }):
+                    self.assertEqual(
+                        state.operational_runtime_dispatch_allowed(intent)[0:2],
+                        (False, "operational-strategy-revalidation-expired"),
+                    )
+                    with patch.object(state, "_operational_owned_reduction_after_expiry", return_value=True):
+                        closed_allowed, _, closed_auth = state.operational_runtime_dispatch_allowed(
+                            replace(intent, side="SELL"),
+                        )
+                    self.assertTrue(closed_allowed)
+                    self.assertEqual(closed_auth["entryBlockedReasons"], ["strategy-revalidation-expired"])
                 missing_instance_allowed, missing_instance_reason, _ = (
                     state.operational_runtime_dispatch_allowed(
                         OrderIntent(
@@ -1411,6 +1430,21 @@ class LiveSafetyCompletionTests(unittest.TestCase):
                 stale_allowed, stale_reason, _ = (
                     state.operational_runtime_dispatch_allowed(intent)
                 )
+                state.STATE["config_revision"] = 17
+                deadline = datetime.fromisoformat(
+                    preflight_result["preflight_snapshot"]["expiresAt"].replace("Z", "+00:00")
+                )
+                with patch.object(governance, "_clock", return_value=deadline):
+                    self.assertEqual(
+                        state.operational_runtime_dispatch_allowed(intent)[0:2],
+                        (False, "operational-runtime-authorization-blocked:preflight-expired"),
+                    )
+                    sell = replace(intent, side="SELL")
+                    with patch.object(state, "_operational_owned_reduction_after_expiry", return_value=True):
+                        closed_allowed, _, closed_auth = state.operational_runtime_dispatch_allowed(sell)
+                    self.assertTrue(closed_allowed)
+                    self.assertEqual(closed_auth["operation"], "REDUCE_OWNED_POSITION")
+                    self.assertEqual(closed_auth["entryBlockedReasons"], ["preflight-expired"])
 
             self.assertTrue(allowed, reason)
             self.assertTrue(authorization["allowed"])

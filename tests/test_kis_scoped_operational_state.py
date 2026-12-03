@@ -185,7 +185,7 @@ class ScopedStateWireTests(unittest.TestCase):
         self.preflight=SimpleNamespace(snapshot_hash='1'*64,expires_at=(datetime.now(timezone.utc)+timedelta(seconds=100)).isoformat())
         self.namespace={'__package__':'live_trader','Any':Any,'OrderIntent':OrderIntent,'datetime':datetime,'STATE':{'mode':'SMALL_LIVE','kill_switch':False,'new_entries_blocked':False},
             'live_broker_payload':lambda intent,**kw:{**self.payload,'quantity':intent.quantity,'price':intent.reference_price},
-            'live_broker_dispatch_allowed':lambda *a,**kw:(True,''),'operational_runtime_dispatch_allowed':lambda *a:(True,'',{}),
+            'live_broker_dispatch_allowed':lambda *a,**kw:(True,''),'operational_runtime_dispatch_allowed':lambda *a,**kw:(True,'',{}),
             '_active_session_for_intent':lambda intent:('runtime-alpha',self.session),'_kis_scoped_start_material':lambda *a,**kw:(copy.deepcopy(self.context),self.preflight),
             'runtime_settings':lambda:{},'LIVE_CONTINUOUS_CONTROLLER':SimpleNamespace(_writer_leases={'runtime-alpha':SimpleNamespace(held=True)}),
             'functional_test_account_fingerprint':lambda v:'0'*64,'kis_functional_test_account_id':lambda:'fixture-account',

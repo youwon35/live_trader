@@ -1337,12 +1337,6 @@ def normalize_strategy_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
     ):
         capabilities["liveEligible"] = True
         capabilities["liveSmallEligible"] = True
-    if revalidation["expired"]:
-        capabilities["liveSmallEligible"] = False
-        capabilities["liveEligible"] = False
-        capabilities["canSubmitOrder"] = False
-        capabilities["blockingFailReasons"] = list(dict.fromkeys([*capabilities.get("blockingFailReasons", []), "revalidation-expired"]))
-        capabilities["failReasons"] = list(dict.fromkeys([*capabilities.get("failReasons", []), "revalidation-expired"]))
     portfolio_candidate = _dict_value(artifact.get("portfolioCandidate") or artifact.get("portfolio_candidate"))
     candidate_required = bool(portfolio_candidate)
     candidate_blockers = _reason_list(portfolio_candidate.get("blockers"))
@@ -1549,6 +1543,20 @@ def normalize_strategy_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
         else:
             normalized_permissions["fail_reasons"] = list(dict.fromkeys([
                 *normalized_permissions["fail_reasons"], *direct_execution.get("issues", [])]))
+    if revalidation["expired"]:
+        # Expose the result before the time gate for an independently
+        # authorized owned exit. This field does not grant order authority.
+        eligible_source = not _is_ui_demo_artifact(artifact)
+        otherwise_live = eligible_source and capabilities["liveEligible"] is True
+        revalidation = {**revalidation, "eligibilityBeforeExpiry": {
+            "live_eligible": otherwise_live,
+            "live_small_eligible": otherwise_live or (eligible_source and capabilities["liveSmallEligible"] is True),
+        }}
+        capabilities["liveSmallEligible"] = False
+        capabilities["liveEligible"] = False
+        capabilities["canSubmitOrder"] = False
+        capabilities["blockingFailReasons"] = list(dict.fromkeys([*capabilities.get("blockingFailReasons", []), "revalidation-expired"]))
+        capabilities["failReasons"] = list(dict.fromkeys([*capabilities.get("failReasons", []), "revalidation-expired"]))
     backtester_badge = _backtester_verification_badge(normalized_permissions, final_test_status)
     if direct_execution.get("required"):
         backtester_badge = (

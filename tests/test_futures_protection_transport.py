@@ -302,6 +302,7 @@ class ProtectionTests(unittest.TestCase):
         router = FixtureRouter()
         router.coordination_owner_id = "fixture-owner"
         router._coordination_funds_reader = lambda *_: self.fail("protection must not require fixture funds")
+        router._order_authority_check = None
         coordinated = []
         def dispatch(**kwargs):
             coordinated.append(kwargs)

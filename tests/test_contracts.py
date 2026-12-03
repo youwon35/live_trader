@@ -34,6 +34,23 @@ from trading_runtime.professional_flow import build_lineage_manifest
 
 
 class StrategyContractTest(unittest.TestCase):
+    def test_revalidation_expiry_preserves_only_otherwise_eligible_exit_evidence(self):
+        artifact = {
+            "id": "expired", "symbol": "BTCUSDT", "marketType": "spot",
+            "capabilities": {"liveSmallEligible": True, "liveEligible": True},
+            "revalidation": {"required": True, "validatedUntil": "2020-01-01T00:00:00Z"},
+        }
+        expired = normalize_strategy_artifact(artifact)
+        self.assertFalse(can_live_small_use_artifact(expired))
+        self.assertFalse(can_live_use_artifact(expired))
+        self.assertEqual(expired["revalidation"]["eligibilityBeforeExpiry"], {
+            "live_small_eligible": True, "live_eligible": True,
+        })
+        revoked = normalize_strategy_artifact({**artifact, "_artifact_integrity": {"valid": False}})
+        self.assertEqual(revoked["revalidation"]["eligibilityBeforeExpiry"], {
+            "live_small_eligible": False, "live_eligible": False,
+        })
+
     def test_stored_validation_projection_does_not_overwrite_operational_state_or_raw_hash(self) -> None:
         raw = seal_strategy_artifact({
             "id": "same-source", "artifactType": "strategy", "symbol": "BTCUSDT",
