@@ -32,7 +32,9 @@ contracts = importlib.import_module(PACKAGE + '.contracts')
 from trading_runtime.artifact_governance import (DeploymentStore, artifact_reference, stable_sha256,
     seal_strategy_artifact, seal_strategy_instance, seal_portfolio_artifact, assert_verified_strategy_instance)
 from trading_runtime.strategy_runtime_eligibility import build_backtester_qualification, runtime_instance_payload
+from trading_runtime.portfolio_final_execution import EXECUTION_INPUTS_SCHEMA, _execution_instance_id
 from trading_runtime.portfolio_runtime import load_portfolio_runtime
+from test_native_spot_quantity import sizing
 
 SETTINGS = {'BINANCE_API_KEY':'offline-public-id', 'BINANCE_API_SECRET':'offline-secret'}
 
@@ -43,7 +45,9 @@ def write(path, data):
 def final_lock(scope, manifest):
     component = 'portfolioManifest' if scope == 'portfolio' else 'finalChampionManifest'
     manifest_sha = hashlib.sha256(json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    return {'id': 'offline-lock', 'scope': scope, 'openedNow': True, 'serverManifestSha256': 'a' * 64,
+    envelope = {'schemaVersion': 'backtester-server-sealed-manifest-v1', 'scope': scope, 'components': {component: manifest}}
+    envelope_sha = hashlib.sha256(json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {'id': 'offline-lock', 'scope': scope, 'openedNow': True, 'serverManifestSha256': envelope_sha,
         'serverManifestDigestSchema': 'backtester-server-sealed-manifest-v1',
         'serverManifestComponentSha256': {component: manifest_sha}}
 
@@ -57,7 +61,8 @@ def qualify(source, *, portfolio=False, final='pass', policy_version='backtester
         'metrics': metrics, 'gates': [{'status': final}]}
     source.update(promotionPolicy=policy, promotionPolicyHash=policy['policyHash'], metrics=metrics, finalTest=report)
     if portfolio:
-        manifest = {'schemaVersion': 'backtester-portfolio-final-manifest-v1'}
+        manifest = {**source.get('portfolioFinalManifest', {}), 'schemaVersion': 'backtester-portfolio-final-manifest-v1',
+                    'promotionPolicy': policy, 'promotionPolicyHash': policy['policyHash']}
         for key in ('rebalance', 'baseCurrency', 'cashPolicy', 'calendarPolicy', 'optimization', 'strategyAssignments', 'strategyInstanceTemplates'):
             if key in source.get('portfolio', {}):
                 manifest[key] = source['portfolio'][key]
@@ -74,7 +79,7 @@ def qualify(source, *, portfolio=False, final='pass', policy_version='backtester
         report.update(kind='final-test', strategyId=source['strategyId'], settings=settings, holdoutState='OPENED',
             championManifest=manifest, holdoutLock=final_lock('strategy', manifest),
             dataset={'symbol': source['symbol'], 'interval': source['timeframe'], 'dataArtifact': source['dataArtifact']})
-    if final == 'pass' and policy_version == 'backtester-promotion-policy-v1':
+    if final == 'pass' and policy_version == 'backtester-promotion-policy-v1' and (not portfolio or manifest.get('executionInputs')):
         source['backtesterQualification'] = build_backtester_qualification(source, portfolio=portfolio)
     return (seal_portfolio_artifact if portfolio else seal_strategy_artifact)(source)
 
@@ -99,6 +104,63 @@ def fixture(root, *, portfolio=False, mode='real', plugin='moving_average_cross'
         write(root / 'strategy-instances/one.json', instance)
         write(root / 'portfolios/one.json', result)
     return source, result
+
+
+def executable_portfolio_fixture(root, source):
+    assets, snapshots, templates, members = [], [], [], []
+    assignments, weights, quantity_hashes = {}, {}, {}
+    for asset in ('BTC', 'ETH'):
+        symbol = f'{asset}USDT'
+        execution_sizing = sizing(symbol=symbol, baseCurrency=asset)
+        original = qualify({
+            **source, 'id': f'portfolio-source-{asset}', 'symbol': symbol, 'executionSizing': execution_sizing,
+            'parameters': {**source['parameters'], 'executionTiming': 'next-open', 'executionSizing': execution_sizing},
+        })
+        write(root / f'{asset}.json', original)
+        template_id = f'si-{asset}'
+        template = seal_strategy_instance({
+            **runtime_instance_payload(original, artifact_reference(original)['artifactHash'], template_id),
+            'symbol': symbol, 'timeframe': '1m', 'brokerId': 'binance', 'marketDataProvider': 'binance',
+        })
+        write(root / 'strategy-instances' / f'{asset}.json', template)
+        templates.append(template)
+        asset_input = {'assetId': asset, 'snapshotId': asset, 'symbol': symbol, 'timeframe': '1m',
+                       'currency': 'USDT', 'brokerId': 'binance', 'marketDataProvider': 'binance'}
+        assets.append(asset_input)
+        snapshots.append({'datasetId': asset, 'symbol': symbol, 'timeframe': '1m'})
+        member_id = _execution_instance_id(asset, asset_input, template_id, original['id'])
+        quantity_hashes[member_id] = execution_sizing['quantityContract']['contractHash']
+        members.append({**template, 'instanceId': member_id, 'templateInstanceId': template_id,
+                        'strategyId': original['id'], 'sourceInstanceHash': assert_verified_strategy_instance(template),
+                        'sourceQuantityContractHash': quantity_hashes[member_id], 'currency': 'USDT',
+                        'positionSizeFraction': 1, 'data': {'datasetId': asset},
+                        'allocation': {'normalizedWeight': 0.5}})
+        assignments[asset], weights[asset] = [template_id], 50
+
+    portfolio = qualify({
+        'id': 'portfolio-one', 'schemaVersion': 'portfolio-artifact-v1', 'artifactType': 'portfolio',
+        'lifecycle_status': 'backtested', 'strategyInstances': members,
+        'portfolio': {'strategyMode': 'multi', 'resultBaseCurrency': 'USDT', 'baseCurrency': 'USDT',
+                      'assetIds': list(weights),
+                      'rebalance': 'daily', 'strategyAssignments': assignments, 'weights': weights,
+                      'strategyInstanceTemplates': templates},
+        'portfolioFinalManifest': {
+            'executionInputs': {'schemaVersion': EXECUTION_INPUTS_SCHEMA, 'strategyMode': 'multi', 'assets': assets},
+            'assetSnapshots': snapshots, 'executionProfile': {'executionTiming': 'next-open', 'fee': 0, 'slippage': 0},
+        },
+        'executionPolicy': {
+            'model': 'target-weight-diff-orders', 'orderTiming': 'next-open', 'feePercent': 0, 'slippagePercent': 0,
+            'orderGuard': 'pre-trade-risk-check-required',
+            'sharedCash': {'schemaVersion': 'shared-cash-rebalance-v1', 'schedule': 'daily', 'orderTiming': 'next-open',
+                           'strategyMode': 'multi', 'baseCurrency': 'USDT', 'timeframe': '1m', 'targetVolatility': 0,
+                           'minimumCashWeight': 0, 'weights': {key: 0.5 for key in quantity_hashes},
+                           'positionFractions': {key: 1 for key in quantity_hashes},
+                           'quantityContractHashes': quantity_hashes, 'quantityModel': 'native-spot-quantity-v1'},
+        },
+    }, portfolio=True)
+    write(root / 'portfolios/one.json', portfolio)
+    return json.loads((root / 'BTC.json').read_text(encoding='utf-8'))
+
 
 class DirectStrategyTests(unittest.TestCase):
     def setUp(self):
@@ -173,6 +235,14 @@ class DirectStrategyTests(unittest.TestCase):
         self.assertEqual(['strategy:source-one'], [row['candidateId'] for row in catalog['candidates']])
         self.assertIn('공유 현금', catalog['unavailable'][0]['reason'])
 
+    def test_historical_portfolio_remains_readable_and_cannot_be_newly_registered(self):
+        fixture(self.root, portfolio=True)
+        catalog = self.catalog()
+        self.assertEqual(['strategy:source-one'], [row['candidateId'] for row in catalog['candidates']])
+        self.assertIn('동결 입력', catalog['unavailable'][0]['reason'])
+        self.assertEqual('BTCUSDT', load_portfolio_runtime(self.root, 'portfolio-one').specs[0].symbol)
+        self.assertEqual([], DeploymentStore(self.root).list())
+
     def test_same_bar_breakout_is_absent_from_live_catalog_and_rejects_old_standalone(self):
         source, _ = fixture(self.root, plugin="breakout")
         with self.assertRaisesRegex(ValueError, "같은 봉 진입·청산"):
@@ -217,7 +287,7 @@ class DirectStrategyTests(unittest.TestCase):
         self.assertEqual(DeploymentStore(self.root).list(),[])
 
     def test_portfolio_runtime_spec_exactly_matches_direct_binding(self):
-        self.source, portfolio=fixture(self.root,portfolio=True)
+        self.source = executable_portfolio_fixture(self.root, self.source)
         result=self.register('portfolio:')
         deployment=DeploymentStore(self.root).get(result['deploymentId'])
         direct=service.assess(self.root,self.source,deployment,settings=SETTINGS)
@@ -302,7 +372,7 @@ class DirectStrategyTests(unittest.TestCase):
         self.assertTrue(service.binding_covers_spec(row,spec))
 
     def test_actual_controller_direct_gate_keeps_identity_and_futures_guards(self):
-        self.source, portfolio=fixture(self.root,portfolio=True)
+        self.source = executable_portfolio_fixture(self.root, self.source)
         result=self.register('portfolio:'); deployment=DeploymentStore(self.root).get(result['deploymentId'])
         direct=service.assess(self.root,self.source,deployment,settings=SETTINGS)
         row={'direct_execution':direct,'deployment_id':result['deploymentId'],

@@ -48,7 +48,6 @@ from trading_runtime import (
     AuditEvent,
     DeploymentStore,
     DurableControlState,
-    EvidenceStore,
     MarketEvent,
     OrderManagementSystem,
     build_idempotency_key,
@@ -56,8 +55,6 @@ from trading_runtime import (
     build_audit_event,
     artifact_content_hash,
     artifact_reference,
-    build_lineage_manifest,
-    build_live_execution_evidence,
     normalize_broker_execution,
     rebalance_decision,
     PolicyReplayEngine,
@@ -13867,168 +13864,6 @@ def ensure_live_deployment(
     return store, current or {}, portfolio_payload
 
 
-@_serialized_safety_mutation
-@_two_phase_kis_route_control("SETTINGS")
-def promote_strategy_to_live(strategy_id: str) -> dict[str, Any]:
-    strategy_id = str(strategy_id or "").strip()
-    if not strategy_id:
-        return {"ok": False, "reason": "strategy_id is required", "snapshot": snapshot()}
-
-    strategy_dir, artifact_path, payload, normalized = find_strategy_artifact_payload(strategy_id)
-    if strategy_dir is None or artifact_path is None or payload is None or normalized is None:
-        reason = f"전략 artifact를 찾을 수 없습니다: {strategy_id}"
-        append_audit("danger", "Live 승급 차단", reason)
-        return {"ok": False, "reason": reason, "snapshot": snapshot()}
-
-    lineage_blockers = (normalized.get("lineage") or {}).get("blockingIssues") if isinstance(normalized.get("lineage"), dict) else []
-    if lineage_blockers:
-        reason = f"Professional Flow lineage 무결성 실패: {', '.join(str(item) for item in lineage_blockers)}"
-        append_audit("danger", "Live 승급 차단", reason)
-        return {"ok": False, "reason": reason, "snapshot": snapshot()}
-
-    deployment_store, deployment, portfolio_payload = ensure_live_deployment(strategy_dir, payload, normalized)
-    current_status = normalize_lifecycle_status(deployment.get("lifecycle") or normalized.get("lifecycle_status"))
-    if current_status == "live":
-        return {"ok": True, "reason": "이미 live 상태입니다.", "snapshot": snapshot()}
-    if current_status != "before-live-small":
-        reason = f"before-live-small 상태에서만 live로 승급할 수 있습니다. 현재 상태: {current_status}"
-        append_audit("danger", "Live 승급 차단", reason)
-        return {"ok": False, "reason": reason, "snapshot": snapshot()}
-    deployment_permissions = dict(deployment.get("permissions") or {})
-    try:
-        current_strategy_reference = artifact_reference(payload)
-    except ValueError:
-        current_strategy_reference = {}
-    deployment_portfolio_reference = (
-        dict(deployment.get("portfolioArtifact"))
-        if isinstance(deployment.get("portfolioArtifact"), dict)
-        else {}
-    )
-    paper_qualification = load_pinned_paper_live_qualification(
-        strategy_dir,
-        payload,
-        deployment,
-        strategy_reference=current_strategy_reference,
-        portfolio_reference=deployment_portfolio_reference,
-    )
-    if paper_qualification.get("ready") is not True:
-        reason = (
-            "Live Deployment의 정확한 Paper final binding 재검증에 실패했습니다: "
-            + ", ".join(
-                str(item)
-                for item in paper_qualification.get("issues")
-                or ["exact-pinned-evidence-required"]
-            )
-        )
-        append_audit("danger", "Live 승급 차단", reason)
-        return {"ok": False, "reason": reason, "snapshot": snapshot()}
-    if deployment_permissions.get("live_small_eligible") is not True:
-        reason = "live_small_eligible=true 전략만 소액 실거래 후 live로 승급할 수 있습니다."
-        append_audit("danger", "Live 승급 차단", reason)
-        return {"ok": False, "reason": reason, "snapshot": snapshot()}
-
-    execution = live_small_execution_summary(
-        strategy_id,
-        strategy_payload=payload,
-        normalized=normalized,
-        deployment=deployment,
-    )
-    minimum_canary_fills = PROFESSIONAL_PROMOTION_POLICY.minimum_canary_fills
-    if execution["fills"] < minimum_canary_fills:
-        reason = (
-            "소액 실거래 체결 표본이 "
-            f"{execution['fills']}건입니다. SMALL_LIVE에서 최소 "
-            f"{minimum_canary_fills}건의 실제 체결을 확인해야 합니다."
-        )
-        append_audit("warn", "Live 승급 대기", reason)
-        return {"ok": False, "reason": reason, "snapshot": snapshot()}
-    if execution["blocked"] > 0:
-        reason = f"소액 실거래 중 차단/실패 주문 {execution['blocked']}건이 있어 live 승급을 막았습니다."
-        append_audit("danger", "Live 승급 차단", reason)
-        return {"ok": False, "reason": reason, "snapshot": snapshot()}
-
-    data = snapshot()
-    if not data.get("operator_confirmed"):
-        reason = "운용자 확인을 먼저 완료해야 live 승급이 가능합니다."
-        append_audit("warn", "Live 승급 대기", reason)
-        return {"ok": False, "reason": reason, "snapshot": data}
-    if int(data.get("summary", {}).get("blocker_count", 0) or 0) > 0:
-        reason = f"readiness blocker {data['summary']['blocker_count']}개가 남아 있어 live 승급을 차단했습니다."
-        append_audit("danger", "Live 승급 차단", reason)
-        return {"ok": False, "reason": reason, "snapshot": data}
-    fail_reasons = [
-        reason
-        for reason in deployment_permissions.get("fail_reasons", []) or []
-        if str(reason) not in {"live-activation-required", "before-live-small 승급 후 소액 실거래 확인이 필요합니다."}
-    ]
-    permissions = dict(deployment_permissions)
-    permissions.update({
-        "paper_trader_verified": True,
-        "live_small_eligible": True,
-        "live_eligible": True,
-        "live_allowed": True,
-        "fail_reasons": fail_reasons,
-    })
-    now = datetime.now().astimezone().replace(microsecond=0).isoformat()
-    evidence_id = f"live-{strategy_id}-{datetime.now().strftime('%Y%m%dT%H%M%S%f')}"
-    live_evidence = build_live_execution_evidence(
-        evidence_id=evidence_id,
-        strategy_artifact=payload,
-        portfolio_artifact=portfolio_payload,
-        deployment_id=deployment["deploymentId"],
-        environment="SMALL_LIVE",
-        mode="SMALL_LIVE",
-        runtime_version="live-trader-v1",
-        ended_at=now,
-        successful_orders=execution["fills"],
-        blocked_orders=execution["blocked"],
-        details={
-            "operatorConfirmed": True,
-            "readinessBlockers": 0,
-            "canaryScope": execution.get("scope"),
-            "lineageManifest": build_lineage_manifest(
-                stage="live",
-                producer="live_trader",
-                created_at=now,
-                inputs={
-                    "strategyArtifactHash": artifact_content_hash(payload),
-                    "paperEvidenceHash": str(
-                        paper_qualification.get("evidenceHash") or ""
-                    ),
-                    "paperEvidenceBundleHash": str(
-                        paper_qualification.get("evidenceBundleHash") or ""
-                    ),
-                    "runtimeVersion": "live-trader-v1",
-                    "brokerRoute": strategy_broker_id(normalized),
-                },
-                policies={"environment": "SMALL_LIVE", "mode": "SMALL_LIVE", "deploymentRevision": deployment.get("revision")},
-                parent={"stage": "paper", "contentHash": normalized.get("lineage", {}).get("paper", {}).get("contentHash") or "legacy"},
-            ),
-        },
-    )
-    live_record = EvidenceStore(strategy_dir).save_live(live_evidence)
-    permissions.update(
-        {
-            "liveEvidenceId": evidence_id,
-            "liveEvidenceHash": live_evidence["integrity"]["contentHash"],
-        }
-    )
-    deployment_store.transition(
-        deployment["deploymentId"],
-        lifecycle="live",
-        mode=str(STATE.get("mode") or "SMALL_LIVE"),
-        permissions=permissions,
-        actor="live_trader",
-        reason=f"SMALL_LIVE 실제 체결 {execution['fills']}건과 readiness gate 통과 / evidence={live_record.path.name}",
-    )
-    append_audit(
-        "warn",
-        "Live 승급",
-        f"{payload.get('name') or strategy_id} 전략을 live 상태로 승급했습니다. 실제 체결 {execution['fills']}건.",
-    )
-    return {"ok": True, "reason": "live 승급 완료", "snapshot": snapshot()}
-
-
 RESUME_PAPER_MINIMUM_OBSERVATION_DAYS = 30
 RESUME_PAPER_MINIMUM_OBSERVATION_SECONDS = 30 * 24 * 60 * 60
 RESUME_PAPER_MINIMUM_REGIME_COUNT = 2
@@ -15565,12 +15400,9 @@ def automatic_live_promotion_sweep(*, fresh_broker_ids: set[str] | None = None) 
         }
         may_mutate = bool(item["freshBrokerTruth"])
         if decision.action == "PROMOTE":
-            # Automatic evaluation may prove that a canary has enough evidence,
-            # but it must never mutate a strategy into FULL LIVE.  Promotion is
-            # an exposure-increasing operator decision and therefore remains on
-            # the explicit, freshly preflighted manual path.
+            # Keep automatic evaluation and its evidence available for review.
             item["promoted"] = False
-            item["reason"] = "operator-confirmed-manual-promotion-required"
+            item["reason"] = "legacy-live-promotion-retired"
         elif decision.action == "PAUSE" and may_mutate:
             pause = set_strategy_lifecycle_status(
                 strategy.get("deployment_id", ""), "pause",
@@ -15581,7 +15413,7 @@ def automatic_live_promotion_sweep(*, fresh_broker_ids: set[str] | None = None) 
             )
             item["paused"] = bool(pause.get("ok"))
             item["reason"] = str(pause.get("reason") or "")
-        elif decision.action in {"PROMOTE", "PAUSE"}:
+        elif decision.action == "PAUSE":
             item["reason"] = "fresh-broker-position-snapshot-required"
         results.append(item)
     STATE["automatic_promotion"] = {

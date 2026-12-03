@@ -1,8 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 import importlib
+import json
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ from test_native_shared_cash_rebalance import NOW, PACKAGE, projection, rebalanc
 
 
 dispatch = importlib.import_module(PACKAGE + ".native_shared_cash_dispatch")
+runtime = importlib.import_module(PACKAGE + ".native_shared_cash_runtime")
 
 
 def observed(floor=0, *, boundary=NOW, deployment="fixture-deployment"):
@@ -78,14 +80,139 @@ class DurableSharedCashDispatchTests(unittest.TestCase):
         self.fake = FakeBroker()
         self.observation = observed()
 
-    def advance(self, observation=None, journal=None, *, override_deployment=None):
+    def advance(self, observation=None, journal=None, *, override_deployment=None, submit=None, authority_epoch=""):
         return (journal or self.journal).advance(
             observation, deployment_id=override_deployment or self.observation.deployment_id,
             now=lambda: self.fake.now,
-            project=self.fake.project, lookup=self.fake.lookup, submit=self.fake.submit,
+            project=self.fake.project, lookup=self.fake.lookup, submit=self.fake.submit if submit is None else submit,
             prepare=lambda leg: self.fake.prepared,
             eligible=lambda: self.fake.eligible,
+            authority_epoch=authority_epoch,
         )["status"]
+
+    def test_stop_at_runtime_sender_records_exact_no_attempt_and_releases_after_restart(self):
+        def live():
+            row = driver.journal._round(self.observation.deployment_id, active_only=True)
+            if row is not None and any(item["state"] == "CLAIMED" for item in json.loads(row["document"])["legs"]):
+                driver.stop()
+            return True
+
+        driver = runtime.SharedCashRuntimeDriver(
+            self.path, self.observation.deployment_id, project=self.fake.project, lookup=self.fake.lookup,
+            prepare=lambda _obs, leg, _projection: leg, submit=lambda leg, _epoch: self.fake.submit(leg), live=live,
+        )
+        epoch = "fixture-authority"
+        driver.offer(self.observation, epoch)
+        with patch.object(runtime, "dispatch_authority_epoch", return_value=epoch), \
+                patch.object(runtime, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.fake.now
+            self.assertEqual(driver.advance_once()["status"], "STOPPED")
+        self.assertEqual(self.fake.sent, [])
+        restarted = dispatch.SharedCashDispatchJournal(self.path)
+        row = restarted._round(self.observation.deployment_id)
+        leg, = json.loads(row["document"])["legs"]
+        self.assertEqual(leg["state"], "NO_ATTEMPT")
+        self.assertEqual(leg["noAttempt"], {
+            "status": "NO_ATTEMPT", "roundId": row["round_id"], "intentKey": leg["leg"]["intentKey"],
+            "authorityEpoch": epoch, "observedAt": self.fake.now.isoformat(),
+        })
+        self.assertEqual(self.advance(self.observation, restarted), "STOPPED")
+        self.assertEqual(self.fake.sent, [])
+
+        new_round = observed(deployment="next-deployment")
+        self.assertEqual(self.advance(new_round, restarted, override_deployment=new_round.deployment_id),
+                         "WAITING_SALE_TERMINAL")
+        self.assertEqual([leg["deploymentId"] for leg in self.fake.sent], [new_round.deployment_id])
+
+    def test_untyped_or_mismatched_no_attempt_preserves_claim_after_restart(self):
+        for outcome in (
+            lambda _leg: {"ok": False},
+            lambda leg: {"status": "NO_ATTEMPT", "roundId": leg["roundId"], "intentKey": leg["intentKey"],
+                         "authorityEpoch": "fixture-authority"},
+            lambda leg: dispatch.SharedCashNoAttempt(leg["roundId"], leg["intentKey"], "different-authority"),
+        ):
+            with self.subTest(outcome=outcome):
+                directory = self.enterContext(TemporaryDirectory())
+                path = Path(directory) / "journal.sqlite3"
+                journal = dispatch.SharedCashDispatchJournal(path)
+                self.assertEqual(self.advance(self.observation, journal, submit=outcome,
+                                              authority_epoch="fixture-authority"), "WAITING_SALE_TERMINAL")
+                restarted = dispatch.SharedCashDispatchJournal(path)
+                self.assertEqual(self.advance(self.observation, restarted), "WAITING_SALE_TERMINAL")
+                new_round = observed(deployment="next-deployment")
+                self.assertEqual(self.advance(new_round, restarted, override_deployment=new_round.deployment_id),
+                                 "CAPITAL_SCOPE_BUSY")
+        self.assertEqual(self.fake.sent, [])
+
+    def test_no_attempt_keeps_prior_terminal_leg_in_scope_until_exact_settlement(self):
+        self.assertEqual(self.advance(self.observation), "WAITING_SALE_TERMINAL")
+        sale, = self.fake.sent
+        self.fake.prove(sale, "CANCELED", "0.5", "100")
+        self.fake.as_of = NOW + timedelta(seconds=2)
+        self.fake.cash = "100"
+        self.fake.positions = ("4.5", "5")
+        self.assertEqual(self.advance(), "PURCHASES_STAGED")
+
+        def no_attempt(leg):
+            self.fake.cash = "99"
+            return dispatch.SharedCashNoAttempt(leg["roundId"], leg["intentKey"], "fixture-authority")
+
+        self.assertEqual(self.advance(submit=no_attempt, authority_epoch="fixture-authority"), "WAITING_SETTLED_CASH")
+        restarted = dispatch.SharedCashDispatchJournal(self.path)
+        self.assertEqual(self.advance(journal=restarted), "WAITING_SETTLED_CASH")
+        new_round = observed(deployment="next-deployment")
+        self.assertEqual(self.advance(new_round, restarted, override_deployment=new_round.deployment_id),
+                         "CAPITAL_SCOPE_BUSY")
+        self.fake.cash = "100"
+        self.assertEqual(self.advance(journal=restarted), "STOPPED")
+        self.assertEqual(self.fake.sent, [sale])
+
+    def test_stopping_sender_checks_exact_prior_settlement_in_same_pass(self):
+        self.assertEqual(self.advance(self.observation), "WAITING_SALE_TERMINAL")
+        sale, = self.fake.sent
+        self.fake.prove(sale, "CANCELED", "0.5", "100")
+        self.fake.as_of = self.fake.now
+        self.fake.cash = "100"
+        self.fake.positions = ("4.5", "5")
+        self.assertEqual(self.advance(), "PURCHASES_STAGED")
+
+        def no_attempt(leg):
+            return dispatch.SharedCashNoAttempt(leg["roundId"], leg["intentKey"], "fixture-authority")
+
+        self.assertEqual(self.advance(submit=no_attempt, authority_epoch="fixture-authority"), "STOPPED")
+        self.assertEqual(self.fake.sent, [sale])
+
+    def test_status_cash_is_scoped_to_fresh_verified_sale_and_purchase_settlement(self):
+        def current_status():
+            return self.journal.advance(
+                self.observation, deployment_id=self.observation.deployment_id, now=lambda: self.fake.now,
+                project=self.fake.project, lookup=self.fake.lookup, submit=self.fake.submit,
+            )
+
+        self.assertNotIn("settlement", current_status())
+        sale, = self.fake.sent
+        self.fake.prove(sale, "CANCELED", "0.5", "100")
+        self.fake.positions = ("4.5", "5")
+        self.fake.cash = "100"
+        self.assertNotIn("settlement", current_status())
+        self.fake.as_of = self.fake.now
+        self.fake.cash = "99.99"
+        self.assertNotIn("settlement", current_status())
+        self.fake.cash = "100"
+        status = current_status()
+        self.assertEqual(status["status"], "PURCHASES_STAGED")
+        self.assertEqual(status["settlement"], {
+            "ownedCash": "100", "quoteCurrency": self.observation.policy.base_currency,
+            "asOf": self.fake.as_of.isoformat(),
+        })
+        self.assertNotIn("settlement", current_status())
+        purchase = self.fake.sent[1]
+        self.fake.prove(purchase, "FILLED", purchase["quantity"], seconds=3)
+        self.assertNotIn("settlement", current_status())
+        self.fake.as_of = self.fake.now
+        self.fake.cash = str(Decimal("100") - Decimal(purchase["totalSpend"]))
+        self.assertEqual(current_status()["settlement"]["ownedCash"], self.fake.cash)
+        self.assertNotIn("settlement", current_status())
 
     def test_partial_fill_only_unlocks_purchase_after_terminal_credit_and_ownership(self):
         self.observation = observed(0.1)

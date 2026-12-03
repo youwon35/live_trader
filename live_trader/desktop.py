@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import json
-import time
-import webbrowser
+import sys
 from pathlib import Path
 
 from trading_runtime.desktop_tray import DesktopTrayController
@@ -23,13 +22,13 @@ MIN_WINDOW_WIDTH = 1180
 MIN_WINDOW_HEIGHT = 760
 
 
-def main() -> None:
+def main() -> int:
     if live_trader_instance_lease_status().get("acquired") is not True:
         raise RuntimeError(
             "Live Trader desktop requires the official application-instance lease"
         )
-    server, url = start_in_thread()
-    webview_started_at: float | None = None
+    server, _ = start_in_thread()
+    startup_failed = False
     window_was_visible = False
     shutdown_requested = False
     tray: DesktopTrayController | None = None
@@ -95,18 +94,12 @@ def main() -> None:
                 event += mark_window_visible
             except Exception:
                 pass
-        webview_started_at = time.monotonic()
         webview.start(gui="edgechromium")
         _save_window_state(window)
     except Exception as exc:
-        if _should_open_browser_fallback(webview_started_at, window_was_visible, shutdown_requested):
-            print(f"WebView unavailable ({exc}). Opening browser at {url}")
-            webbrowser.open(url)
-            try:
-                while True:
-                    time.sleep(1)
-            except KeyboardInterrupt:
-                pass
+        if not window_was_visible and not shutdown_requested:
+            startup_failed = True
+            print(f"Live Trader WebView2 시작 실패: {type(exc).__name__}")
         else:
             print(f"WebView 종료 중 예외가 발생해 서버를 정리합니다: {exc}")
     finally:
@@ -120,19 +113,24 @@ def main() -> None:
         from .server import shutdown_toss_cash_operation
         shutdown_toss_cash_operation()
         server.shutdown()
+    if startup_failed:
+        _show_webview_recovery()
+        return 1
+    return 0
 
 
-def _should_open_browser_fallback(
-    started_at: float | None,
-    window_was_visible: bool,
-    shutdown_requested: bool,
-) -> bool:
-    """Use browser fallback only when the native window genuinely failed to start."""
-    if shutdown_requested or window_was_visible:
-        return False
-    if started_at is None:
-        return True
-    return time.monotonic() - started_at < 2.0
+def _show_webview_recovery() -> None:
+    message = (
+        "Live Trader 창을 시작하려면 Microsoft Edge WebView2 Runtime이 필요합니다.\n"
+        "Windows 설정의 설치된 앱에서 WebView2 Runtime을 확인하고 설치 또는 복구한 뒤 "
+        "Live Trader를 다시 실행하세요."
+    )
+    print(message)
+    if sys.platform == "win32":
+        from ctypes import windll
+
+        # The packaged executable has no console, so show the recovery steps in a native dialog.
+        windll.user32.MessageBoxW(None, message, "Live Trader 시작 실패", 0x10 | 0x40000)
 
 
 def _app_data_root() -> Path:

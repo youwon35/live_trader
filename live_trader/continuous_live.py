@@ -3139,6 +3139,7 @@ class LiveContinuousController:
 
     def _configure_native_shared_cash_driver(self):
         from . import state
+        from .native_shared_cash_dispatch import SharedCashNoAttempt
         from .native_shared_cash_runtime import SharedCashRuntimeDriver
 
         native = self._native_runtime
@@ -3187,7 +3188,9 @@ class LiveContinuousController:
             outcomes = {}
             with dispatcher:
                 if not live() or epoch != dispatch_authority_epoch() or intent.mode != self.mode:
-                    return {"ok": False, "reason": "SHARED_CASH_ORDER_AUTHORITY_CHANGED"}
+                    return SharedCashNoAttempt(
+                        intent.metadata["shared_cash_round_id"], intent.metadata["shared_cash_intent_key"], epoch,
+                    )
                 queued = dispatcher.defer(intent, expected_epoch=epoch)
                 dispatcher.observe(outcomes.update)
             return outcomes.get(queued.get("commandId"), queued)

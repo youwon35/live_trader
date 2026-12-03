@@ -23,7 +23,7 @@ _META = "continuous_dispatch"
 _MAX_PAYLOAD = 128 * 1024
 _CONTROL_NAMES = frozenset({
     "apply_watchdog_fail_closed", "set_mode", "set_flag",
-    "save_environment_settings", "promote_strategy_to_live",
+    "save_environment_settings",
     "set_strategy_lifecycle_status", "set_automation_profile",
     "set_risk_setting", "start_continuous_runtime", "start_functional_test_runtime",
     "start_upbit_functional_backend_state", "start_binance_spot_functional_backend_state",

@@ -105,21 +105,27 @@ class DesktopTrayIntegrationTests(unittest.TestCase):
         view.create_window = Mock(return_value=window)
         view.start = Mock(side_effect=lambda **_kw: scenario(window, server, service, owner))
         saved = Mock()
+        toss_server = types.ModuleType("live_trader.server")
+        toss_server.shutdown_toss_cash_operation = Mock(return_value=True)
+        recovery = Mock(side_effect=lambda: server.shutdown.assert_called_once())
         namespace = {
             "__name__": "live_trader.desktop", "__package__": "live_trader",
             "DesktopTrayController": controller_factory, "DesktopEmergencyStopBridge": Mock(),
             "live_trader_instance_lease_status": lambda: {"acquired": True},
             "start_in_thread": lambda: (server, "http://synthetic.invalid"),
             "_load_window_state": lambda: {"width": 1360, "height": 820, "x": 0, "y": 0, "maximized": False},
-            "_save_window_state": saved, "_should_open_browser_fallback": lambda *_a: False,
+            "_save_window_state": saved, "_show_webview_recovery": recovery, "print": Mock(),
             "MIN_WINDOW_WIDTH": 1180, "MIN_WINDOW_HEIGHT": 760,
             "KIS_NATIVE_OPERATIONAL_START_CONFIRMATIONS": object(),
             "UPBIT_NATIVE_SUPERVISED_ACTIVATION_ATTESTATIONS": object(),
-            "time": types.SimpleNamespace(monotonic=lambda: 100), "webbrowser": types.SimpleNamespace(open=Mock()),
         }
         run = production_function("live_trader/desktop.py", "main", namespace)
-        with patch.dict(sys.modules, {"webview": view, "live_trader.short_live_runtime": runtime}):
-            run()
+        with (
+            patch.dict(sys.modules, {"webview": view, "live_trader.short_live_runtime": runtime,
+                                     "live_trader.server": toss_server}),
+            patch("webbrowser.open", side_effect=AssertionError("browser fallback is disabled")),
+        ):
+            namespace["exit_status"] = run()
         return window, server, service, owner, saved, namespace
 
     def test_x_hides_without_stopping_worker_or_genuine_owner(self):
@@ -140,7 +146,10 @@ class DesktopTrayIntegrationTests(unittest.TestCase):
         server.shutdown.assert_called_once()
         self.assertTrue(Tray.instance.stopped)
         self.assertGreaterEqual(saved.call_count, 2)
-        namespace["webbrowser"].open.assert_not_called()
+        namespace["_show_webview_recovery"].assert_not_called()
+        self.assertEqual(namespace["exit_status"], 0)
+        self.assertIs(namespace["DesktopEmergencyStopBridge"].call_args.kwargs["functional_http_bootstrap"],
+                      server.functional_http_session_authority.trusted_native_bootstrap)
 
     def test_repeated_x_and_restore_do_not_retire_the_same_owner(self):
         def scenario(window, server, service, owner):
@@ -161,7 +170,27 @@ class DesktopTrayIntegrationTests(unittest.TestCase):
         service.stop.assert_called_once_with({})
         server.shutdown.assert_called_once()
         self.assertTrue(Tray.instance.stopped)
-        namespace["webbrowser"].open.assert_not_called()
+        namespace["_show_webview_recovery"].assert_not_called()
+
+    def test_webview_start_failure_closes_service_and_prompts_native_recovery(self):
+        def scenario(*_args):
+            raise RuntimeError("synthetic startup failure")
+
+        _, server, service, _, _, namespace = self.run_fake_desktop(scenario)
+        namespace["_show_webview_recovery"].assert_called_once_with()
+        server.shutdown.assert_called_once_with()
+        service.stop.assert_called_once_with({})
+        self.assertTrue(Tray.instance.stopped)
+        self.assertEqual(namespace["exit_status"], 1)
+
+    def test_error_after_native_window_is_visible_only_cleans_up(self):
+        def scenario(window, *_args):
+            window.events.shown.fire()
+            raise RuntimeError("synthetic runtime failure")
+
+        _, server, _, _, _, namespace = self.run_fake_desktop(scenario)
+        server.shutdown.assert_called_once_with()
+        namespace["_show_webview_recovery"].assert_not_called()
 
     def test_real_shared_controller_cancel_and_confirm_preserve_old_owner_cleanup(self):
         shared = ROOT.parents[1] / "packages/trading_runtime/trading_runtime/desktop_tray.py"

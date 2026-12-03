@@ -3735,7 +3735,6 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
         }
         kis_authority_controls = {
             "review_paper_candidate_metadata",
-            "promote_strategy_to_live",
             "poll_execution_events",
             "run_final_preflight",
             "run_policy_replay",
@@ -3859,10 +3858,6 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             ],
             state.set_mode: ["SAFETY", "KIS_TWO_PHASE_SETTINGS"],
             state.set_automation_profile: [
-                "SAFETY",
-                "KIS_TWO_PHASE_SETTINGS",
-            ],
-            state.promote_strategy_to_live: [
                 "SAFETY",
                 "KIS_TWO_PHASE_SETTINGS",
             ],

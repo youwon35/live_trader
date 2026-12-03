@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -16,9 +18,48 @@ from live_trader.server import (
     start_in_thread,
 )
 from live_trader.functional_http_session import FunctionalHttpSessionAuthority
+from trading_runtime import DeploymentStore, EvidenceStore, build_live_execution_evidence, seal_strategy_artifact
 
 
 class ServerSafetyTests(unittest.TestCase):
+    def test_retired_approval_cannot_write_either_deployment_or_historical_evidence(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = seal_strategy_artifact({"id": "shared-source", "strategy_id": "shared-source"})
+            deployments = DeploymentStore(root)
+            for deployment_id, account, lifecycle in (
+                ("legacy-a", "fake-account-a", "live"),
+                ("legacy-b", "fake-account-b", "before-live-small"),
+            ):
+                deployments.create_definition(
+                    deployment_id=deployment_id, strategy_artifact=source, portfolio_artifact=None,
+                    account_id=account, environment="SMALL_LIVE", symbol="BTCUSDT", route="crypto",
+                )
+                deployments.transition(deployment_id, lifecycle=lifecycle, mode="MONITOR", actor="fixture",
+                                       reason="historical")
+            before = deployments.list()
+            history = EvidenceStore(root)
+            historical = history.save_live(build_live_execution_evidence(
+                evidence_id="past-a", strategy_artifact=source, portfolio_artifact=None,
+                deployment_id="legacy-a", environment="SMALL_LIVE", mode="SMALL_LIVE",
+                successful_orders=3, blocked_orders=0,
+            ))
+            original_bytes = historical.path.read_bytes()
+
+            handler = object.__new__(LiveTraderHandler)
+            handler.path = "/api/strategy-live-promotion"
+            handler._authorize_functional_http = Mock(return_value=True)
+            handler.read_json = Mock(return_value={"strategy_id": "shared-source", "deploymentId": "legacy-b"})
+            handler.send_json = Mock()
+            with patch("live_trader.server.state") as state:
+                handler.do_POST()
+            handler._authorize_functional_http.assert_called_once_with(require_origin=True)
+            handler.send_json.assert_called_once_with({"ok": False, "reason": "legacy-live-promotion-retired"}, status=410)
+            self.assertEqual(state.mock_calls, [])
+            self.assertEqual(deployments.list(), before)
+            self.assertEqual(history.list_live(), [historical])
+            self.assertEqual(historical.path.read_bytes(), original_bytes)
+
     def test_public_whole_program_ledger_baseline_is_permanently_closed(self) -> None:
         handler = object.__new__(LiveTraderHandler)
         handler._authorize_functional_http = Mock(return_value=True)

@@ -31,12 +31,11 @@ test('missing lifecycle does not infer passed phases from PAPER or LIVE approval
   }
 });
 
-test('UI exposes validation progress separately from execution scope without changing order guards', () => {
+test('UI exposes validation progress and legacy approval history separately from execution scope', () => {
   const source = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
   assert.match(source, /label="저장본 검증 단계" value=\{liveStrategyProgressLabel\(selectedStrategy\)\}/);
   assert.match(source, /label="배포 운용 상태" value=\{liveDeploymentLifecycleLabel\(selectedStrategy\)\}/);
   assert.match(source, /기존 배포 승인: \$\{executionApprovalLabel\(promotionStage\)\}/);
-  assert.match(source, /normalizedStage === "before-live-small"[\s\S]*?selectedStrategy\.live_small_eligible[\s\S]*?operatorConfirmed/);
 });
 
 test('runtime mode labels simplify display without treating missing or unknown modes as monitor', () => {
@@ -89,7 +88,7 @@ const compiledSelector = transformSync(selectorSource, { loader: 'jsx', jsx: 'tr
 const selectorDependencies = {
   React, executionApprovalLabel, strategyLifecycleRank, verifiedCanaryExecution, readArtifactLifecycle, strategyDeploymentIdentity,
   liveStrategyLifecycleStage, buildLiveStrategyProgress, liveStrategyProgressLabel, liveDeploymentLifecycleLabel,
-  MIN_LIVE_CANARY_FILLS: 3, formatKeyValueMap: () => '', liveArtifactFailureReasons: () => [],
+  formatKeyValueMap: () => '', liveArtifactFailureReasons: () => [],
   PanelHeader: 'header', MetricCard: 'metric', StatusPill: 'status', ActionButton: 'action',
   CompactDisclosure: 'details', BadgeCheck: 'icon', Play: 'icon', Pause: 'icon', Trash2: 'icon', EmptyRow: 'empty',
 };
@@ -105,24 +104,18 @@ const eligible = {
   canary_execution: { verified: true, scope: { eligible: true }, successful: 3, blocked: 0 },
 };
 function selectorView(strategy, overrides = {}) {
-  return Selector({ strategies: [strategy], selectedStrategy: strategy,
-    operatorConfirmed: true, onPromoteLive: () => {}, ...overrides });
+  return Selector({ strategies: [strategy], selectedStrategy: strategy, ...overrides });
 }
 function selectorActions(strategy, overrides = {}) {
   return viewNodes(selectorView(strategy, overrides), 'action');
 }
 
-test('rendered selector blocks stale approvals and preserves real promotion prerequisites', () => {
-  const promotion = (strategy, overrides) => selectorActions(strategy, overrides).find((action) => action.label === '기존 배포 실전 운용 승인');
-  assert.equal(promotion(eligible).disabled, false);
-  assert.equal(promotion(eligible, { operatorConfirmed: false }).disabled, true);
-  assert.equal(promotion(eligible, { summary: { blocker_count: 1 } }).disabled, true);
-  assert.equal(promotion({ ...eligible, canary_execution: { verified: false } }).disabled, true);
-  assert.equal(promotion({ ...eligible, lifecycle_status: undefined, promotion: { stage: 'before-live-small' } }).disabled, true);
-  for (const status of ['paused', 'retired']) {
+test('rendered selector keeps legacy history and retires its approval action', () => {
+  for (const status of ['before-live-small', 'live', 'paused', 'retired']) {
     const current = { ...eligible, lifecycle: { status: 'before-live-small' }, lifecycle_status: status, promotion: { stage: 'LIVE' } };
-    assert.equal(promotion(current).disabled, true);
+    assert.equal(viewNodes(selectorView(current), 'details').some((item) => item.title === '기존 배포 검증 기록'), true);
     const controls = selectorActions(current);
+    assert.equal(controls.some((action) => action.label === '기존 배포 실전 운용 승인'), false);
     assert.equal(controls.some((action) => action.label === '재개'), status === 'paused');
     if (status === 'retired') assert.ok(controls.every((action) => action.disabled));
   }

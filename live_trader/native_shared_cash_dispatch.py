@@ -7,7 +7,7 @@ coordinator for ownership, intent identity, transport and reconciliation.
 from collections.abc import Mapping
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 import json
@@ -47,6 +47,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_shared_cash_capital_scope
 """
 
 
+@dataclass(frozen=True)
+class SharedCashNoAttempt:
+    """Proof returned only at a sender guard that has not called defer."""
+
+    round_id: str
+    intent_key: str
+    authority_epoch: str
+
+
 def _clock(now):
     value = now() if callable(now) else now
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
@@ -60,6 +69,14 @@ def _fresh(opening, now):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _settlement_view(projection, owned_cash):
+    return {
+        "ownedCash": format(owned_cash, "f"),
+        "quoteCurrency": projection["quoteCurrency"],
+        "asOf": _time(projection["asOf"]).isoformat(),
+    }
 
 
 def _encode_plan(plan):
@@ -237,19 +254,20 @@ class SharedCashDispatchJournal:
 
     def advance(
         self, observation, *, deployment_id, now, project, lookup, submit,
-        prepare=lambda leg: True, eligible=lambda: True,
+        prepare=lambda leg: True, eligible=lambda: True, authority_epoch="",
     ):
         """Advance the current round, initiating at most one broker-side attempt."""
         if not isinstance(deployment_id, str) or not deployment_id:
             return self._result("BLOCKED", reason="공유 현금 재조정 배포 ID가 필요합니다.")
         try:
-            return self._advance(observation, deployment_id, now, project, lookup, submit, prepare, eligible)
+            return self._advance(observation, deployment_id, now, project, lookup, submit, prepare, eligible,
+                                 authority_epoch)
         except (ValueError, ArithmeticError, KeyError, RuntimeError, TypeError, OSError, sqlite3.Error):
             # The last committed claim is preserved even when an adapter or
             # local database fails. A later callback can only reconcile it.
             return self._result("RECONCILIATION_REQUIRED", reason="공유 현금 원장과 주문 증빙을 다시 확인해야 합니다.")
 
-    def _advance(self, observation, deployment_id, now, project, lookup, submit, prepare, eligible):
+    def _advance(self, observation, deployment_id, now, project, lookup, submit, prepare, eligible, authority_epoch):
         row = self._round(deployment_id, active_only=True)
         if row is None:
             previous = self._round(deployment_id)
@@ -308,6 +326,8 @@ class SharedCashDispatchJournal:
         sales = {item["leg"]["memberId"]: item["proof"] for item in legs if (
             item["leg"]["side"] == "SELL" and item["state"] == "TERMINAL"
         )}
+        if any(item["state"] == "NO_ATTEMPT" for item in legs):
+            return self._finish_settled(row, document, "STOPPED", plan, sales, project, now)
         if not _fresh(plan.observation.opening, _clock(now)):
             return self._finish_settled(row, document, "EXPIRED", plan, sales, project, now)
         if eligible() is not True:
@@ -329,10 +349,14 @@ class SharedCashDispatchJournal:
             except (ValueError, KeyError, TypeError):
                 return self._result("WAITING_PREFLIGHT", row)
             if not _fresh(plan.observation.opening, _clock(now)):
-                return self._finish(row, document, "EXPIRED")
+                return self._finish_settled(row, document, "EXPIRED", plan, sales, project, now)
             if eligible() is not True:
-                return self._finish(row, document, "STOPPED")
-            return self._submit_ready(row, document, ready, now, submit, eligible)
+                return self._finish_settled(row, document, "STOPPED", plan, sales, project, now)
+
+            def finish_stopped(claimed_row):
+                return self._finish_settled(claimed_row, document, "STOPPED", plan, sales, project, now)
+
+            return self._submit_ready(row, document, ready, now, submit, eligible, authority_epoch, finish_stopped)
         if document["phase"] == "BUY":
             return self._finish_settled(row, document, "COMPLETE", plan, sales, project, now)
 
@@ -341,17 +365,18 @@ class SharedCashDispatchJournal:
         try:
             fresh = self._settled_projection(plan, legs, sales, project)
             purchases = plan.increases(fresh, terminal_reductions=sales, now=_clock(now))
+            settlement = _settlement_view(fresh, self._expected_cash(plan, legs, sales))
         except (ValueError, KeyError, TypeError):
             return self._result("WAITING_SETTLED_CASH", row)
 
         if not purchases:
-            return self._finish(row, document, "COMPLETE")
+            return self._finish(row, document, "COMPLETE", settlement=settlement)
         for key, result in purchases.items():
             legs.append({"leg": _leg(plan, row["round_id"], key, "BUY", result), "state": "READY"})
         document["phase"] = "BUY"
         if not self._save(row, document):
             return self._result("ROUND_ALREADY_ADVANCED", row)
-        return self._result("PURCHASES_STAGED", row, count=len(purchases))
+        return self._result("PURCHASES_STAGED", row, count=len(purchases), settlement=settlement)
 
     @staticmethod
     def _settled_projection(plan, legs, sales, project):
@@ -412,32 +437,55 @@ class SharedCashDispatchJournal:
                     return self._result("WAITING_SETTLED_CASH", row)
             except (ValueError, KeyError, TypeError):
                 return self._result("WAITING_SETTLED_CASH", row)
+            return self._finish(row, document, state, settlement=_settlement_view(fresh, owned))
         return self._finish(row, document, state)
 
-    def _finish(self, row, document, state):
+    def _finish(self, row, document, state, **details):
         if not self._save(row, document, state=state):
             return self._result("ROUND_ALREADY_ADVANCED", row)
-        return self._result(state, row)
+        return self._result(state, row, **details)
 
-    def _submit_ready(self, row, document, item, now, submit, eligible):
+    def _record_no_attempt(self, row, document, item, proof, now, finish_stopped):
+        claimed_row = self._round(row["deployment_id"], active_only=True)
+        if claimed_row is None or claimed_row["document"] != _json(document):
+            return self._result("ROUND_ALREADY_ADVANCED", row)
+        item.update(state="NO_ATTEMPT", noAttempt={
+            "status": "NO_ATTEMPT", "roundId": proof.round_id, "intentKey": proof.intent_key,
+            "authorityEpoch": proof.authority_epoch, "observedAt": _clock(now).isoformat(),
+        })
+        # Previous legs with actual broker results still need exact settlement.
+        # Persist the negative proof before re-reading funds, so a failed read
+        # does not turn the known unsent leg back into an ambiguous claim.
+        has_terminal = any(leg["state"] == "TERMINAL" for leg in document["legs"])
+        if not has_terminal:
+            return self._finish(claimed_row, document, "STOPPED")
+        if not self._save(claimed_row, document):
+            return self._result("ROUND_ALREADY_ADVANCED", row)
+        settled_row = self._round(row["deployment_id"], active_only=True)
+        if settled_row is None or settled_row["document"] != _json(document):
+            return self._result("ROUND_ALREADY_ADVANCED", row)
+        return finish_stopped(settled_row)
+
+    def _submit_ready(self, row, document, item, now, submit, eligible, authority_epoch, finish_stopped):
         leg = item["leg"]
         item["state"] = "CLAIMED"
         item["claimedAt"] = _clock(now).isoformat()
+        item["dispatchEpoch"] = authority_epoch
         if not self._save(row, document):
             return self._result("ROUND_ALREADY_ADVANCED", row)
 
         # Commit-before-submit is deliberate. If the process fails before
         # registering with OrderCoordinator, absence of a receipt is treated
         # as ambiguous and cannot turn back into a transport attempt.
+        no_attempt = SharedCashNoAttempt(row["round_id"], leg["intentKey"], item["dispatchEpoch"])
         if eligible() is not True or not _fresh(_time(leg["opening"]), _clock(now)):
-            claimed_row = self._round(row["deployment_id"], active_only=True)
-            if claimed_row is None or claimed_row["document"] != _json(document):
-                return self._result("ROUND_ALREADY_ADVANCED", row)
-            return self._finish(claimed_row, document, "STOPPED")
+            return self._record_no_attempt(row, document, item, no_attempt, now, finish_stopped)
         try:
             receipt = submit(deepcopy(leg))
         except Exception:
             return self._result("RECONCILIATION_REQUIRED", row, intentKey=leg["intentKey"])
+        if authority_epoch and isinstance(receipt, SharedCashNoAttempt) and receipt == no_attempt:
+            return self._record_no_attempt(row, document, item, receipt, now, finish_stopped)
         if isinstance(receipt, Mapping):
             claimed_row = self._round(row["deployment_id"], active_only=True)
             if claimed_row is not None and claimed_row["document"] == _json(document):

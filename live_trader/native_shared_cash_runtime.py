@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from threading import Event, Lock, Thread
 
 from .continuous_dispatch import dispatch_authority_epoch
-from .native_shared_cash_dispatch import SharedCashDispatchJournal
+from .native_shared_cash_dispatch import SharedCashDispatchJournal, SharedCashNoAttempt
 
 
 class SharedCashRuntimeDriver:
@@ -76,12 +76,12 @@ class SharedCashRuntimeDriver:
 
         def submit(leg):
             if not eligible():
-                return {"ok": False, "reason": "SHARED_CASH_ORDER_AUTHORITY_CHANGED"}
+                return SharedCashNoAttempt(leg["roundId"], leg["intentKey"], epoch)
             return self.submit(prepared[leg["intentKey"]], epoch)
 
         self.status = self.journal.advance(
             observation, deployment_id=self.deployment_id,
             now=lambda: datetime.now(timezone.utc), project=project, lookup=self.lookup,
-            prepare=prepare, submit=submit, eligible=eligible,
+            prepare=prepare, submit=submit, eligible=eligible, authority_epoch=epoch,
         )
         return self.status

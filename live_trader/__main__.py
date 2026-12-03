@@ -28,8 +28,7 @@ def entrypoint() -> int:
         return run_daemon(args.profiles.split(","), str(args.mode).upper(), args.poll_seconds)
     from live_trader.desktop import main
 
-    main()
-    return 0
+    return main()
 
 
 if __name__ == "__main__":

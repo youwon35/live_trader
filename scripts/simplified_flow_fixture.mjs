@@ -71,6 +71,15 @@ const directDeployment = { ...originalStrategy, name: directCandidate.name, stra
   direct_execution: { required: true, ready: true, binding: { brokerId: 'kis', portfolioArtifact: { artifactId: 'fixture' } } } };
 snapshot.automation_profiles = [{ id: 'stock', title: '화면 검증용 프로필', provider: 'kis', provider_label: 'KIS fixture', asset_scope: ['KR_STOCK'], broker_ids: ['kis'], strategy_count: 1, live_strategy_count: 0, ready: false, mode: 'MONITOR', enabled: false, detail: '브로커 연결 없는 화면 테스트', last_action: '대기' }];
 snapshot.continuous_runtime = { running: false, phase: 'STOPPED', profiles: {} };
+if (settingsReview) {
+  snapshot.continuous_runtime = { running: true, phase: 'DEGRADED', runtimes: {
+    'fixture-shared-cash': {
+      running: true, phase: 'DEGRADED', mode: 'SMALL_LIVE', profileId: 'crypto', brokerId: 'binance',
+      deploymentId: 'fixture-shared-cash-deployment', portfolioId: 'fixture-shared-cash-portfolio',
+      sharedCashExecution: { status: 'RECONCILIATION_REQUIRED' },
+    },
+  } };
+}
 snapshot.shared_fx_reference = {
   schemaVersion: 'trading-system-shared-fx-v1',
   quotes: {
@@ -437,8 +446,8 @@ try {
         const selector = page.locator('.live-strategy-selector-panel');
         await selector.getByRole('button', { name: /^기존 배포 검증 기록/ }).click();
         const legacyApproval = selector.getByRole('button', { name: '기존 배포 실전 운용 승인', exact: true });
-        await legacyApproval.waitFor();
-        assert.equal(await legacyApproval.isDisabled(), true);
+        await selector.getByText(/기존 배포 승인 기능은 종료되었습니다/).waitFor();
+        assert.equal(await legacyApproval.count(), 0);
         await page.getByRole('combobox', { name: /^전략 또는 포트폴리오/ }).selectOption('fixture-root:portfolio:fixture');
         await page.getByRole('combobox', { name: /^사용할 계좌/ }).selectOption(directAccount.profileId);
         assert.equal(directRegistrations, 0);
@@ -591,7 +600,7 @@ try {
         assert.equal(await cards.getByText('백테스트 완료', { exact: true }).count(), 1);
         assert.equal(await cards.getByText('배포 운용 상태', { exact: true }).count(), 1);
         assert.equal(await cards.getByText('제한 실거래 대기', { exact: true }).count(), 1);
-        assert.equal(await page.getByRole('button', { name: '기존 배포 실전 운용 승인', exact: true }).isDisabled(), true);
+        assert.equal(await page.getByRole('button', { name: '기존 배포 실전 운용 승인', exact: true }).count(), 0);
         await page.screenshot({ path: resolve(output, `strategy-${viewport.width}.png`) });
         if(sealedPreparation) {
           await page.getByText('모의거래 검증 근거 확인',{exact:true}).click();
@@ -720,6 +729,16 @@ try {
         await inspectRestoredTabs(page,label,report.styles,theme);
       }
       report.views.push({ viewport: viewport.width, label, overflow });
+    }
+    if (settingsReview && process.env.CARD_ACCENT_ONLY !== '1') {
+      const fromRequest = report.apiRequests.length;
+      await page.locator('.nav-list').getByRole('button', { name: '실거래 운용', exact: true }).click();
+      const execution = page.getByRole('group', { name: '공유 현금 재조정 주문·정산' });
+      await execution.getByText('주문·체결 대조 필요', { exact: true }).waitFor();
+      await execution.getByRole('button', { name: '계좌·주문 대조 보기', exact: true }).click();
+      await page.getByRole('heading', { name: '계좌·포지션 3자 대조', exact: true }).waitFor();
+      assert.ok(report.apiRequests.slice(fromRequest).every(({ method }) => method === 'GET'));
+      report.views.push({ viewport: viewport.width, label: '공유 현금 주문·체결 대조', writes: 0 });
     }
     assert.deepEqual(errors, [], 'no runtime errors');
     await context.close();

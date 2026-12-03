@@ -7,6 +7,7 @@ import { StockSessionGuide } from "./components/StockSessionGuide.jsx";
 import TossCashOperationPanel from "./TossCashOperationPanel.jsx";
 import ReconciliationChanges from "./ReconciliationChanges.jsx";
 import { submitReconciliationReview } from "./reconciliationReviewApi.js";
+import RuntimeSharedCashExecution from "./RuntimeSharedCashExecution.jsx";
 import CoordinationRetirementNote from "./CoordinationRetirementNote.jsx";
 import SharedOrderHaltControls from "./SharedOrderHaltControls.jsx";
 import StartupProgress, { useStartupProgress } from "./StartupProgress.jsx";
@@ -89,7 +90,6 @@ import {
   stopContinuousRuntime,
   stopBinanceFuturesFillSoak,
   runWatchdog,
-  promoteStrategyToLive,
   retryOrder,
   setFlag,
   setChecklistItem,
@@ -604,7 +604,6 @@ function SafetyConfirmationModal({ challenge, onResolve, onEmergencyKill }) {
     </div>
   );
 }
-const MIN_LIVE_CANARY_FILLS = 3;
 const EMPTY_FUTURES_PANEL_SNAPSHOT = Object.freeze({});
 
 function liveStrategyBarSchedule(strategy, fallbackProvider = "") {
@@ -2577,7 +2576,6 @@ function App() {
           onValidationEvaluate={(candidateId) => runAction(() => evaluateValidationSmallLive(candidateId))}
           onRuntimeStart={runRuntimeStart}
           onRuntimeStop={(profileId, runtimeId = "", deploymentId = "", brokerId = "") => runAction(() => stopContinuousRuntime(profileId, { runtimeId, deploymentId, brokerId }))}
-          onPromoteLive={(strategyId) => runAction(() => promoteStrategyToLive(strategyId))}
           onStrategyLifecycle={(strategy, action) => runAction(() => setStrategyLifecycle(strategy, action))}
           onWatchdog={() => runAction(runWatchdog)}
           onTestIntent={() => runAction(submitTestIntent)}
@@ -2761,7 +2759,6 @@ function WorkspaceContent({
   onValidationEvaluate,
   onRuntimeStart,
   onRuntimeStop,
-  onPromoteLive,
   onStrategyLifecycle,
   onWatchdog,
   onTestIntent,
@@ -2783,8 +2780,10 @@ function WorkspaceContent({
 }) {
   const [doctorProgress, setDoctorProgress] = useState(null);
   const [accountNowMs, setAccountNowMs] = useState(() => Date.now());
+  const [openAccountReconciliation, setOpenAccountReconciliation] = useState(false);
   useEffect(() => {
     if (selectedNav !== "accounts") return undefined;
+    setOpenAccountReconciliation(false);
     setAccountNowMs(Date.now());
     const timer = window.setInterval(() => setAccountNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -2830,6 +2829,10 @@ function WorkspaceContent({
           onRuntimeStart={onRuntimeStart}
           kisPreparationViews={kisPreparationViews}
           onRuntimeStop={onRuntimeStop}
+          onOpenReconciliation={() => {
+            setOpenAccountReconciliation(true);
+            onNavigate("accounts");
+          }}
           runtime={snapshot.continuous_runtime}
           soakReport={snapshot.soakReport || snapshot.soak_report}
         />
@@ -2881,7 +2884,6 @@ function WorkspaceContent({
           onRetryPolicy={onRetryPolicy}
           onRetryOrder={onRetryOrder}
           onCancelOrder={onCancelOrder}
-          onPromoteLive={onPromoteLive}
           onStrategyLifecycle={onStrategyLifecycle}
           onOpenPreflight={() => onNavigate("overview")}
         />
@@ -2901,6 +2903,7 @@ function WorkspaceContent({
         <CompactDisclosure
           title="계좌 조회·대조 상세"
           className="account-observation-disclosure"
+          defaultOpen={openAccountReconciliation}
           badge={<StatusPill tone={statusTone(observation.tone)}>{observation.label}</StatusPill>}
         >
           <AccountRefreshStatus observation={observation} state={accountRefreshState} />
@@ -3666,7 +3669,6 @@ function LivePreparationPanel({
   onTestIntent,
   onRiskSetting,
   onRetryPolicy,
-  onPromoteLive,
   onStrategyLifecycle,
   onOpenPreflight,
 }) {
@@ -3879,11 +3881,8 @@ function LivePreparationPanel({
             }}
             metadata={selectedStrategy ? artifactMetadata[artifactMetadataKey(selectedStrategy.strategy_id, "strategy")] : null}
             onMetadataSave={saveArtifactMetadata}
-            onPromoteLive={onPromoteLive}
             onStrategyLifecycle={onStrategyLifecycle}
             onOpenPreflight={onOpenPreflight}
-            summary={snapshot.summary ?? {}}
-            operatorConfirmed={Boolean(snapshot.operator_confirmed)}
           />
           <CompactDisclosure
             title="다른 전략 찾기"
@@ -5573,6 +5572,7 @@ function RuntimeSharedCashStatus({ observation }) {
 
 function AutomationLauncherPanel({
   reviewSnapshot = {},
+  onOpenReconciliation,
   className = "",
   deploymentContext,
   profiles,
@@ -5729,6 +5729,7 @@ function AutomationLauncherPanel({
               <strong>{row.brokerId || row.profileId} · {row.portfolioId || row.requestedStrategyId || "관찰"}</strong>
               <StatusPill tone={row.phase === "DEGRADED" ? "warning" : "success"}>{liveRuntimeModeLabel(row.mode)} · {row.phase}</StatusPill>
               <RuntimeSharedCashStatus observation={row.sharedCashRebalance} />
+              <RuntimeSharedCashExecution execution={row.sharedCashExecution} onOpenReconciliation={onOpenReconciliation} />
               <button className="ts-action-button" type="button"
                 onClick={() => onRuntimeStop(row.profileId, row.runtimeId || "", row.deploymentId || "", row.brokerId || "")}>
                 <CircleStop size={16} /><span>이 실행 중지</span>
@@ -5736,6 +5737,9 @@ function AutomationLauncherPanel({
             </div>
           ))}
         </div>
+      )}
+      {runtimeForProfile && !runtimeRunning && (
+        <RuntimeSharedCashExecution execution={profileRuntime.sharedCashExecution} onOpenReconciliation={onOpenReconciliation} />
       )}
       {cleanupView.blocked && (
         <div {...semanticSurfaceProps("warning", "continuous-runtime-status")} role="status" aria-label="KIS 미체결 정리">
@@ -6352,11 +6356,8 @@ function LiveStrategySelectorPanel({
   strategies,
   selectedStrategy,
   onSelect,
-  onPromoteLive,
   onStrategyLifecycle,
   onOpenPreflight,
-  summary = {},
-  operatorConfirmed = false,
   metadata,
   onMetadataSave,
 }) {
@@ -6373,17 +6374,6 @@ function LiveStrategySelectorPanel({
     (item) => item.strategyId === selectedStrategy?.strategy_id,
   );
   const lifecycleTimeline = buildLiveStrategyProgress(selectedStrategy);
-  const canPromoteLive = Boolean(
-    selectedStrategy && !isDirect
-      && normalizedStage === "before-live-small"
-      && selectedStrategy.live_small_eligible
-      && execution.verified
-      && execution.successful >= MIN_LIVE_CANARY_FILLS
-      && execution.blocked === 0
-      && operatorConfirmed
-      && Number(summary?.blocker_count || 0) === 0
-      && onPromoteLive,
-  );
   const isPaused = normalizedStage === "paused";
   const isRetired = normalizedStage === "retired";
   const canChangeLifecycle = Boolean(
@@ -6434,7 +6424,7 @@ function LiveStrategySelectorPanel({
             )}
           </div>
           {!isDirect && <CompactDisclosure title="기존 배포 검증 기록">
-            <p>Paper 결과로 연결한 기존 배포의 승인과 검증 기록을 확인합니다.</p>
+            <p>기존 배포 승인 기능은 종료되었습니다. 이전 승인과 검증 기록을 확인할 수 있습니다.</p>
             <div className="strategy-lifecycle-timeline live-lifecycle-timeline" aria-label="저장본 검증 단계">
               {lifecycleTimeline.map((item) => (
                 <article className={item.state} key={item.id}>
@@ -6446,21 +6436,13 @@ function LiveStrategySelectorPanel({
                 </article>
               ))}
             </div>
-            <div className="live-strategy-promotion-line">
-              {automaticResult && (
+            {automaticResult && (
+              <div className="live-strategy-promotion-line">
                 <StatusPill tone={automaticResult.action === "PROMOTE" ? "success" : automaticResult.action === "PAUSE" ? "danger" : "warning"}>
-                  AUTO {automaticResult.action}
+                  검증 결과 {automaticResult.action}
                 </StatusPill>
-              )}
-              <ActionButton
-                className="secondary-button"
-                disabled={!canPromoteLive}
-                icon={<BadgeCheck size={16} />}
-                label="기존 배포 실전 운용 승인"
-                onClick={() => onPromoteLive?.(selectedStrategy.strategy_id)}
-                status={canPromoteLive ? "success" : undefined}
-              />
-            </div>
+              </div>
+            )}
           </CompactDisclosure>}
           <div className="live-strategy-control-line">
             {isDirect && directConnection.ready === true && !isKisStandalone && !isPaused && !isRetired && onOpenPreflight && (

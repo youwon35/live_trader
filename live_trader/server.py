@@ -702,6 +702,9 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
                 {"ok": False, "reason": str(exc)}, status=exc.status,
             )
             return
+        if parsed.path == "/api/strategy-live-promotion":
+            self.send_json({"ok": False, "reason": "legacy-live-promotion-retired"}, status=410)
+            return
         if shared_control:
             self._shared_order_control(parsed, payload=payload)
             return
@@ -1166,9 +1169,6 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
                 runtime_id=str(payload.get("runtime_id", "")),
                 deployment_id=str(payload.get("deployment_id", "")),
             ))
-            return
-        if parsed.path == "/api/strategy-live-promotion":
-            self.send_json(state.promote_strategy_to_live(str(payload.get("strategy_id", ""))))
             return
         if parsed.path == "/api/strategy-lifecycle":
             self.send_json(state.set_strategy_lifecycle_status(

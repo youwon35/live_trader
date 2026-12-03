@@ -910,10 +910,6 @@ export async function stopContinuousRuntime(profileId = "", { runtimeId = "", de
   });
 }
 
-export async function promoteStrategyToLive(strategyId) {
-  return request("/api/strategy-live-promotion", { method: "POST", body: { strategy_id: strategyId } });
-}
-
 export async function setStrategyLifecycle(strategy, action) {
   return request("/api/strategy-lifecycle", {
     method: "POST",

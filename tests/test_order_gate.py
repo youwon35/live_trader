@@ -21,6 +21,7 @@ from live_trader.emergency_stop import _reset_emergency_stop_sticky_for_tests
 from live_trader.program_ledger import ProgramLedger
 from trading_runtime import (
     DeploymentStore,
+    EvidenceStore,
     seal_strategy_artifact,
     stable_sha256,
 )
@@ -198,7 +199,7 @@ class OrderGateTest(unittest.TestCase):
             ended_at=ended_at,
             promotion_source=promotion_source,
         )
-        state.EvidenceStore(artifact_dir).save_paper(evidence)
+        EvidenceStore(artifact_dir).save_paper(evidence)
         return pins
 
     def run_resume_scenario(
@@ -2108,17 +2109,17 @@ class OrderGateTest(unittest.TestCase):
             return_value=decision,
         ), patch.object(
             state,
-            "promote_strategy_to_live",
-        ) as promote:
+            "set_strategy_lifecycle_status",
+        ) as mutate_lifecycle:
             results = state.automatic_live_promotion_sweep(
                 fresh_broker_ids={"binance"},
             )
 
-        promote.assert_not_called()
+        mutate_lifecycle.assert_not_called()
         self.assertEqual(1, len(results))
         self.assertFalse(results[0]["promoted"])
         self.assertEqual(
-            "operator-confirmed-manual-promotion-required",
+            "legacy-live-promotion-retired",
             results[0]["reason"],
         )
 
@@ -2140,154 +2141,6 @@ class OrderGateTest(unittest.TestCase):
             deployment["permissions"]["fail_reasons"],
         )
         self.assertIn("소액 실거래 승급을 다시 요구", resume["reason"])
-
-    def test_live_promotion_requires_three_canary_fills_and_writes_live_evidence(self) -> None:
-        previous_artifact_dir = os.environ.get("LIVE_TRADER_STRATEGY_ARTIFACT_DIR")
-        with tempfile.TemporaryDirectory() as temp_dir:
-            artifact_dir = Path(temp_dir)
-            os.environ["LIVE_TRADER_STRATEGY_ARTIFACT_DIR"] = str(artifact_dir)
-            artifact_path = artifact_dir / "strategy.json"
-            artifact_payload = seal_strategy_artifact({
-                "id": "LIVE-PROMOTE-1",
-                "strategy_id": "LIVE-PROMOTE-1",
-                "name": "Immutable Live Candidate",
-                "symbol": "BTCUSDT",
-                "asset": "CRYPTO",
-                "timeframe": "5m",
-                "plugin": "moving_average_cross",
-                "finalTest": {"status": "pass"},
-                "lifecycle": {"status": "before-live-small"},
-                "permissions": {
-                    "trader_export_allowed": True,
-                    "paper_trader_verified": True,
-                    "live_small_eligible": True,
-                    "live_eligible": False,
-                    "live_allowed": False,
-                    "fail_reasons": [],
-                },
-            })
-            artifact_path.write_text(json.dumps(artifact_payload, ensure_ascii=False), encoding="utf-8")
-            paper_evidence, paper_pins = exact_evidence_for_artifact(
-                artifact_payload,
-                evidence_id="paper-live-promote-1",
-            )
-            state.EvidenceStore(artifact_dir).save_paper(paper_evidence)
-            deployment_store = DeploymentStore(artifact_dir)
-            definition = deployment_store.create_definition(
-                deployment_id="dep:LIVE-PROMOTE-1:standalone:live",
-                strategy_artifact=artifact_payload,
-                portfolio_artifact=None,
-                account_id="live-account-unresolved",
-                environment="SMALL_LIVE",
-                symbol="BTCUSDT",
-                route="crypto",
-            )
-            deployment_store.transition(
-                definition["deploymentId"],
-                lifecycle="before-live-small",
-                mode="MONITOR",
-                actor="unit-test",
-                reason="exact Paper final binding pinned",
-                permissions={
-                    **artifact_payload["permissions"],
-                    **paper_pins,
-                },
-            )
-            immutable_source = artifact_path.read_bytes()
-            ledger = self.use_temp_program_ledger(temp_dir)
-            scope = state.current_live_canary_scope(
-                "LIVE-PROMOTE-1",
-                materialize=True,
-            )
-            event_time = (
-                datetime.fromisoformat(
-                    scope["beforeLiveSmallAt"].replace("Z", "+00:00")
-                )
-                + timedelta(seconds=1)
-            ).isoformat()
-
-            def canary_order(index: int) -> dict:
-                return {
-                    "strategy_id": "LIVE-PROMOTE-1",
-                    "state": "acknowledged",
-                    "queue_state": "submitted",
-                    "dry_run": False,
-                    "mode": "SMALL_LIVE",
-                    "broker_id": "binance",
-                    "order_id": f"LOCAL-{index}",
-                    "broker_order_id": f"BROKER-{index}",
-                    "created_at": event_time,
-                    "canary_scope": dict(scope),
-                }
-
-            def canary_event(index: int) -> dict:
-                return {
-                    "event_id": f"FILL-{index}",
-                    "broker_id": "binance",
-                    "order_id": f"LOCAL-{index}",
-                    "broker_order_id": f"BROKER-{index}",
-                    "symbol": "BTCUSDT",
-                    "side": "BUY",
-                    "quantity": 0.001,
-                    "price": 100_000,
-                    "state": "filled",
-                    "occurred_at": event_time,
-                }
-
-            state.STATE["orders"] = [
-                canary_order(1),
-                canary_order(2),
-            ]
-            ledger.record_execution_events(
-                [canary_event(1), canary_event(2)]
-            )
-            readiness = {"operator_confirmed": True, "summary": {"blocker_count": 0}}
-            try:
-                with patch("live_trader.state.snapshot", return_value=readiness):
-                    blocked = state.promote_strategy_to_live("LIVE-PROMOTE-1")
-                    state.STATE["orders"].append(canary_order(3))
-                    ledger.record_execution_events([canary_event(3)])
-                    result = state.promote_strategy_to_live("LIVE-PROMOTE-1")
-                self.assertTrue(result["ok"], result["reason"])
-                post_promotion_scope = state.current_live_canary_scope(
-                    "LIVE-PROMOTE-1"
-                )
-                post_promotion_summary = state.live_small_execution_summary(
-                    "LIVE-PROMOTE-1"
-                )
-                deployment = next(
-                    iter(
-                        json.loads(
-                            (artifact_dir / "deployments" / "deployment-registry.json").read_text(encoding="utf-8")
-                        )["entries"].values()
-                    )
-                )
-                live_files = list((artifact_dir / "evidence" / "live").glob("*.json"))
-                evidence = json.loads(live_files[0].read_text(encoding="utf-8"))
-                immutable_after = artifact_path.read_bytes()
-            finally:
-                if previous_artifact_dir is None:
-                    os.environ.pop("LIVE_TRADER_STRATEGY_ARTIFACT_DIR", None)
-                else:
-                    os.environ["LIVE_TRADER_STRATEGY_ARTIFACT_DIR"] = previous_artifact_dir
-
-        self.assertFalse(blocked["ok"])
-        self.assertIn("2건", blocked["reason"])
-        self.assertIn("3건", blocked["reason"])
-        self.assertTrue(result["ok"], result["reason"])
-        self.assertEqual(immutable_source, immutable_after)
-        self.assertEqual("live", deployment["lifecycle"])
-        self.assertTrue(deployment["permissions"]["live_allowed"])
-        self.assertEqual("live-execution", evidence["evidenceType"])
-        self.assertEqual("PASS", evidence["result"])
-        self.assertEqual(3, evidence["successfulOrders"])
-        self.assertEqual(
-            scope["scopeId"],
-            evidence["details"]["canaryScope"]["scopeId"],
-        )
-        self.assertNotEqual(scope["scopeId"], post_promotion_scope["scopeId"])
-        self.assertEqual(0, post_promotion_summary["fills"])
-        self.assertTrue(evidence["integrity"]["contentHash"])
 
     def test_local_filled_rows_without_broker_events_never_count_as_canary(self) -> None:
         previous_artifact_dir = os.environ.get("LIVE_TRADER_STRATEGY_ARTIFACT_DIR")
@@ -2365,7 +2218,7 @@ class OrderGateTest(unittest.TestCase):
                 payload,
                 evidence_id="paper-canary-resume",
             )
-            state.EvidenceStore(artifact_dir).save_paper(paper_evidence)
+            EvidenceStore(artifact_dir).save_paper(paper_evidence)
             store = DeploymentStore(artifact_dir)
             definition = store.create_definition(
                 deployment_id="dep:CANARY-RESUME:standalone:live",
@@ -2495,7 +2348,7 @@ class OrderGateTest(unittest.TestCase):
                 payload,
                 evidence_id="paper-canary-second",
             )
-            evidence_store = state.EvidenceStore(artifact_dir)
+            evidence_store = EvidenceStore(artifact_dir)
             evidence_store.save_paper(first_evidence)
             evidence_store.save_paper(second_evidence)
             store = DeploymentStore(artifact_dir)
