@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 from math import isfinite
+import os
 from threading import Lock
 
 from trading_runtime.order_coordination import CoordinationError
+from trading_runtime.portfolio_manager_feed import publish_portfolio_manager_report
 from trading_runtime.portfolio_observation import (
     binance_credential_hash,
     binance_spot_binding,
@@ -61,6 +64,34 @@ def _instrument_route(row):
     return None
 
 
+def _publish_binance_spot_report(binding, view):
+    account = {"status": "UNAVAILABLE"}
+    if (view.get("status") == "VERIFIED" and binding.available_quote_units is not None
+            and _current_binding(binding, os.getenv("BINANCE_API_KEY", "").strip(),
+                                 os.getenv("BINANCE_BASE_URL", "").strip())):
+        account = {
+            "status": "OBSERVED",
+            "asOf": datetime.fromtimestamp(binding.observed_at, timezone.utc),
+            "currency": "USDT",
+            "denominator": "AVAILABLE_CASH",
+            "availableCash": format(Decimal(binding.available_quote_units).scaleb(-8), "f"),
+        }
+    # This account poll has no order truth and does not inspect open protection.
+    publish_portfolio_manager_report(
+        "live_trader", account=account,
+        reconciliation={"status": "UNAVAILABLE"}, protection={"status": "UNAVAILABLE"},
+    )
+
+
+def _current_binding(binding, credential_id, origin):
+    if binding is None or not credential_id or origin.rstrip("/") not in {"", BINANCE_SPOT_ORIGIN}:
+        return False
+    try:
+        return binding.credential_hash == binance_credential_hash(credential_id)
+    except CoordinationError:
+        return False
+
+
 class PortfolioManagementReads:
     def __init__(self, coordinator=None):
         self.coordinator = coordinator
@@ -68,7 +99,7 @@ class PortfolioManagementReads:
         self._sequence = 0
         self._binding = None
 
-    def poll(self, router, broker_id):
+    def poll(self, router, broker_id, *, publish_manager_report=False):
         if broker_id != "binance":
             return router.poll_execution_events(broker_id)
         with self._lock:
@@ -84,20 +115,18 @@ class PortfolioManagementReads:
         finally:
             with self._lock:
                 if sequence == self._sequence:
-                    if binding is not None:
-                        portfolio_account_view(binding, coordinator=self.coordinator)
+                    previous = self._binding
+                    view = (portfolio_account_view(binding, coordinator=self.coordinator)
+                            if binding is not None else {})
                     self._binding = binding
+                    if publish_manager_report and (binding is not None or previous is not None):
+                        _publish_binance_spot_report(binding, view)
 
     def snapshot(self, *, accounts, positions, credential_id="", origin="", as_of=None):
         now = as_of or datetime.now(timezone.utc)
         with self._lock:
             binding = self._binding
-        try:
-            current_credential = binance_credential_hash(credential_id) if credential_id else None
-        except CoordinationError:
-            current_credential = None
-        if binding is not None and (binding.credential_hash != current_credential
-                or origin.rstrip("/") not in {"", BINANCE_SPOT_ORIGIN}):
+        if not _current_binding(binding, credential_id, origin):
             binding = None
 
         brokers = {row["broker_id"] for row in accounts if isinstance(row, dict)

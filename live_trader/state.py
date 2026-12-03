@@ -14646,6 +14646,8 @@ def run_broker_check(broker_id: str) -> dict[str, Any]:
 def fetch_broker_snapshots(
     router: LiveBrokerRouter,
     broker_ids: tuple[str, ...] | list[str],
+    *,
+    publish_manager_report: bool = False,
 ) -> dict[str, dict[str, object] | Exception]:
     """Fetch independent broker snapshots concurrently.
 
@@ -14661,14 +14663,17 @@ def fetch_broker_snapshots(
     if len(selected) == 1:
         broker_id = selected[0]
         try:
-            return {broker_id: PORTFOLIO_MANAGEMENT_READS.poll(router, broker_id)}
+            return {broker_id: PORTFOLIO_MANAGEMENT_READS.poll(
+                router, broker_id, publish_manager_report=publish_manager_report,
+            )}
         except Exception as exc:  # Broker boundary is reported as structured data.
             return {broker_id: exc}
 
     results: dict[str, dict[str, object] | Exception] = {}
     with ThreadPoolExecutor(max_workers=min(4, len(selected)), thread_name_prefix="live-broker-read") as executor:
         futures = {
-            broker_id: executor.submit(PORTFOLIO_MANAGEMENT_READS.poll, router, broker_id)
+            broker_id: executor.submit(PORTFOLIO_MANAGEMENT_READS.poll, router, broker_id,
+                                       publish_manager_report=publish_manager_report)
             for broker_id in selected
         }
         for broker_id in selected:
@@ -14679,7 +14684,7 @@ def fetch_broker_snapshots(
     return results
 
 
-def refresh_broker_reconciliation() -> dict[str, Any]:
+def refresh_broker_reconciliation(*, publish_manager_report: bool = True) -> dict[str, Any]:
     from .reconciliation_review import configured_review_scopes
     review_scopes = configured_review_scopes(os.environ)
     router = LiveBrokerRouter()
@@ -14695,7 +14700,9 @@ def refresh_broker_reconciliation() -> dict[str, Any]:
         "account_observations": {},
         "account_review_scopes": review_scopes,
     }
-    for broker_id, result in fetch_broker_snapshots(router, broker_ids).items():
+    for broker_id, result in fetch_broker_snapshots(
+        router, broker_ids, publish_manager_report=publish_manager_report,
+    ).items():
         if isinstance(result, Exception):
             detail = f"{type(result).__name__}: {result}"[:500]
             data["errors"].append({"broker_id": broker_id, "scope": "snapshot", "detail": detail})
@@ -16341,6 +16348,7 @@ def _poll_execution_events_unlocked(
     snapshot_results = fetch_broker_snapshots(
         router,
         [item for item in broker_ids if item in attempted_snapshot_brokers],
+        publish_manager_report=not display_only,
     )
     for selected_broker in broker_ids:
         if selected_broker not in attempted_snapshot_brokers:
@@ -19108,12 +19116,12 @@ def _run_reconciliation_without_public_fence(
 ) -> dict[str, Any]:
     STATE["reconciliation_last_run"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     broker_data = (
-        refresh_broker_reconciliation()
+        refresh_broker_reconciliation(publish_manager_report=not display_only)
         if refresh_brokers
         else STATE.get("broker_reconciliation", {})
     )
     if not isinstance(broker_data, dict):
-        broker_data = refresh_broker_reconciliation()
+        broker_data = refresh_broker_reconciliation(publish_manager_report=not display_only)
     reconciliation = reconciliation_snapshot()
     summary = reconciliation["summary"]
     broker_truth = broker_position_truth_snapshot(reconciliation)

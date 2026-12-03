@@ -83,7 +83,8 @@ def fake_live_portfolio_read(coordinator, *, uid=TEST_UID, key=TEST_KEY):
         stack.enter_context(patch.object(state, "refresh_account_risk_budget"))
         stack.enter_context(patch.dict(state.STATE, {"broker_reconciliation": {}}))
         stack.enter_context(patch.dict(os.environ, {"BINANCE_API_KEY": key, "BINANCE_API_SECRET": "pm-fixture-secret",
-            "BINANCE_BASE_URL": "", "BINANCE_FUTURES_BASE_URL": "", "TOSS_CLIENT_ID": ""}))
+            "BINANCE_BASE_URL": "", "BINANCE_FUTURES_BASE_URL": "", "TOSS_CLIENT_ID": "",
+            "TRADING_SYSTEM_PORTFOLIO_MANAGER_DIR": str(coordinator.path.parent / "manager")}))
         stack.enter_context(patch.object(brokers, "send_prepared_request", side_effect=fixture.fake_private_read))
         stack.enter_context(patch.object(brokers, "http_json", side_effect=fixture.fake_public_read))
         original_snapshot = fixture.reader.snapshot
@@ -98,6 +99,44 @@ class PortfolioManagementReadsTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.coordinator = OrderCoordinator(Path(temp.name) / "coordinator.sqlite3")
         self.fixture = self.enterContext(fake_live_portfolio_read(self.coordinator))
+        self.report = self.coordinator.path.parent / "manager/live_trader.json"
+
+    def test_manager_feed_only_exports_verified_binance_cash_on_persisted_refresh(self):
+        state.fetch_broker_snapshots(FakeReadRouter(), ("binance",))
+        self.fixture.view()
+        state.refresh_broker_reconciliation(publish_manager_report=False)
+        self.assertFalse(self.report.exists())
+
+        self.fixture.refresh()
+        raw = self.report.read_text(encoding="utf-8")
+        payload = json.loads(raw)
+        self.assertEqual("trading-portfolio-manager-hub-v1", payload["schemaVersion"])
+        self.assertEqual("live_trader", payload["appId"])
+        account = payload["account"]
+        self.assertEqual({"status", "asOf", "currency", "denominator", "availableCash"}, set(account))
+        self.assertEqual(("OBSERVED", "USDT", "AVAILABLE_CASH", "500.00000000"),
+                         tuple(account[key] for key in ("status", "currency", "denominator", "availableCash")))
+        self.assertIsNotNone(datetime.fromisoformat(account["asOf"]).utcoffset())
+        self.assertEqual({"status": "UNAVAILABLE"}, payload["reconciliation"])
+        self.assertEqual({"status": "UNAVAILABLE"}, payload["protection"])
+        for private_value in (str(TEST_UID), TEST_KEY, "pm-fixture-secret", "physicalAccountId", "BTCUSDT", "SOXS"):
+            self.assertNotIn(private_value, raw)
+
+        self.fixture.account = fake_spot_account(uid=None)
+        self.fixture.view()
+        self.assertEqual(raw, self.report.read_text(encoding="utf-8"))
+        self.fixture.refresh()
+        self.assertEqual({"status": "UNAVAILABLE"}, json.loads(self.report.read_text(encoding="utf-8"))["account"])
+
+    def test_manager_feed_cache_error_does_not_break_verified_read(self):
+        blocked = self.coordinator.path.parent / "blocked"
+        blocked.touch()
+        with patch.dict(os.environ, {"TRADING_SYSTEM_PORTFOLIO_MANAGER_DIR": str(blocked)}):
+            read = self.fixture.refresh()
+        self.assertIn("binance", read["successful_account_brokers"])
+        account = next(row for row in self.fixture.view()["accounts"] if row["broker"] == "binance")
+        self.assertEqual("VERIFIED", account["status"])
+        self.assertFalse(self.report.exists())
 
     def test_normal_account_refresh_projects_exact_reads_and_shared_grants(self):
         source = self.fixture.refresh()
