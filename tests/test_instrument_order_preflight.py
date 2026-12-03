@@ -81,6 +81,8 @@ class InstrumentOrderPreflightTests(unittest.TestCase):
         self.router = brokers.LiveBrokerRouter()
         stack.enter_context(patch.object(preflight, "_reader", return_value=self.reader))
         stack.enter_context(patch.object(preflight, "runtime_settings", return_value=dict(SETTINGS)))
+        stack.enter_context(patch("live_trader.portfolio_risk_admission.runtime_settings",
+                                  return_value={**SETTINGS, "BINANCE_BASE_URL": "", "BINANCE_FUTURES_BASE_URL": ""}))
         stack.enter_context(patch.object(preflight, "utc_now", side_effect=lambda: self.now))
         stack.enter_context(patch("live_trader.live_adapters.env_value", side_effect=lambda key: SETTINGS.get(key, "")))
         stack.enter_context(patch("live_trader.live_adapters.binance_symbol_rules",
@@ -106,6 +108,8 @@ class InstrumentOrderPreflightTests(unittest.TestCase):
     def admit(self, _intent, submit, **options):
         self.admission_count += 1
         self.before_admission()
+        if options.get("portfolio_check"):
+            options["portfolio_check"]()
         if options.get("instrument_check"):
             options["instrument_check"]()
         return submit()

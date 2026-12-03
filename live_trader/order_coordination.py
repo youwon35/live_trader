@@ -163,7 +163,7 @@ class LiveOrderCoordination:
 
     def dispatch(self, *, owner_id, route, intent, submit, budget_evidence=None,
                  funds_reader=None, reducing_only=False, capital_wire_credential_hash=None,
-                 instrument_check=None):
+                 instrument_check=None, portfolio_risk_reader=None, portfolio_check=None):
         from .portfolio_capital import is_operational_binance_buy, record_binance_dispatch_binding
         from trading_runtime.portfolio_observation import BinanceSpotBinding
 
@@ -205,18 +205,23 @@ class LiveOrderCoordination:
                     if capital_wire_credential_hash is not None and binding.credential_hash != capital_wire_credential_hash:
                         raise CoordinationError("CAPITAL_BINDING_CREDENTIAL_CHANGED")
                     capital_options["capital_credential_hash"] = record_binance_dispatch_binding(self.coordinator, binding)
+            risk_options = {}
+            if portfolio_risk_reader is not None:
+                risk_options["portfolio_risk"] = portfolio_risk_reader()
             receipt = self.coordinator.reserve_intent(scope_key=scope["scopeKey"], owner_id=owner_id,
                 intent_key=client_id, request_hash=canonical_request_hash(dict(intent)),
                 currency=funds.get("currency", ""), amount_units=currency_units(funds.get("required"), unit_scale=8),
                 available_units=currency_units(funds.get("available"), unit_scale=8, reserve=False), unit_scale=8,
                 observed_at=funds.get("observedAt"), external_client_order_id=client_id, reducing_only=reducing_only,
-                **capital_options)
-        except BaseException:
+                **capital_options, **risk_options)
+        except BaseException as exc:
             if scope["scopeKey"] not in prior_scopes:
                 try:
                     self.coordinator.release_unsubmitted_scope(scope_key=scope["scopeKey"], owner_id=owner_id)
                 except CoordinationError:
                     pass  # A durable or ambiguous registration must survive.
+            if isinstance(exc, CoordinationError) and exc.code.startswith("PORTFOLIO_"):
+                raise SubmissionBlocked(exc.code) from exc
             raise
         try:
             self.retirement_journal.register(owner_id, receipt, intent, route, self.coordinator.clock())
@@ -224,12 +229,16 @@ class LiveOrderCoordination:
             self._cancel_new_reservation(receipt, owner_id)
             raise
         @contextmanager
-        def instrument_admission(blocked):
+        def order_admission(blocked):
             from trading_runtime.instrument_eligibility import InstrumentEligibilityError
+            from trading_runtime.portfolio_risk import PortfolioRiskError
 
             try:
-                instrument_check()
-            except InstrumentEligibilityError as exc:
+                if portfolio_check is not None:
+                    portfolio_check()
+                if instrument_check is not None:
+                    instrument_check()
+            except (InstrumentEligibilityError, PortfolioRiskError) as exc:
                 raise blocked(exc.code) from exc
             yield
 
@@ -237,7 +246,7 @@ class LiveOrderCoordination:
             response = self.coordinator.dispatch_submission(
                 intent_id=receipt["intentId"], owner_id=owner_id, submit=submit,
                 classify_result=self._result,
-                **({"admission": instrument_admission} if instrument_check is not None else {}),
+                **({"admission": order_admission} if instrument_check is not None or portfolio_check is not None else {}),
             )
         except SubmissionBlocked:
             self._cancel_new_reservation(receipt, owner_id)

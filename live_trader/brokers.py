@@ -507,6 +507,10 @@ class InstrumentOrderNotSent(BrokerNotReadyError):
     """Reviewed-instrument admission failed before the order callback."""
 
 
+class PortfolioRiskOrderNotSent(BrokerNotReadyError):
+    """Shared portfolio risk admission failed before the order callback."""
+
+
 def numeric_value(value: object, default: float = 0.0) -> float:
     try:
         return float(str(value or "").replace(",", "").strip())
@@ -2985,7 +2989,7 @@ class LiveBrokerRouter:
         self._coordination_funds_reader = coordination_funds_reader or read_dispatch_funds
 
     def _coordinated_send(self, intent, submit, *, protection=False, capital_wire_credential_hash=None,
-                          instrument_check=None):
+                          instrument_check=None, portfolio_risk_reader=None, portfolio_check=None):
         from .order_coordination import current_coordination_context
         from trading_runtime.order_coordination import CoordinationError, SubmissionBlocked
         context = current_coordination_context()
@@ -2994,17 +2998,36 @@ class LiveBrokerRouter:
         capital_options = ({"capital_wire_credential_hash": capital_wire_credential_hash}
                            if capital_wire_credential_hash is not None else {})
         eligibility_options = ({"instrument_check": instrument_check} if instrument_check is not None else {})
+        risk_options = ({"portfolio_risk_reader": portfolio_risk_reader, "portfolio_check": portfolio_check}
+                        if portfolio_risk_reader is not None else {})
         try:
             return self._order_coordination.dispatch(owner_id=owner_id,
                 route=route,
                 intent=intent, submit=submit, budget_evidence=context.get("budgetEvidence"),
                 funds_reader=self._coordination_funds_reader,
                 reducing_only=protection or intent.get("risk_reducing") is True,
-                **capital_options, **eligibility_options)
+                **capital_options, **eligibility_options, **risk_options)
         except CoordinationError as exc:
             if instrument_check is not None and isinstance(exc, SubmissionBlocked) and exc.code.startswith("INSTRUMENT_"):
                 raise InstrumentOrderNotSent(exc.code) from exc
+            if exc.code.startswith("PORTFOLIO_"):
+                if isinstance(exc, SubmissionBlocked):
+                    raise PortfolioRiskOrderNotSent(exc.code) from exc
+                raise RuntimeError("PORTFOLIO_ORDER_SUBMISSION_OUTCOME_UNKNOWN") from exc
             raise BrokerNotReadyError(exc.code) from exc
+
+    def _binance_risk_admission(self, build_request, market, intent, *, futures_symbol_config=None):
+        from trading_runtime.portfolio_risk import PortfolioRiskError
+        from .portfolio_risk_admission import BinanceRiskAdmission
+        from .read_only_account import ReadFailure
+
+        try:
+            return BinanceRiskAdmission(build_request, market=market, intent=intent,
+                clock=self._order_coordination.coordinator.clock, futures_symbol_config=futures_symbol_config)
+        except PortfolioRiskError as exc:
+            raise PortfolioRiskOrderNotSent(exc.code) from exc
+        except (ReadFailure, ValueError, OSError, TypeError, ArithmeticError):
+            raise PortfolioRiskOrderNotSent("PORTFOLIO_RISK_EVIDENCE_UNVERIFIED") from None
 
     @staticmethod
     def _binance_coordination_intent(normalized_intent, *, hedge_mode=None):
@@ -3244,17 +3267,20 @@ class LiveBrokerRouter:
                     operation="SPOT_PLACE_ORDER"
                 ):
                     from .order_coordination import current_coordination_context
-                    from .portfolio_capital import is_operational_binance_buy, spot_order_capital_wire
+                    from .portfolio_capital import is_operational_binance_buy
 
                     owner = self.coordination_owner_id or current_coordination_context().get("ownerId")
                     checked_intent = self._binance_coordination_intent(normalized_intent)
                     build_request = lambda: build_binance_spot_order_request(normalized_intent)
                     options = {}
-                    if is_operational_binance_buy(owner, broker_id, checked_intent):
-                        credential_hash, wire_order = spot_order_capital_wire(build_request())
-                        if (wire_order.get("side") != "BUY" or wire_order.get("symbol") != checked_intent.get("symbol")
-                                or wire_order.get("newClientOrderId") != checked_intent["identifier"]):
-                            raise BrokerNotReadyError("CAPITAL_BINANCE_SPOT_WIRE_ORDER_CHANGED")
+                    sender = build_request
+                    if checked_intent["side"] == "BUY":
+                        if checked_intent.get("risk_reducing") is True:
+                            if is_operational_binance_buy(owner, broker_id, checked_intent):
+                                raise PortfolioRiskOrderNotSent("CAPITAL_BINANCE_SPOT_BUY_CANNOT_REDUCE")
+                            raise PortfolioRiskOrderNotSent("PORTFOLIO_RISK_SPOT_BUY_CANNOT_REDUCE")
+                        admission = self._binance_risk_admission(build_request, "SPOT", checked_intent)
+                        wire_order = admission.wire
                         checked_intent["order_type"] = wire_order.get("type")
                         if checked_intent["order_type"] == "MARKET":
                             checked_intent["quote_order_qty"] = wire_order.get("quoteOrderQty")
@@ -3262,19 +3288,10 @@ class LiveBrokerRouter:
                         elif checked_intent["order_type"] == "LIMIT":
                             checked_intent["quantity"] = wire_order.get("quantity")
                             checked_intent["price"] = wire_order.get("price")
-                        def approved_request():
-                            request = build_request()
-                            current_credential_hash, current_wire_order = spot_order_capital_wire(request)
-                            if current_credential_hash != credential_hash:
-                                raise BrokerNotReadyError("CAPITAL_BINDING_CREDENTIAL_CHANGED")
-                            if current_wire_order != wire_order:
-                                raise BrokerNotReadyError("CAPITAL_BINANCE_SPOT_WIRE_ORDER_CHANGED")
-                            return request
-
-                        options["capital_wire_credential_hash"] = credential_hash
-                        sender = approved_request
-                    else:
-                        sender = build_request
+                        if is_operational_binance_buy(owner, broker_id, checked_intent):
+                            options["capital_wire_credential_hash"] = admission.credential_hash
+                        options.update(portfolio_risk_reader=admission.collect, portfolio_check=admission.check)
+                        sender = admission.sender
                     if needs_eligibility:
                         try:
                             sender, options["instrument_check"] = checked_binance_sender(sender)
@@ -3341,13 +3358,19 @@ class LiveBrokerRouter:
 
                     options = {}
                     sender = build_request
+                    checked_intent = self._binance_coordination_intent(normalized_intent,
+                        hedge_mode=position_mode["dualSidePosition"])
+                    if checked_intent.get("risk_reducing") is not True:
+                        admission = self._binance_risk_admission(build_request, "USDM_FUTURES", checked_intent,
+                            futures_symbol_config=symbol_config)
+                        options.update(portfolio_risk_reader=admission.collect, portfolio_check=admission.check)
+                        sender = admission.sender
                     if needs_eligibility:
                         try:
-                            sender, options["instrument_check"] = checked_binance_sender(build_request)
+                            sender, options["instrument_check"] = checked_binance_sender(sender)
                         except InstrumentEligibilityError as exc:
                             raise InstrumentOrderNotSent(exc.code) from exc
-                    return self._coordinated_send(self._binance_coordination_intent(normalized_intent,
-                        hedge_mode=position_mode["dualSidePosition"]),
+                    return self._coordinated_send(checked_intent,
                         lambda: send_binance_signed_request(sender, futures=True), **options)
             except (BinanceOrderAuthorityError, InstrumentEligibilityError) as exc:
                 raise BrokerNotReadyError(str(exc)) from exc

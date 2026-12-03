@@ -132,13 +132,13 @@ class OfficialBrokerTransport:
         return real_orders_enabled() is True
 
     def submit(self, route: str, intent: dict[str, Any]) -> dict[str, Any]:
-        from .brokers import InstrumentOrderNotSent
+        from .brokers import InstrumentOrderNotSent, PortfolioRiskOrderNotSent
 
         if not self.enabled():
             raise ShortLiveBrokerBlocked("REAL_ORDERS_DISABLED")
         try:
             return self.router.place_order(intent)
-        except InstrumentOrderNotSent as exc:
+        except (InstrumentOrderNotSent, PortfolioRiskOrderNotSent) as exc:
             raise ShortLiveInstrumentOrderNotSent(str(exc)) from exc
 
     def submit_authorized(self, route, intent, order, guard):

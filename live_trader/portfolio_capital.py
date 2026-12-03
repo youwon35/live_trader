@@ -154,21 +154,6 @@ def live_capital_adjustment_request(action, payload):
         return {"ok": False, "reasonCode": "CAPITAL_BINANCE_SPOT_REVIEW_UNAVAILABLE", "orderAuthorityGranted": False}
 
 
-def spot_order_capital_wire(prepared):
-    url, _, query = prepared.url.partition("?")
-    if (prepared.provider != "binance" or prepared.method != "POST" or prepared.endpoint != "/api/v3/order"
-            or not prepared.can_send or url != BINANCE_SPOT_ORIGIN + "/api/v3/order"):
-        raise CoordinationError("CAPITAL_BINANCE_SPOT_PREPARED_ORDER_UNVERIFIED")
-    try:
-        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True)
-    except ValueError as exc:
-        raise CoordinationError("CAPITAL_BINANCE_SPOT_PREPARED_ORDER_UNVERIFIED") from exc
-    wire_order = dict(pairs)
-    if len(wire_order) != len(pairs) or not wire_order.pop("signature", None) or not wire_order.pop("timestamp", None):
-        raise CoordinationError("CAPITAL_BINANCE_SPOT_PREPARED_ORDER_UNVERIFIED")
-    return binance_credential_hash(prepared.headers.get("X-MBX-APIKEY", "")), wire_order
-
-
 def _reviewed_scope(deployment, scope, settings):
     accounts = [entry for entry in saved_account_profiles(settings) if entry["brokerId"] == "binance"]
     permissions = deployment.get("permissions") or {}

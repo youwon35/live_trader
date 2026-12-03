@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from trading_runtime.order_coordination import CoordinationError, OrderCoordinator, canonical_request_hash
 from live_trader.order_coordination import LiveOrderCoordination, live_order_coordination_context, read_dispatch_funds
 from test_portfolio_capital_approval import fixture_spot_capital_binding, fixture_spot_capital_grant
+from test_portfolio_risk_admission import FakePortfolioRiskReads
 
 
 class LiveCoordinationTests(unittest.TestCase):
@@ -16,7 +17,7 @@ class LiveCoordinationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.env = patch.dict("os.environ", {"LOCALAPPDATA": self.temp.name, "BINANCE_API_KEY": "synthetic-key",
-            "BINANCE_API_SECRET": "synthetic-secret",
+            "BINANCE_API_SECRET": "synthetic-secret", "BINANCE_BASE_URL": "", "BINANCE_FUTURES_BASE_URL": "",
             "UPBIT_ACCESS_KEY": "synthetic-upbit-key", "KIS_ACCOUNT_NO": "12345678", "KIS_ACCOUNT_PRODUCT_CODE": "01"})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -30,6 +31,13 @@ class LiveCoordinationTests(unittest.TestCase):
 
     def funds(self, **values):
         return {"currency": "USDT", "required": "10.1", "available": "20", "observedAt": time.time(), "unitScale": 8, **values}
+
+    def enable_portfolio_risk(self, stack):
+        risk = FakePortfolioRiskReads("synthetic-key", "synthetic-secret",
+            lambda: {"accountType": "SPOT", "uid": 8765432101,
+                     "balances": [{"asset": "USDT", "free": "1000", "locked": "0"}]})
+        risk.attach(stack)
+        risk.configure(self.c)
 
     def test_one_callback_only_on_repeat_and_unknown(self):
         sender = Mock(side_effect=TimeoutError("synthetic transport failure"))
@@ -317,6 +325,8 @@ class LiveCoordinationTests(unittest.TestCase):
     def test_router_final_binance_spot_boundary_uses_coordination(self):
         from live_trader.brokers import LiveBrokerRouter, BrokerNotReadyError
         fixture_spot_capital_grant(self.c, "live-runtime:1", key="synthetic-key")
+        self.enable_portfolio_risk(self.enterContext(ExitStack()))
+        intent = {**self.intent, "symbol": "ETHUSDT"}
         router = LiveBrokerRouter(coordination_owner_id="live-runtime:1", order_coordinator=self.c,
                                   coordination_funds_reader=lambda _: self.funds(
                                       capitalBinding=fixture_spot_capital_binding("synthetic-key")))
@@ -327,9 +337,9 @@ class LiveCoordinationTests(unittest.TestCase):
              patch("live_trader.brokers.send_binance_signed_request", sender), \
              patch("live_trader.short_live_order_authority.validate_short_live_native_payload"), \
              patch("live_trader.short_live_order_authority.validate_short_live_normalized_payload"):
-            router.place_order(self.intent)
+            router.place_order(intent)
             with self.assertRaisesRegex(BrokerNotReadyError, "ALREADY_SUBMITTED_RECONCILE_ONLY"):
-                router.place_order(self.intent)
+                router.place_order(intent)
         self.assertEqual(1, sender.call_count)
 
     def test_context_owner_preserves_native_payload(self):
@@ -344,8 +354,8 @@ class LiveCoordinationTests(unittest.TestCase):
     def test_router_spot_journal_uses_normalized_wire_symbol_and_quantity(self):
         from live_trader.brokers import LiveBrokerRouter
         owner = "live-runtime:normalized-spot"
-        original = {**self.intent, "symbol": "btc-usdt", "side": "SELL", "quantity": "1.234567"}
-        normalized = {**original, "symbol": "BTCUSDT", "quantity": "1.234", "qty": "1.234"}
+        original = {**self.intent, "symbol": "sol-usdt", "side": "SELL", "quantity": "1.234567"}
+        normalized = {**original, "symbol": "SOLUSDT", "quantity": "1.234", "qty": "1.234"}
         before = dict(original)
         wires = []
         def send(builder, **_):
@@ -369,11 +379,13 @@ class LiveCoordinationTests(unittest.TestCase):
 
     def test_router_futures_journal_matches_actual_hedge_and_one_way_wire(self):
         from live_trader.brokers import LiveBrokerRouter
+        self.enable_portfolio_risk(self.enterContext(ExitStack()))
         for hedge, direction, expected in ((True, "short", "SHORT"), (False, "long", "BOTH")):
             with self.subTest(hedge=hedge):
                 owner = "live-runtime:normalized-futures-" + str(hedge)
                 original = {**self.intent, "broker_id": "binance-futures", "symbol": "sol-usdt.PERP" if hedge else "eth-usdt.PERP",
-                    "quantity": "1.234567", "position_direction": direction, "identifier": "wire-id-" + str(hedge)}
+                    "quantity": "1.234567", "side": "SELL" if hedge else "BUY",
+                    "order_type": "LIMIT", "position_direction": direction, "identifier": "wire-id-" + str(hedge)}
                 normalized = {**original, "symbol": "SOLUSDT" if hedge else "ETHUSDT", "quantity": "1.234", "qty": "1.234"}
                 before = dict(original)
                 wires, queries = [], []

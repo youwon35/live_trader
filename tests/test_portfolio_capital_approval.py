@@ -16,6 +16,7 @@ from live_trader import brokers, live_adapters, portfolio_capital, state
 from live_trader.account_profiles import saved_account_profiles
 from live_trader.owned_deployment_capital import OwnedCapitalStore
 from live_trader.read_only_account import runtime_settings
+from test_portfolio_risk_admission import FakePortfolioRiskReads
 
 
 def fixture_spot_capital_binding(key, available="1000"):
@@ -42,13 +43,17 @@ class FakeLivePortfolioApproval:
         self.sent = []
         self.sessions = {}
         self.session_id = None
+        self.risk = FakePortfolioRiskReads(key, "synthetic-test-secret", self.spot_account)
+        self.risk_accounts = set()
+
+    def spot_account(self):
+        return {"accountType": "SPOT", "uid": self.uid,
+                "balances": [{"asset": "USDT", "free": self.available, "locked": "0"}]}
 
     def private_request(self, request):
         assert request.headers["X-MBX-APIKEY"] == self.key
         if (request.method, request.endpoint) == ("GET", "/api/v3/account"):
-            payload = {"accountType": "SPOT", "uid": self.uid,
-                       "balances": [{"asset": "USDT", "free": self.available, "locked": "0"}]}
-            return {"ok": True, "json": payload}
+            return {"ok": True, "json": self.spot_account()}
         assert (request.method, request.endpoint) == ("POST", "/api/v3/order")
         self.sent.append(dict(request.query))
         return {"ok": True, "json": {"orderId": len(self.sent), "status": "NEW"}}
@@ -115,6 +120,9 @@ class FakeLivePortfolioApproval:
         return session.metadata["capitalApproval"]
 
     def buy(self, session_id, quote, *, symbol="ETHUSDT", order_id="live-fixture-buy", risk_reducing=False):
+        if self.uid is not None and self.uid not in self.risk_accounts:
+            self.risk.configure(self.coordinator)
+            self.risk_accounts.add(self.uid)
         router = brokers.LiveBrokerRouter(
             coordination_owner_id="live-runtime:" + session_id, order_coordinator=self.coordinator,
         )
@@ -128,8 +136,10 @@ class FakeLivePortfolioApproval:
 def fake_live_portfolio_approval(root, coordinator, *, uid=8765432101, key="synthetic-live-capital-key", available="100"):
     fixture = FakeLivePortfolioApproval(root, coordinator, uid=uid, key=key, available=available)
     with ExitStack() as stack:
+        fixture.risk.attach(stack)
         stack.enter_context(patch.dict(os.environ, {
-            "BINANCE_API_KEY": key, "BINANCE_API_SECRET": "synthetic-test-secret", "BINANCE_BASE_URL": "",
+            "BINANCE_API_KEY": key, "BINANCE_API_SECRET": "synthetic-test-secret",
+            "BINANCE_BASE_URL": "", "BINANCE_FUTURES_BASE_URL": "",
         }))
         stack.enter_context(patch.object(state, "APP_DATA_ROOT", Path(root)))
         stack.enter_context(patch.dict(state.STATE, {"active_runtime_session_ids": {}}))
@@ -193,7 +203,7 @@ class LivePortfolioCapitalApprovalTests(unittest.TestCase):
             return replace(build(intent), headers={"X-MBX-APIKEY": "other-wire-key"})
 
         with patch.object(brokers, "build_binance_spot_order_request", side_effect=different_wire_key):
-            with self.assertRaisesRegex(brokers.BrokerNotReadyError, "CAPITAL_BINDING_CREDENTIAL_CHANGED"):
+            with self.assertRaisesRegex(brokers.PortfolioRiskOrderNotSent, "PORTFOLIO_RISK_WIRE_UNVERIFIED"):
                 self.live.buy(self.live.session_id, "10")
         self.assertEqual([], self.live.sent)
 
