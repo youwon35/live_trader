@@ -16,9 +16,9 @@ class TossAdapterError(ValueError):
     pass
 
 
-def client(*, read_only=True):
+def client(*, read_only=True, settings=None):
     from trading_runtime.toss_securities import TossClient
-    return TossClient.from_settings(read_only=read_only)
+    return TossClient.from_settings(settings, read_only=read_only)
 
 
 def number(value, *, positive=False):
@@ -258,6 +258,8 @@ def owned_sell_quantity(helper, owner, symbol, api=None):
     quantity = Decimal(0)
     for intent in helper.coordinator.list_owned(owner_id=owner)["intents"]:
         if intent["scopeKey"] != scope["scopeKey"]:
+            continue
+        if intent["state"] == "CANCELLED_BEFORE_SUBMIT" and intent["reconciled"]:
             continue
         proof = helper.retirement_journal.proof(owner, intent["intentId"])
         if proof.get("symbol") != symbol or proof.get("clientOrderId") != intent["clientOrderId"]:

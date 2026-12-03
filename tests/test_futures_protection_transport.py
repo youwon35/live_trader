@@ -53,7 +53,7 @@ adapters.__dict__.update(__package__=PKG, re=re, PreparedRequest=object,
     normalize_side=lambda value: str(value).upper())
 builder_names = {"build_binance_futures_protection_request", "build_binance_futures_protection_lookup_request",
                  "build_binance_futures_order_request", "binance_symbol_rules", "normalize_binance_futures_intent",
-                 "normalize_binance_spot_intent"}
+                 "normalize_binance_spot_intent", "_binance_exact_spot_quote"}
 tree = ast.parse((ROOT / "live_adapters.py").read_text(encoding="utf-8-sig"))
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in builder_names],
                         type_ignores=[]), str(ROOT / "live_adapters.py"), "exec"), adapters.__dict__)

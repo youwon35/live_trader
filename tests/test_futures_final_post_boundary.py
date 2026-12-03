@@ -5,6 +5,7 @@ import math
 from datetime import datetime,timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import re
 import socket
 import sys
 import types
@@ -21,16 +22,23 @@ for name in ("validate_short_live_native_payload","validate_short_live_normalize
     setattr(authority,name,lambda *a,**k:None)
 authority.short_live_dispatch_present=lambda:False
 sys.modules[package.__name__]=package;sys.modules[authority.__name__]=authority
+preflight = types.ModuleType(package.__name__ + ".instrument_order_preflight")
+preflight.targeted_symbol = lambda symbol: symbol == "BTCUSDT"
+preflight.checked_binance_sender = lambda builder: (builder, lambda: None)
+preflight.kis_submission_check = None
+preflight.toss_submission_check = None
+sys.modules[preflight.__name__] = preflight
 tree=ast.parse((ROOT/"brokers.py").read_text(encoding="utf-8-sig"))
 router=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="LiveBrokerRouter")
 functions=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in
     {"_strict_finite_number","_existing_futures_position_notional","_select_futures_maintenance_bracket","validate_binance_futures_execution_policy"}]
 selected=[n for n in router.body if isinstance(n,ast.FunctionDef) and n.name in
-    {"place_order","get_binance_futures_risk_inputs","_verify_futures_entry_bracket","_verify_futures_exit_position"}]
+    {"place_order","get_binance_futures_risk_inputs","_verify_futures_entry_bracket","_verify_futures_exit_position",
+     "_binance_coordination_intent"}]
 wrapper=ast.ClassDef(name="ActualRouter",bases=[],keywords=[],decorator_list=[],body=selected)
 wire_tree=ast.parse((ROOT/"live_adapters.py").read_text(encoding="utf-8-sig"))
 wire=next(n for n in wire_tree.body if isinstance(n,ast.FunctionDef) and n.name=="build_binance_futures_order_request")
-ns={"__package__":package.__name__,"math":math,"BrokerNotReadyError":BoundaryError,
+ns={"__package__":package.__name__,"math":math,"re":re,"BrokerNotReadyError":BoundaryError,
     "BinanceOrderAuthorityError":BoundaryError,"MAX_SAFE_LEVERAGE_INTEGER":9007199254740991,
     "PreparedRequest":dict,"Callable":object,"Any":object,
     "real_orders_enabled":lambda:True,"normalize_binance_futures_intent":lambda value:dict(value),
@@ -58,6 +66,7 @@ class FinalFakePostTests(unittest.TestCase):
         ns["send_binance_signed_request"]=lambda builder,**kw:self.http(builder())
         ns["send_prepared_request"]=self.http
         self.router=ns["ActualRouter"]()
+        self.router._coordinated_send = lambda _intent, submit, **_options: submit()
     def http(self,request):
         path=request["endpoint"]
         if request["method"]=="POST":self.posts.append(request);return {"json":{"orderId":"synthetic-1"}}

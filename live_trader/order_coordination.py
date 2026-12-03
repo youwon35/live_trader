@@ -162,7 +162,8 @@ class LiveOrderCoordination:
         return expected
 
     def dispatch(self, *, owner_id, route, intent, submit, budget_evidence=None,
-                 funds_reader=None, reducing_only=False, capital_wire_credential_hash=None):
+                 funds_reader=None, reducing_only=False, capital_wire_credential_hash=None,
+                 instrument_check=None):
         from .portfolio_capital import is_operational_binance_buy, record_binance_dispatch_binding
         from trading_runtime.portfolio_observation import BinanceSpotBinding
 
@@ -222,10 +223,21 @@ class LiveOrderCoordination:
         except (CoordinationError, OSError, sqlite3.Error):
             self._cancel_new_reservation(receipt, owner_id)
             raise
+        @contextmanager
+        def instrument_admission(blocked):
+            from trading_runtime.instrument_eligibility import InstrumentEligibilityError
+
+            try:
+                instrument_check()
+            except InstrumentEligibilityError as exc:
+                raise blocked(exc.code) from exc
+            yield
+
         try:
             response = self.coordinator.dispatch_submission(
                 intent_id=receipt["intentId"], owner_id=owner_id, submit=submit,
                 classify_result=self._result,
+                **({"admission": instrument_admission} if instrument_check is not None else {}),
             )
         except SubmissionBlocked:
             self._cancel_new_reservation(receipt, owner_id)

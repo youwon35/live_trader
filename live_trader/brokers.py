@@ -503,6 +503,10 @@ class BrokerNotReadyError(RuntimeError):
     pass
 
 
+class InstrumentOrderNotSent(BrokerNotReadyError):
+    """Reviewed-instrument admission failed before the order callback."""
+
+
 def numeric_value(value: object, default: float = 0.0) -> float:
     try:
         return float(str(value or "").replace(",", "").strip())
@@ -2980,22 +2984,26 @@ class LiveBrokerRouter:
         self._order_coordination = LiveOrderCoordination(order_coordinator)
         self._coordination_funds_reader = coordination_funds_reader or read_dispatch_funds
 
-    def _coordinated_send(self, intent, submit, *, protection=False, capital_wire_credential_hash=None):
+    def _coordinated_send(self, intent, submit, *, protection=False, capital_wire_credential_hash=None,
+                          instrument_check=None):
         from .order_coordination import current_coordination_context
-        from trading_runtime.order_coordination import CoordinationError
+        from trading_runtime.order_coordination import CoordinationError, SubmissionBlocked
         context = current_coordination_context()
         owner_id = self.coordination_owner_id or context.get("ownerId")
         route = str(intent.get("broker_id") or intent.get("broker") or ("binance-futures" if protection else ""))
         capital_options = ({"capital_wire_credential_hash": capital_wire_credential_hash}
                            if capital_wire_credential_hash is not None else {})
+        eligibility_options = ({"instrument_check": instrument_check} if instrument_check is not None else {})
         try:
             return self._order_coordination.dispatch(owner_id=owner_id,
                 route=route,
                 intent=intent, submit=submit, budget_evidence=context.get("budgetEvidence"),
                 funds_reader=self._coordination_funds_reader,
                 reducing_only=protection or intent.get("risk_reducing") is True,
-                **capital_options)
+                **capital_options, **eligibility_options)
         except CoordinationError as exc:
+            if instrument_check is not None and isinstance(exc, SubmissionBlocked) and exc.code.startswith("INSTRUMENT_"):
+                raise InstrumentOrderNotSent(exc.code) from exc
             raise BrokerNotReadyError(exc.code) from exc
 
     @staticmethod
@@ -3114,21 +3122,39 @@ class LiveBrokerRouter:
         raise BrokerNotReadyError(f"지원하지 않는 broker_id입니다: {broker_id}")
 
     def place_order(self, intent: dict[str, object]) -> dict[str, object]:
+        from trading_runtime.instrument_eligibility import InstrumentEligibilityError
+        from .instrument_order_preflight import (
+            checked_binance_sender, kis_submission_check, targeted_symbol, toss_submission_check,
+        )
         from .short_live_order_authority import validate_short_live_native_payload, validate_short_live_normalized_payload, validate_short_live_prepared_request
         validate_short_live_native_payload(intent)
         if not real_orders_enabled() and not _reserved_short_order_authorized(
                 str(intent.get("broker_id") or intent.get("broker") or ""), "PLACE_ORDER"):
             raise BrokerNotReadyError("실행 시작 확인 또는 정확한 주문 예약 권한이 필요합니다.")
         broker_id = str(intent.get("broker_id") or intent.get("broker") or "").lower()
+        needs_eligibility = targeted_symbol(intent.get("symbol"))
+        if needs_eligibility and broker_id not in {"toss", "kis", "binance", "binance-futures"}:
+            raise BrokerNotReadyError("INSTRUMENT_ROUTE_UNVERIFIED")
         if broker_id == "toss":
             from .toss_adapter import client, normalized_order, dispatch_funds, number, owned_sell_quantity
             from .order_coordination import current_coordination_context
             normalized, body = normalized_order(intent)
+            options = {}
+            client_options = {}
+            if needs_eligibility:
+                from .instrument_order_preflight import runtime_settings
+
+                checked_settings = runtime_settings()
+                client_options["settings"] = checked_settings
+                try:
+                    options["instrument_check"] = toss_submission_check(normalized, body, client(**client_options), checked_settings)
+                except InstrumentEligibilityError as exc:
+                    raise InstrumentOrderNotSent(exc.code) from exc
             if normalized["side"] == "SELL":
                 owner = self.coordination_owner_id or current_coordination_context().get("ownerId")
                 if not owner or not str(owner).startswith("live-runtime:"):
                     raise BrokerNotReadyError("TOSS_SELL_EXACT_RUNTIME_OWNER_REQUIRED")
-                reader = client()
+                reader = client(**client_options)
                 available_owned = owned_sell_quantity(self._order_coordination, owner, normalized["symbol"], reader)
                 if number(normalized["quantity"]) > available_owned:
                     raise BrokerNotReadyError("TOSS_SELL_EXCEEDS_OWNED_QUANTITY")
@@ -3136,7 +3162,7 @@ class LiveBrokerRouter:
                 if number(funds["required"]) > number(funds["available"]):
                     raise BrokerNotReadyError("TOSS_SELLABLE_QUANTITY_INSUFFICIENT")
             def submit_toss():
-                result = client(read_only=False).place_order(body)
+                result = client(read_only=False, **client_options).place_order(body)
                 if not isinstance(result, dict) or not result.get("orderId") or result.get("clientOrderId") != body["clientOrderId"]:
                     # The server may have accepted this POST. The coordinator
                     # persists UNKNOWN; neither a fallback nor another ID is safe.
@@ -3144,7 +3170,7 @@ class LiveBrokerRouter:
                 return {"ok": True, "json": result}
             # The normal start consent gate above and durable shared ownership
             # reservation below both precede the only writable client call.
-            return self._coordinated_send(normalized, submit_toss)
+            return self._coordinated_send(normalized, submit_toss, **options)
         if broker_id == "kis":
             try:
                 scoped = has_scoped_kis_dispatch_context()
@@ -3156,6 +3182,12 @@ class LiveBrokerRouter:
                         intent, access_token=token
                     )
                     validate_short_live_prepared_request(prepared)
+                    options = {}
+                    if needs_eligibility:
+                        try:
+                            options["instrument_check"] = kis_submission_check(intent, prepared)
+                        except InstrumentEligibilityError as exc:
+                            raise InstrumentOrderNotSent(exc.code) from exc
                     authority_intent = build_kis_mutation_authority_intent(
                         prepared,
                         operation="PLACE_ORDER",
@@ -3168,7 +3200,7 @@ class LiveBrokerRouter:
                     with final_boundary(
                         operation="PLACE_ORDER", intent=authority_intent, **final_options
                     ):
-                        response = self._coordinated_send(self._prepared_coordination_intent(intent, prepared), lambda: send_prepared_request(prepared))
+                        response = self._coordinated_send(self._prepared_coordination_intent(intent, prepared), lambda: send_prepared_request(prepared), **options)
                     body = (
                         prepared.body
                         if isinstance(prepared.body, dict)
@@ -3199,7 +3231,7 @@ class LiveBrokerRouter:
                         ),
                     }
                     return response
-            except KisOrderAuthorityError as exc:
+            except (KisOrderAuthorityError, InstrumentEligibilityError) as exc:
                 raise BrokerNotReadyError(str(exc)) from exc
         if broker_id == "binance":
             try:
@@ -3243,12 +3275,17 @@ class LiveBrokerRouter:
                         sender = approved_request
                     else:
                         sender = build_request
+                    if needs_eligibility:
+                        try:
+                            sender, options["instrument_check"] = checked_binance_sender(sender)
+                        except InstrumentEligibilityError as exc:
+                            raise InstrumentOrderNotSent(exc.code) from exc
                     return self._coordinated_send(
                         checked_intent, lambda: send_binance_signed_request(
                             sender, retry_timestamp_error=normalized_intent.get("shared_cash_order") is not True,
                         ), **options,
                     )
-            except (BinanceOrderAuthorityError, CoordinationError) as exc:
+            except (BinanceOrderAuthorityError, CoordinationError, InstrumentEligibilityError) as exc:
                 raise BrokerNotReadyError(str(exc)) from exc
         if broker_id == "binance-futures":
             try:
@@ -3297,11 +3334,22 @@ class LiveBrokerRouter:
                 with ordinary_binance_final_mutation_boundary(
                     operation="FUTURES_PLACE_ORDER"
                 ):
+                    def build_request():
+                        return build_binance_futures_order_request(
+                            normalized_intent, hedge_mode=position_mode.get("dualSidePosition") is True,
+                        )
+
+                    options = {}
+                    sender = build_request
+                    if needs_eligibility:
+                        try:
+                            sender, options["instrument_check"] = checked_binance_sender(build_request)
+                        except InstrumentEligibilityError as exc:
+                            raise InstrumentOrderNotSent(exc.code) from exc
                     return self._coordinated_send(self._binance_coordination_intent(normalized_intent,
-                        hedge_mode=position_mode["dualSidePosition"]), lambda: send_binance_signed_request(
-                        lambda: build_binance_futures_order_request(normalized_intent,
-                            hedge_mode=position_mode.get("dualSidePosition") is True), futures=True))
-            except BinanceOrderAuthorityError as exc:
+                        hedge_mode=position_mode["dualSidePosition"]),
+                        lambda: send_binance_signed_request(sender, futures=True), **options)
+            except (BinanceOrderAuthorityError, InstrumentEligibilityError) as exc:
                 raise BrokerNotReadyError(str(exc)) from exc
         if broker_id == "upbit":
             prepared = build_upbit_order_request(intent)

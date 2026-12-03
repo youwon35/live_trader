@@ -38,6 +38,10 @@ class ShortLiveBrokerBlocked(ValueError):
     """Fixed codes only; never interpolate an account, remote body or secret."""
 
 
+class ShortLiveInstrumentOrderNotSent(ShortLiveBrokerBlocked):
+    """The normal router proved this admission never reached its order callback."""
+
+
 def number(value: Any, *, positive: bool = False) -> Decimal:
     if isinstance(value, bool) or value is None:
         raise ShortLiveBrokerBlocked("NUMBER_UNKNOWN")
@@ -128,14 +132,33 @@ class OfficialBrokerTransport:
         return real_orders_enabled() is True
 
     def submit(self, route: str, intent: dict[str, Any]) -> dict[str, Any]:
+        from .brokers import InstrumentOrderNotSent
+
         if not self.enabled():
             raise ShortLiveBrokerBlocked("REAL_ORDERS_DISABLED")
-        return self.router.place_order(intent)
+        try:
+            return self.router.place_order(intent)
+        except InstrumentOrderNotSent as exc:
+            raise ShortLiveInstrumentOrderNotSent(str(exc)) from exc
 
     def submit_authorized(self, route, intent, order, guard):
         from .short_live_order_authority import short_live_dispatch
         with short_live_dispatch(order, intent, guard):
             return self.submit(route, intent)
+
+    def preflight_reviewed_futures(self, route, intent):
+        from .instrument_order_preflight import checked_binance_sender, targeted_symbol
+        from .live_adapters import build_binance_futures_order_request
+        from trading_runtime.instrument_eligibility import InstrumentEligibilityError
+
+        if route != "BINANCE_USDM_FUTURES" or not targeted_symbol(intent.get("symbol")):
+            return
+        try:
+            checked_binance_sender(lambda: build_binance_futures_order_request(
+                intent, hedge_mode=intent["position_mode"] == "HEDGE",
+            ))
+        except InstrumentEligibilityError as exc:
+            raise ShortLiveBrokerBlocked(exc.code) from exc
 
     def cancel(self, route: str, broker_id: str, row: Mapping[str, Any]) -> dict[str, Any]:
         if not self.enabled():
@@ -1058,6 +1081,21 @@ class ShortLiveBrokerAdapter:
                     raise ShortLiveBrokerBlocked("ORDER_CHANGED_AT_DISPATCH")
                 reducing = order.get("riskReducing") is True
                 reserve = Decimal(0) if reducing else number(checked["requiredCapitalKrw"])
+                native = {"broker_id": self.provider, "symbol": order["symbol"], "side": order["side"],
+                          "quantity": str(order["quantity"]), "price": checked["referencePrice"],
+                          "order_type": "MARKET" if order.get("operation") == "EMERGENCY_CLOSE" else "LIMIT", "identifier": client_id, "new_client_order_id": client_id,
+                          "execution_purpose": "FUNCTIONAL_TEST_ONLY", "session_id": order["sessionId"],
+                          "manifest_hash": order["manifestHash"], "risk_reducing": reducing,
+                          "reduce_only": reducing, "position_direction": order.get("positionDirection", "long"),
+                          "position_mode": checked.get("positionMode", ""),
+                          "max_leverage": int(number(checked["leverage"])), "expected_leverage": checked["leverage"],
+                          "required_margin_type": "ISOLATED"}
+                if self.provider == "kis":
+                    native.update(asset="KR_STOCK", asset_class="KR_STOCK", order_type="00")
+                preflight = getattr(self.transport, "preflight_reviewed_futures", None)
+                if callable(preflight) and self.route == "BINANCE_USDM_FUTURES" and not reducing:
+                    # Prove the entry before provisioning a new protective order.
+                    preflight(self.route, native)
                 if self.route == "BINANCE_USDM_FUTURES" and not reducing:
                     # A completed round trip must retire its close-all stop
                     # before a fresh entry can create a new protection identity.
@@ -1077,22 +1115,19 @@ class ShortLiveBrokerAdapter:
                     claim["positionSide"] = (order.get("positionDirection", "long").upper()
                                              if checked["positionMode"] == "HEDGE" else "BOTH")
                 self._claims[client_id] = claim
-                if self.route == "BINANCE_USDM_FUTURES" and not reducing and self._first_entry_ms is None:
+                first_entry = self.route == "BINANCE_USDM_FUTURES" and not reducing and self._first_entry_ms is None
+                if first_entry:
                     self._first_entry_ms = int(self.clock() * 1000)
-                native = {"broker_id": self.provider, "symbol": order["symbol"], "side": order["side"],
-                          "quantity": str(order["quantity"]), "price": checked["referencePrice"],
-                          "order_type": "MARKET" if order.get("operation") == "EMERGENCY_CLOSE" else "LIMIT", "identifier": client_id, "new_client_order_id": client_id,
-                          "execution_purpose": "FUNCTIONAL_TEST_ONLY", "session_id": order["sessionId"],
-                          "manifest_hash": order["manifestHash"], "risk_reducing": reducing,
-                          "reduce_only": reducing, "position_direction": order.get("positionDirection", "long"),
-                          "position_mode": checked.get("positionMode", ""),
-                          "max_leverage": int(number(checked["leverage"])), "expected_leverage": checked["leverage"],
-                          "required_margin_type": "ISOLATED"}
-                if self.provider == "kis":
-                    native.update(asset="KR_STOCK", asset_class="KR_STOCK", order_type="00")
                 sender = getattr(self.transport, "submit_authorized", None)
-                with self._coordination_context(coordination_funds):
-                    response = sender(self.route, native, dict(order), self.authority_guard) if callable(sender) else self.transport.submit(self.route, native)
+                try:
+                    with self._coordination_context(coordination_funds):
+                        response = sender(self.route, native, dict(order), self.authority_guard) if callable(sender) else self.transport.submit(self.route, native)
+                except ShortLiveInstrumentOrderNotSent:
+                    self._claims.pop(client_id)
+                    self.budget.release_terminal(self.exchange, client_id)
+                    if first_entry:
+                        self._first_entry_ms = None
+                    raise
                 result = self._normalize_reply(response, order, number(checked["krwPerQuote"]))
                 result = {**claim, **result, "promotionEligible": False}
                 self._claims[client_id] = result

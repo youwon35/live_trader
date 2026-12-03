@@ -583,6 +583,25 @@ class ShortLiveBrokerTests(unittest.TestCase):
             self.assertFalse(f.adapter.readiness(f.manifest)["ready"])
             self.assertEqual([], f.calls)
 
+    def test_instrument_rejection_after_protection_does_not_retain_unknown_entry(self):
+        f = Fixture("BINANCE_USDM_FUTURES")
+        self.assertTrue(f.adapter.readiness(f.manifest)["ready"])
+        order = f.adapter.size_order(f.proposal(side="SELL", direction="short"))
+        self.assertTrue(order["ready"])
+
+        def denied(*_args):
+            raise mod.ShortLiveInstrumentOrderNotSent("INSTRUMENT_ACCOUNT_PERMISSION_DENIED")
+
+        f.adapter.transport.submit = denied
+        reply = f.adapter.submit(order)
+        self.assertEqual("REJECTED", reply["status"])
+        self.assertEqual(["INSTRUMENT_ACCOUNT_PERMISSION_DENIED"], reply["blockers"])
+        self.assertEqual(["PROTECT"], [action for action, _ in f.protection_calls])
+        self.assertEqual([], f.calls)
+        self.assertEqual({}, f.adapter._claims)
+        self.assertEqual({}, f.adapter.budget.reservations)
+        self.assertIsNone(f.adapter._first_entry_ms)
+
     def test_futures_short_entry_and_owned_cover_keep_direction(self):
         f = Fixture("BINANCE_USDM_FUTURES"); f.adapter.readiness(f.manifest)
         order = f.adapter.size_order(f.proposal(side="SELL", direction="short"))
