@@ -8,6 +8,7 @@ import TossCashOperationPanel from "./TossCashOperationPanel.jsx";
 import ReconciliationChanges from "./ReconciliationChanges.jsx";
 import { submitReconciliationReview } from "./reconciliationReviewApi.js";
 import RuntimeSharedCashExecution from "./RuntimeSharedCashExecution.jsx";
+import PortfolioManagementReads from "./PortfolioManagementReads.jsx";
 import CoordinationRetirementNote from "./CoordinationRetirementNote.jsx";
 import SharedOrderHaltControls from "./SharedOrderHaltControls.jsx";
 import StartupProgress, { useStartupProgress } from "./StartupProgress.jsx";
@@ -2921,6 +2922,11 @@ function WorkspaceContent({
           nowMs={accountNowMs}
           sharedFxReference={snapshot.shared_fx_reference}
         />
+        {(snapshot.portfolioManagement?.accounts?.length > 0 || snapshot.portfolioManagement?.instruments?.length > 0) && (
+          <CompactDisclosure title="공용 자본·종목 노출">
+            <PortfolioManagementReads view={snapshot.portfolioManagement} />
+          </CompactDisclosure>
+        )}
       </section>,
     );
   }

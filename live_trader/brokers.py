@@ -65,6 +65,7 @@ from .upbit_order_authority import (
     UpbitOrderAuthorityError,
     ordinary_upbit_final_mutation_boundary,
 )
+from .portfolio_management import PRIVATE_BINDING_KEY, binance_account_observation
 from .kis_order_authority import (
     KisOrderAuthorityError,
     kill_ordinary_kis_cancel_boundary,
@@ -4176,7 +4177,16 @@ class LiveBrokerRouter:
                 "source": "kis_balance_and_domestic_order_truth_poll",
             }
         if broker_id == "binance":
-            payload = ensure_response_ok("binance", send_binance_signed_request(build_binance_account_request))
+            account_request = None
+
+            def build_account_request():
+                nonlocal account_request
+                account_request = build_binance_account_request()
+                return account_request
+
+            payload = ensure_response_ok("binance", send_binance_signed_request(build_account_request))
+            binding = (binance_account_observation(payload, account_request, observed_at=datetime.now(timezone.utc))
+                       if account_request is not None else None)
             accounts = parse_binance_accounts(payload)
             positions = parse_binance_positions(payload, include_other_stablecoins=True)
             positions = self._spot_display_valuation("binance", positions)
@@ -4186,6 +4196,7 @@ class LiveBrokerRouter:
                 "positions": positions,
                 "events": broker_snapshot_events(accounts, positions),
                 "source": "binance_account_poll",
+                **({PRIVATE_BINDING_KEY: binding} if binding is not None else {}),
             }
         if broker_id == "binance-futures":
             account_payload = ensure_response_ok(

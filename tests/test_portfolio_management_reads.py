@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from trading_runtime.capital_grants import CapitalGrantLedger, VerifiedCapitalLimit
+from trading_runtime.order_coordination import OrderCoordinator
+from trading_runtime.portfolio_observation import binance_credential_hash
+
+from live_trader import brokers, live_adapters, state
+from live_trader.portfolio_management import PortfolioManagementReads
+
+
+TEST_KEY = "pm-live-synthetic-key"
+TEST_UID = 74720912
+AS_OF = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+
+
+def fake_spot_account(uid=TEST_UID):
+    payload = {"accountType": "SPOT", "balances": [
+        {"asset": "BTC", "free": "0.25", "locked": "0"},
+        {"asset": "USDT", "free": "500", "locked": "0"},
+    ]}
+    if uid is not None:
+        payload["uid"] = uid
+    return payload
+
+
+class FakeReadRouter(brokers.LiveBrokerRouter):
+    def poll_execution_events(self, broker_id):
+        if broker_id == "kis":
+            return {"broker_id": "kis", "accounts": [], "positions": brokers.parse_kis_overseas_positions({
+                "output1": [{"ovrs_pdno": "SOXS", "ovrs_cblc_qty": "3", "tr_crcy_cd": "USD", "ovrs_excg_cd": "AMS"}],
+            })}
+        if broker_id == "upbit":
+            raise brokers.BrokerNotReadyError("offline synthetic adapter")
+        return super().poll_execution_events(broker_id)
+
+
+class FakePortfolioRead:
+    def __init__(self, coordinator, uid, key):
+        self.reader = PortfolioManagementReads(coordinator)
+        self.key = key
+        self.account = fake_spot_account(uid)
+        self.requests = []
+
+    def fake_private_read(self, request, **_kwargs):
+        self.requests.append((request.provider, request.method, request.endpoint))
+        assert request.method == "GET"
+        assert request.headers["X-MBX-APIKEY"] == self.key
+        if request.endpoint == "/api/v3/account":
+            return {"ok": True, "json": self.account}
+        if request.endpoint == "/fapi/v3/account":
+            return {"ok": True, "json": {"totalWalletBalance": "200", "availableBalance": "100", "assets": []}}
+        if request.endpoint == "/fapi/v3/positionRisk":
+            return {"ok": True, "json": [{"symbol": "BTCUSDT", "positionSide": "SHORT", "positionAmt": "-0.2"}]}
+        raise AssertionError(f"Unexpected fake broker read {request.endpoint}")
+
+    def fake_public_read(self, method, url, **_kwargs):
+        assert (method, url) == ("GET", "https://api.binance.com/api/v3/ticker/price")
+        return {"ok": True, "json": [{"symbol": "BTCUSDT", "price": "10000"}]}
+
+    def refresh(self):
+        return state.refresh_broker_reconciliation()
+
+    def view(self):
+        return state.snapshot()["portfolioManagement"]
+
+
+@contextmanager
+def fake_live_portfolio_read(coordinator, *, uid=TEST_UID, key=TEST_KEY):
+    fixture = FakePortfolioRead(coordinator, uid, key)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(state, "PORTFOLIO_MANAGEMENT_READS", fixture.reader))
+        stack.enter_context(patch.object(state, "LiveBrokerRouter", FakeReadRouter))
+        stack.enter_context(patch.object(state, "refresh_account_risk_budget"))
+        stack.enter_context(patch.dict(state.STATE, {"broker_reconciliation": {}}))
+        stack.enter_context(patch.dict(os.environ, {"BINANCE_API_KEY": key, "BINANCE_API_SECRET": "pm-fixture-secret",
+            "BINANCE_BASE_URL": "", "BINANCE_FUTURES_BASE_URL": "", "TOSS_CLIENT_ID": ""}))
+        stack.enter_context(patch.object(brokers, "send_prepared_request", side_effect=fixture.fake_private_read))
+        stack.enter_context(patch.object(brokers, "http_json", side_effect=fixture.fake_public_read))
+        original_snapshot = fixture.reader.snapshot
+        stack.enter_context(patch.object(fixture.reader, "snapshot", side_effect=lambda **kwargs:
+            original_snapshot(as_of=AS_OF, **kwargs)))
+        yield fixture
+
+
+class PortfolioManagementReadsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.coordinator = OrderCoordinator(Path(temp.name) / "coordinator.sqlite3")
+        self.fixture = self.enterContext(fake_live_portfolio_read(self.coordinator))
+
+    def test_normal_account_refresh_projects_exact_reads_and_shared_grants(self):
+        source = self.fixture.refresh()
+        view = self.fixture.view()
+        self.assertFalse(view["orderAuthorityGranted"])
+        self.assertNotIn(str(TEST_UID), json.dumps(view))
+        self.assertNotIn(TEST_KEY, json.dumps(view))
+        self.assertNotIn("_portfolio_management_binding", json.dumps(source))
+        accounts = {entry["broker"]: entry for entry in view["accounts"]}
+        spot = accounts["binance"]
+        self.assertEqual("VERIFIED", spot["status"])
+        self.assertEqual("UNKNOWN", accounts["binance-futures"]["status"])
+        self.assertEqual("UNKNOWN", spot["wallets"][0]["status"])
+        exposures = {entry["broker"]: entry["instrumentExposure"] for entry in view["instruments"]}
+        self.assertEqual(("SOXS", "-3", "TRADING_DAY"),
+            (exposures["kis"]["route"]["symbol"], exposures["kis"]["exposureMultiplier"], exposures["kis"]["resetPeriod"]))
+        self.assertEqual(("spot", "1"), (exposures["binance"]["route"]["marketType"], exposures["binance"]["exposureMultiplier"]))
+        self.assertEqual(("usdm-perpetual", "-1"),
+            (exposures["binance-futures"]["route"]["marketType"], exposures["binance-futures"]["exposureMultiplier"]))
+        account_id = spot["physicalAccountId"]
+        ledger = CapitalGrantLedger(self.coordinator, verify_limit=lambda *_:
+            VerifiedCapitalLimit(account_id, "SPOT", "USDT", 0, 100, "a" * 64, time.time()))
+        limit = ledger.observe_limit(physical_account_id=account_id, wallet="SPOT", currency="USDT", expected_revision=0)
+        ledger.grant_initial(request_id="fixture-live-grant", binding_id=spot["bindingId"], binding_revision=spot["bindingRevision"],
+            credential_hash=binance_credential_hash(TEST_KEY), wallet="SPOT", currency="USDT", limit_revision=limit["revision"],
+            owner_id="live", mandate_id="fixture", unit_scale=0, principal_units=60)
+        verification = {entry["broker"]: entry for entry in self.fixture.view()["accounts"]}["binance"]
+        self.assertEqual(("60", "40"), (verification["wallets"][0]["assignedUnits"], verification["wallets"][0]["remainingUnits"]))
+        self.assertEqual(spot["bindingRevision"], verification["bindingRevision"])
+        self.assertEqual(1, sum(endpoint == "/api/v3/account" for _, _, endpoint in self.fixture.requests))
+
+    def test_missing_uid_changed_credentials_and_noncanonical_origin_fail_closed(self):
+        self.fixture.refresh()
+        read_spot = lambda: next(entry for entry in self.fixture.view()["accounts"] if entry["broker"] == "binance")
+        self.assertEqual("VERIFIED", read_spot()["status"])
+        with patch.dict(os.environ, {"BINANCE_API_KEY": "rotated-after-observation"}):
+            self.assertEqual("UNKNOWN", read_spot()["status"])
+        self.fixture.account = fake_spot_account(uid=None)
+        self.fixture.refresh()
+        self.assertEqual("BINANCE_SPOT_UID_UNAVAILABLE", read_spot()["reason"])
+        self.fixture.account = fake_spot_account()
+        with patch.dict(os.environ, {"BINANCE_BASE_URL": "https://example.invalid"}):
+            self.fixture.refresh()
+            self.assertEqual("UNKNOWN", read_spot()["status"])
+
+    def test_product_metadata_does_not_treat_any_etf_or_balance_alias_as_exact_route(self):
+        rows = [
+            {"broker_id": "kis", "symbol": "SOXS", "currency": "USD", "exchange": "NASD", "broker_qty": 2},
+            {"broker_id": "binance", "symbol": "BTC", "currency": "BTC", "broker_qty": 0.25},
+        ]
+        instruments = PortfolioManagementReads(self.coordinator).snapshot(accounts=[], positions=rows, as_of=AS_OF)["instruments"]
+        self.assertEqual(2, len(instruments))
+        self.assertTrue(all(row["instrumentExposure"]["status"] == "UNKNOWN" for row in instruments))
+
+    def test_redirected_effective_url_cannot_attest_a_spot_account(self):
+        self.fixture.refresh()
+        read_spot = lambda: next(entry for entry in self.fixture.view()["accounts"] if entry["broker"] == "binance")
+        self.assertEqual("VERIFIED", read_spot()["status"])
+        opener = MagicMock()
+        response = opener.open.return_value.__enter__.return_value
+        response.status = 200
+        response.geturl.return_value = "https://example.invalid/account"
+        response.read.return_value = json.dumps(fake_spot_account(TEST_UID + 1)).encode()
+        with patch.object(brokers, "send_prepared_request", live_adapters.send_prepared_request), patch(
+            "live_trader.live_adapters.urllib.request.build_opener", return_value=opener,
+        ):
+            outcome = state.fetch_broker_snapshots(FakeReadRouter(), ("binance",))["binance"]
+        self.assertIsInstance(outcome, brokers.BrokerNotReadyError)
+        self.assertIn("redirect/effective URL change blocked", str(outcome))
+        opener.open.assert_called_once()
+        response.read.assert_not_called()
+        self.assertEqual("UNKNOWN", read_spot()["status"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -159,7 +159,8 @@ class RouterDisplayIntegrationTests(unittest.TestCase):
         self.assertEqual(before, payload)
         self.assertEqual(2, send.call_count)
         for call in send.call_args_list:
-            self.assertEqual((self.ns['build_binance_account_request'],), call.args)
+            (builder,) = call.args
+            self.assertEqual('signed-account', builder())
             self.assertEqual({}, call.kwargs)
 
     def test_non_usdt_stablecoin_without_market_quote_keeps_quantity_and_unknown_value(self):

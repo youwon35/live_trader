@@ -100,6 +100,7 @@ from trading_runtime.functional_test import (
 from trading_runtime.artifact_governance import stable_sha256 as runtime_stable_sha256
 from trading_runtime.operations import ENVIRONMENT_PROFILES
 from .brokers import BrokerNotReadyError, LiveBrokerRouter, broker_adapter_contract, broker_diagnostics, broker_readiness, build_kis_mutation_authority_intent, real_orders_enabled as broker_environment_real_orders_enabled
+from .portfolio_management import PortfolioManagementReads
 from .program_ledger import ProgramLedger
 from .contracts import (
     IGNORED_STRATEGY_FILE_NAMES,
@@ -5850,6 +5851,8 @@ class Check:
     def to_dict(self) -> dict[str, str]:
         return {"label": self.label, "status": self.status, "detail": self.detail}
 
+
+PORTFOLIO_MANAGEMENT_READS = PortfolioManagementReads()
 
 STATE: dict[str, Any] = {
     "mode": "MONITOR",
@@ -11838,6 +11841,12 @@ def snapshot() -> dict[str, Any]:
         "automatic_promotion": dict(STATE.get("automatic_promotion", {})),
         "accounts": reconciliation["accounts"],
         "positions": reconciliation["positions"],
+        "portfolioManagement": PORTFOLIO_MANAGEMENT_READS.snapshot(
+            accounts=reconciliation["accounts"],
+            positions=STATE.get("broker_reconciliation", {}).get("positions", []),
+            credential_id=os.getenv("BINANCE_API_KEY", "").strip(),
+            origin=os.getenv("BINANCE_BASE_URL", "").strip(),
+        ),
         "operation_report": report,
         "final_preflight": preflight,
         "preflight_scope": preflight_scope,
@@ -14652,14 +14661,14 @@ def fetch_broker_snapshots(
     if len(selected) == 1:
         broker_id = selected[0]
         try:
-            return {broker_id: router.poll_execution_events(broker_id)}
+            return {broker_id: PORTFOLIO_MANAGEMENT_READS.poll(router, broker_id)}
         except Exception as exc:  # Broker boundary is reported as structured data.
             return {broker_id: exc}
 
     results: dict[str, dict[str, object] | Exception] = {}
     with ThreadPoolExecutor(max_workers=min(4, len(selected)), thread_name_prefix="live-broker-read") as executor:
         futures = {
-            broker_id: executor.submit(router.poll_execution_events, broker_id)
+            broker_id: executor.submit(PORTFOLIO_MANAGEMENT_READS.poll, router, broker_id)
             for broker_id in selected
         }
         for broker_id in selected:
