@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +15,7 @@ from trading_runtime.order_coordination import OrderCoordinator
 from trading_runtime.portfolio_observation import binance_credential_hash
 
 from live_trader import brokers, live_adapters, state
+from live_trader.account_profiles import saved_account_profiles
 from live_trader.portfolio_management import PortfolioManagementReads
 
 
@@ -137,6 +138,26 @@ class PortfolioManagementReadsTests(unittest.TestCase):
         account = next(row for row in self.fixture.view()["accounts"] if row["broker"] == "binance")
         self.assertEqual("VERIFIED", account["status"])
         self.assertFalse(self.report.exists())
+
+    def test_kis_owned_order_status_survives_binance_refresh_and_old_reads_do_not_win(self):
+        settings = {"KIS_APP_KEY": "fake-kis-key", "KIS_APP_SECRET": "fake-kis-secret", "KIS_ACCOUNT_NO": "45678901",
+                    "KIS_ACCOUNT_PRODUCT_CODE": "01", "KIS_BASE_URL": "", "KIS_ENV": "real"}
+        with patch.dict(os.environ, settings):
+            kis = next(row for row in saved_account_profiles() if row["brokerId"] == "kis")
+            scope = {"accountProfileId": kis["profileId"]}
+            now = datetime.now(timezone.utc)
+            self.fixture.reader.publish_kis_reconciliation(scope, now, {"status": "VERIFIED", "filledCount": 1})
+            self.fixture.reader.publish_kis_reconciliation(scope, now - timedelta(seconds=1), {"status": "UNKNOWN"})
+            self.fixture.refresh()
+            payload = json.loads(self.report.read_text(encoding="utf-8"))
+            self.assertEqual(("USDT", "AVAILABLE_CASH"), (payload["account"]["currency"], payload["account"]["denominator"]))
+            self.assertEqual({"status": "VERIFIED", "asOf": now.isoformat(),
+                              "scope": "KIS_OWNED_ORDERS", "filledCount": 1}, payload["reconciliation"])
+            with patch.dict(os.environ, {"KIS_ACCOUNT_NO": "23456789"}):
+                self.fixture.reader.publish_kis_reconciliation(scope, now, {"status": "VERIFIED", "filledCount": 9})
+                rotated = json.loads(self.report.read_text(encoding="utf-8"))
+                self.assertEqual({"status": "UNAVAILABLE"}, rotated["reconciliation"])
+                self.assertEqual({"status": "UNAVAILABLE"}, rotated["protection"])
 
     def test_normal_account_refresh_projects_exact_reads_and_shared_grants(self):
         source = self.fixture.refresh()

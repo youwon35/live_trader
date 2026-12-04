@@ -15,12 +15,14 @@ from trading_runtime.portfolio_observation import (
     portfolio_account_view,
     portfolio_instrument_view,
 )
+from .account_profiles import saved_account_profiles
 
 
 BINANCE_SPOT_ORIGIN = "https://api.binance.com"
 BINANCE_SPOT_ACCOUNT_PATH = "/api/v3/account"
 BINANCE_SPOT_BINDING_SLOT = "live-trader:binance-spot"
 PRIVATE_BINDING_KEY = "_portfolio_management_binding"
+KIS_REPORT_SCOPE = "KIS_OWNED_ORDERS"
 
 
 def binance_account_observation(payload, request, *, observed_at):
@@ -64,7 +66,7 @@ def _instrument_route(row):
     return None
 
 
-def _publish_binance_spot_report(binding, view):
+def _binance_spot_report_account(binding, view):
     account = {"status": "UNAVAILABLE"}
     if (view.get("status") == "VERIFIED" and binding.available_quote_units is not None
             and _current_binding(binding, os.getenv("BINANCE_API_KEY", "").strip(),
@@ -76,11 +78,7 @@ def _publish_binance_spot_report(binding, view):
             "denominator": "AVAILABLE_CASH",
             "availableCash": format(Decimal(binding.available_quote_units).scaleb(-8), "f"),
         }
-    # This account poll has no order truth and does not inspect open protection.
-    publish_portfolio_manager_report(
-        "live_trader", account=account,
-        reconciliation={"status": "UNAVAILABLE"}, protection={"status": "UNAVAILABLE"},
-    )
+    return account
 
 
 def _current_binding(binding, credential_id, origin):
@@ -98,6 +96,48 @@ class PortfolioManagementReads:
         self._lock = Lock()
         self._sequence = 0
         self._binding = None
+        self._binance_view = {}
+        self._kis_reconciliation = None
+
+    @staticmethod
+    def _current_kis_profile_id():
+        if os.getenv("KIS_ENV", "").strip().lower() not in {"", "live", "real"}:
+            return None
+        try:
+            return next((profile["profileId"] for profile in saved_account_profiles()
+                         if profile["brokerId"] == "kis"), None)
+        except ValueError:
+            return None
+
+    def _kis_report_sections(self):
+        last = self._kis_reconciliation
+        if last is None or last[0] != self._current_kis_profile_id():
+            return {"status": "UNAVAILABLE"}, {"status": "UNAVAILABLE"}
+        # KIS order history is not evidence of an exchange-resident stop.
+        return last[1], {"status": "UNAVAILABLE", "scope": KIS_REPORT_SCOPE}
+
+    def _publish_manager_report(self):
+        account = _binance_spot_report_account(self._binding, self._binance_view)
+        reconciliation, protection = self._kis_report_sections()
+        publish_portfolio_manager_report("live_trader", account=account, reconciliation=reconciliation,
+                                         protection=protection)
+
+    def publish_kis_reconciliation(self, scope, observed_at, summary):
+        profile_id = scope.get("accountProfileId")
+        with self._lock:
+            previous = self._kis_reconciliation
+            current = self._current_kis_profile_id()
+            if not profile_id or profile_id != current:
+                if previous and previous[0] != current:
+                    self._kis_reconciliation = None
+                    self._publish_manager_report()
+                return
+            if previous and previous[0] == profile_id and previous[1]["asOf"] > observed_at:
+                return
+            self._kis_reconciliation = (
+                profile_id, {**summary, "scope": KIS_REPORT_SCOPE, "asOf": observed_at},
+            )
+            self._publish_manager_report()
 
     def poll(self, router, broker_id, *, publish_manager_report=False):
         if broker_id != "binance":
@@ -119,8 +159,9 @@ class PortfolioManagementReads:
                     view = (portfolio_account_view(binding, coordinator=self.coordinator)
                             if binding is not None else {})
                     self._binding = binding
+                    self._binance_view = view
                     if publish_manager_report and (binding is not None or previous is not None):
-                        _publish_binance_spot_report(binding, view)
+                        self._publish_manager_report()
 
     def snapshot(self, *, accounts, positions, credential_id="", origin="", as_of=None):
         now = as_of or datetime.now(timezone.utc)

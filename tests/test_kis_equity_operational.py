@@ -330,20 +330,28 @@ class KisEquityOperationalTests(unittest.TestCase):
             self.assertEqual(runtime.store.project(scope,{'member':'100'})['ownedPositions']['member'],'3')
 
     def test_soxs_partial_cancel_restarts_against_original_amex_order_without_double_booking(self):
+        from live_trader.portfolio_management import PortfolioManagementReads
+
         spec, _, dispatch, official = self._identity_fixture(exchange="AMEX", symbol="SOXS")
         scope = self._scope(symbol="SOXS")
         broker = FakeReader("AMEX")
         broker.terminal_orders = [{**official, "ft_ccld_qty": "1", "nccs_qty": "2",
                                    "ft_ccld_amt3": "100", "prcs_stat_name": "부분체결"}]
         with tempfile.TemporaryDirectory() as folder:
+            hub_folder = Path(folder) / "hub"
+            self.enterContext(patch.dict("os.environ", {**SETTINGS, "KIS_ENV": "real", "KIS_BASE_URL": "",
+                "TRADING_SYSTEM_PORTFOLIO_MANAGER_DIR": str(hub_folder)}))
             program_path = Path(folder) / "program.sqlite3"
+            report_path = hub_folder / "live_trader.json"
 
             def open_runtime(book):
-                return runtime_module.NativeEquityRuntime(
+                runtime = runtime_module.NativeEquityRuntime(
                     folder, "deployment", [spec], reader=broker, dispatch_reader=book.order_dispatch_rows,
                     dispatch_identity_writer=book.record_verified_kis_order_identity,
                     dispatch_lookup=book.order_dispatch_for_idempotency_key,
                 )
+                runtime.reconciliation_reporter = PortfolioManagementReads().publish_kis_reconciliation
+                return runtime
 
             book = program_ledger_module.ProgramLedger(program_path)
             book.checkpoint_order_dispatch(dispatch)
@@ -351,6 +359,11 @@ class KisEquityOperationalTests(unittest.TestCase):
             runtime.store.initialize(scope, self._observation(), now=NOW)
             with self.assertRaisesRegex(ValueError, "ORDER_NOT_TERMINAL"):
                 runtime.sync_owned_fills(scope)
+            pending = json.loads(report_path.read_text(encoding="utf-8"))
+            pending_summary = {key: value for key, value in pending["reconciliation"].items() if key != "asOf"}
+            self.assertEqual(pending_summary, {"status": "PENDING", "scope": "KIS_OWNED_ORDERS",
+                                               "openOrderCount": 1, "partialFillCount": 1})
+            self.assertNotIn("performance", pending)
             original = book.order_dispatch_for_idempotency_key("dispatch-1")
             self.assertEqual("20261015:1:2", original["broker_order_key"])
             self.assertTrue(original["broker_order_identity_verified"])
@@ -359,9 +372,27 @@ class KisEquityOperationalTests(unittest.TestCase):
             reopened = open_runtime(reopened_book)
             with self.assertRaisesRegex(ValueError, "ORDER_NOT_TERMINAL"):
                 reopened.sync_owned_fills(scope)
+            self.assertEqual("PENDING", json.loads(report_path.read_text(encoding="utf-8"))["reconciliation"]["status"])
+            broker.terminal_orders[0]["ovrs_excg_cd"] = "NASD"
+            with self.assertRaisesRegex(ValueError, "OFFICIAL_VENUE_CURRENCY_CHANGED"):
+                reopened.sync_owned_fills(scope)
+            unresolved = json.loads(report_path.read_text(encoding="utf-8"))["reconciliation"]
+            self.assertEqual(set(unresolved), {"status", "scope", "asOf"})
+            self.assertEqual("UNKNOWN", unresolved["status"])
+            broker.terminal_orders[0]["ovrs_excg_cd"] = "AMEX"
             broker.terminal_orders[0].update(nccs_qty="0", prcs_stat_name="취소완료")
             reopened.sync_owned_fills(scope)
             reopened.sync_owned_fills(scope)
+            raw_report = report_path.read_text(encoding="utf-8")
+            report = json.loads(raw_report)
+            final_summary = {key: value for key, value in report["reconciliation"].items() if key != "asOf"}
+            self.assertEqual(final_summary, {"status": "VERIFIED", "scope": "KIS_OWNED_ORDERS", "filledCount": 1,
+                                             "openOrderCount": 0, "partialFillCount": 0, "unknownCount": 0})
+            self.assertEqual(report["protection"], {"status": "UNAVAILABLE", "scope": "KIS_OWNED_ORDERS"})
+            self.assertEqual(report["account"], {"status": "UNAVAILABLE"})
+            for private in (*[SETTINGS[key] for key in ("KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCOUNT_NO")],
+                            ACCOUNT["profileId"], "20261015:1:2", "costReserve", "filledNotional"):
+                self.assertNotIn(private, raw_report)
             projection = reopened.store.project(scope, {"member": "100"})
             self.assertEqual(("1", "9900"), (projection["ownedPositions"]["member"], projection["grossCash"]))
             self.assertFalse(projection["actualFeesReconciled"])

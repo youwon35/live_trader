@@ -13,7 +13,7 @@ from .account_profiles import saved_account_profiles
 from . import paper_candidate_inbox as inbox
 from .kis_equity_execution import validate_policies,VENUES
 from .kis_equity_reader import KisEquityReader
-from .kis_owned_capital import KisOwnedCapitalStore,terminal_receipt,resolve_official_order_identity,request_session_date_from_dispatch
+from .kis_owned_capital import KisOwnedCapitalStore,KisOwnedOrderPending,terminal_receipt,resolve_official_order_identity,request_session_date_from_dispatch
 from .verified_terminal_cache import VerifiedTerminalCache,terminal_identity,terminal_proof
 from .kis_overseas_funding import resolve_funding_mode
 from .kis_shared_krw_bridge import shared_plan_from_reviewed_input
@@ -65,6 +65,7 @@ class NativeEquityRuntime:
         self.roots=roots;self.deployment_reader=deployment_reader or current_deployment
         self.dispatch_reader=dispatch_reader;self.policy_reader=policy_reader;self.mark_provider=mark_provider
         self.dispatch_identity_writer=dispatch_identity_writer;self.dispatch_lookup=dispatch_lookup
+        self.reconciliation_reporter = None
 
     def _details(self):
         if not self._owned_store_injected and self.store.path.resolve()!=selected_capital_path(self.root,self.reader.settings).resolve():
@@ -171,6 +172,30 @@ class NativeEquityRuntime:
             shared_reservation=fact['sharedReservation'])
 
     def sync_owned_fills(self,scope):
+        reporter = self.reconciliation_reporter
+        if reporter is None:
+            return self._sync_owned_fills(scope)[0]
+        started = datetime.now(timezone.utc)
+        summary = {"status": "UNKNOWN"}
+        try:
+            count, distinct_filled_orders = self._sync_owned_fills(scope)
+            summary = {"status": "VERIFIED", "filledCount": distinct_filled_orders,
+                       "openOrderCount": 0, "partialFillCount": 0, "unknownCount": 0}
+            return count
+        except KisOwnedOrderPending as pending:
+            summary = {"status": "PENDING"}
+            if pending.only_order:
+                summary.update(openOrderCount=1, partialFillCount=int(pending.partial))
+            raise
+        finally:
+            # This publication is observational. A report problem never changes
+            # the result of the existing owned-order reconciliation.
+            try:
+                reporter(scope, started, summary)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                pass
+
+    def _sync_owned_fills(self,scope):
         writer=self.dispatch_identity_writer;lookup=self.dispatch_lookup
         if self.dispatch_reader is None:
             from . import state
@@ -180,9 +205,9 @@ class NativeEquityRuntime:
         else:rows=self.dispatch_reader()
         if not isinstance(rows,list) or len(rows)>=1000000:raise ValueError('KIS_V2_COMPLETE_DISPATCH_LEDGER_REQUIRED')
         members={s.strategy_instance_id:s for s in self.specs};official={};receipts=[];verified=[]
-        for row in rows:
+        scoped_rows = [row for row in rows if (row.get('metadata') or {}).get('deployment_id') == self.deployment_id]
+        for row in scoped_rows:
             metadata=row.get('metadata') or {}
-            if metadata.get('deployment_id')!=self.deployment_id:continue
             if row.get('broker_id')!='kis':raise ValueError('KIS_V2_DISPATCH_BROKER_CHANGED')
             sid=metadata.get('strategy_instance_id')
             if sid not in members:raise ValueError('KIS_V2_DISPATCH_MEMBER_CHANGED')
@@ -209,7 +234,11 @@ class NativeEquityRuntime:
             if key not in official:official[key]=self.observer.terminal_orders(exchange,day)
             matches=[item for item in official[key] if str(item.get('ord_dt'))==day and str(item.get('ord_gno_brno'))==str(row.get('organization_no')) and str(item.get('odno'))==str(row['broker_order_id'])]
             if len(matches)!=1:raise ValueError('KIS_V2_OWNED_OFFICIAL_ORDER_UNRESOLVED_OR_AMBIGUOUS')
-            receipt=terminal_receipt(scope,spec,row,matches[0])
+            try:
+                receipt=terminal_receipt(scope,spec,row,matches[0])
+            except KisOwnedOrderPending as pending:
+                pending.only_order = len(scoped_rows) == 1
+                raise
             if receipt:receipts.append(receipt)
             current=[receipt] if receipt else []
             proof=terminal_proof(identity,current,broker_response=matches[0],
@@ -219,7 +248,7 @@ class NativeEquityRuntime:
         # neither field is represented as an actual execution/fill timestamp.
         for receipt in sorted(receipts,key=lambda r:(r['orderDate'],r['orderTime'],int(r['orderNo']),r['eventKey'])):self.store.append_terminal_receipt(scope,receipt)
         for identity,current,proof in verified:self.terminal_cache.put(identity,current,proof)
-        return len(receipts)
+        return len(receipts), len({receipt['eventKey'] for receipt in receipts})
 
     def context(self,spec,side,price,specs,boundary):
         try:

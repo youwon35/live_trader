@@ -3094,6 +3094,8 @@ class LiveContinuousController:
         if runtime is None:
             candidate = runtime_type(self.root, deployment_id, specs)
             if self._native_equity_specs(specs):
+                from . import state
+                candidate.reconciliation_reporter = state.PORTFOLIO_MANAGEMENT_READS.publish_kis_reconciliation
                 candidate.mark_provider = self._native_equity_mark
             # The append-only store retains all previous account reservations.
             # Publish only after the new reviewed scope and capital pass.

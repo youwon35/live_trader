@@ -16,6 +16,15 @@ from .native_spot_quantity import decimal_value,sizing_from_artifact
 from .kis_equity_execution import text,timestamp,checked,RESULT
 
 
+class KisOwnedOrderPending(ValueError):
+    """An exact overseas execution row reports a still-working order."""
+
+    def __init__(self, *, partial):
+        super().__init__('KIS_OWNED_ORDER_NOT_TERMINAL_OR_SCOPE_CHANGED')
+        self.partial = partial
+        self.only_order = False
+
+
 class KisOwnedCapitalStore:
     def __init__(self,path):self.path=Path(path)
 
@@ -320,7 +329,19 @@ def terminal_receipt(scope,spec,dispatch,official):
     quantity=decimal_value(official.get('tot_ccld_qty' if domestic else 'ft_ccld_qty'),'actual total fill quantity')
     ordered=decimal_value(official.get('ord_qty' if domestic else 'ft_ord_qty'),'official order quantity',positive=True)
     remaining=decimal_value(official.get('rmn_qty' if domestic else 'nccs_qty'),'official remaining quantity')
-    if ordered!=decimal_value(ticket['quantity'],'ticket quantity') or quantity>ordered or remaining:
+    if ordered!=decimal_value(ticket['quantity'],'ticket quantity') or quantity>ordered:
+        raise ValueError('KIS_OWNED_ORDER_NOT_TERMINAL_OR_SCOPE_CHANGED')
+    if remaining:
+        status = str(official.get('prcs_stat_name') or '').strip().replace(' ', '')
+        if (not domestic and quantity == ordered - remaining
+                and all(value == value.to_integral_value() for value in (quantity, ordered, remaining))
+                and not str(official.get('rjct_rson') or '').strip()
+                and (status in {'접수', '미체결'} or (quantity > 0 and status == '부분체결'))):
+            # A current working order cannot enter the terminal ledger. Carry
+            # only its authenticated open/partial state to the display feed.
+            notional = decimal_value(official.get('ft_ccld_amt3'), 'official fill amount')
+            if bool(quantity) == bool(notional):
+                raise KisOwnedOrderPending(partial=bool(quantity))
         raise ValueError('KIS_OWNED_ORDER_NOT_TERMINAL_OR_SCOPE_CHANGED')
     if quantity!=ordered:
         if domestic:
