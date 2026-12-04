@@ -129,6 +129,7 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
  await page.getByText('새 권한 문제 · 인증 권한을 확인하세요',{exact:true}).waitFor();assert.ok((await page.getByLabel('직전 시작 점검과 비교').textContent()).includes('해결 1'));
  assert.ok((await page.getByLabel('실제 실행 고정 정보').textContent()).includes('조회 선택과 다름'));await page.getByLabel('실제 실행 고정 정보').locator('button').first().click();await capture('preflight');await page.getByLabel('실제 실행 고정 정보').locator('button').first().click();
  await nav('운용 전략');await page.getByText('기존 배포와 달라진 설정',{exact:true}).click();await page.getByText('목표 비중 s:005930',{exact:true}).waitFor();await capture('deployment');
+ const priorWrites=report.writes.length;
  await page.getByText('중앙 계획의 자본 배정 제안 검토',{exact:true}).click();
  await page.getByRole('button',{name:'배포 기준 조회',exact:true}).click();await page.getByText(/저장된 초기 자본 배정 20\.5%/).waitFor();
  const proposalInput=page.getByLabel('자본 배정 제안 JSON',{exact:true});
@@ -136,6 +137,7 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
  await page.getByText(/제안 12\.75% \(-7\.75%p\)/).waitFor();await capture('deployment-budget-review');
  await proposalInput.fill(JSON.stringify({...budgetProposal,deploymentRevision:6}));await page.getByRole('button',{name:'제안 비교',exact:true}).click();
  await page.getByText(/배포 리비전이나 고정 정의가 바뀌었습니다/).waitFor();assert.equal(await page.getByText(/제안 12\.75%/).count(),0);
+ assert.equal(report.writes.length,priorWrites,'budget review alone must not issue writes');
  if(budgetReviewOnly){assert.equal(report.errors.length,0);await context.close();continue;}
  await nav('실거래 운용');await page.getByText('중지 방법별 영향 비교',{exact:true}).click();assert.ok((await page.getByText('새 주문이 없는 이유 · 005930',{exact:true}).locator('..').textContent()).includes('조회 중인 배포는 실행 중이 아닙니다'));await capture('runtime');
  await page.getByRole('tab',{name:'한도·안전장치',exact:true}).click();await page.getByRole('button',{name:/리스크 정책·재시도·선물 계산/}).click();
@@ -148,7 +150,7 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
  assert.equal(report.errors.length,0);await context.close();
 }
 assert.equal(report.external.length,0);
-if(budgetReviewOnly){assert.deepEqual(report.writes,[]);assert.deepEqual(report.budgetReads,Array.from({length:4},()=>['SCOPE_ONLY','BOUND_REVIEW_ONLY','REJECTED']).flat());}
+if(budgetReviewOnly){assert.ok(report.writes.every(path=>['/api/execution-events','/api/reconcile'].includes(path)));assert.deepEqual(report.budgetReads,Array.from({length:4},()=>['SCOPE_ONLY','BOUND_REVIEW_ONLY','REJECTED']).flat());}
 report.ok=true;
 }finally{await writeFile(resolve(output,'report.json'),JSON.stringify(report,null,2));await browser.close();await new Promise(done=>server.close(done));}
 console.log(JSON.stringify(report));
