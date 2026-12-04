@@ -17,9 +17,10 @@ import urllib.parse
 import urllib.request
 
 from trading_runtime.public_request_manager import (
-    public_request_policy, shared_public_json, critical_request_scope,
+    public_request_policy, shared_public_json, critical_request_scope, background_request_slot,
     remaining_request_seconds, PublicRequestUnavailable,
 )
+from trading_runtime.upbit_statement import UPBIT_STATEMENT_PATHS
 
 from .live_adapters import build_upbit_authorization, sign_binance_query, split_kis_account
 from .kis_overseas_funding import DEFAULT_MODE, MODE_KEY, funding_policy, parse_orderable_funding, resolve_funding_mode
@@ -54,6 +55,13 @@ READ_PATHS = {
          "/uapi/overseas-stock/v1/trading/inquire-period-trans",
          "/uapi/overseas-stock/v1/trading/inquire-present-balance"},
 }
+STATEMENT_PATHS = {
+    "binance": {"/api/v3/time", "/sapi/v1/capital/deposit/hisrec", "/sapi/v1/capital/withdraw/history",
+                "/sapi/v1/asset/transfer"},
+    "binance-futures": {"/fapi/v1/time", "/fapi/v1/accountConfig", "/fapi/v3/account", "/fapi/v1/income"},
+    "upbit": UPBIT_STATEMENT_PATHS,
+    "kis": {"/uapi/overseas-stock/v1/trading/inquire-period-trans", "/uapi/overseas-stock/v1/trading/inquire-paymt-stdr-balance"},
+}
 KIS_TR_IDS = {
  "/uapi/domestic-stock/v1/trading/order-resv-ccnl": "CTSC0004R",
  "/uapi/overseas-stock/v1/trading/order-resv-list": "TTTT3039R",
@@ -75,7 +83,7 @@ KIS_TR_IDS = {
  "/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl": "TTTC0084R",
  "/uapi/overseas-stock/v1/trading/inquire-nccs": "TTTS3018R",
 }
-SETTING_KEYS = ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET", "TOSS_ACCOUNT_SEQ", "DEFAULT_STOCK_BROKER", "BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_BASE_URL", "BINANCE_FUTURES_BASE_URL",
+SETTING_KEYS = ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET", "TOSS_ACCOUNT_SEQ", "TOSS_BASE_URL", "DEFAULT_STOCK_BROKER", "BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_BASE_URL", "BINANCE_FUTURES_BASE_URL",
  "UPBIT_ACCESS_KEY", "UPBIT_SECRET_KEY", "UPBIT_BASE_URL", "KIS_APP_KEY", "KIS_APP_SECRET",
  "KIS_ACCOUNT_NO", "KIS_ACCOUNT_PRODUCT_CODE", "KIS_BASE_URL", "KIS_ENV", MODE_KEY,
  *PROVISIONAL_FEE_DEFAULTS)
@@ -100,8 +108,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class ReadOnlyTransport:
-    def __init__(self, *, timeout=8):
+    def __init__(self, *, timeout=8, statements=False):
         self.timeout = timeout
+        self._statements = statements
         self.events = []
         self._public_receipts = threading.local()
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -117,7 +126,8 @@ class ReadOnlyTransport:
     def request(self, provider, method, path, *, query=None, headers=None, body=None):
         self.last_public_observation = None
         oauth = provider == "kis" and method == "POST" and path == "/oauth2/tokenP"
-        if not oauth and (method != "GET" or path not in READ_PATHS.get(provider, set()) or body is not None):
+        paths = STATEMENT_PATHS if self._statements else READ_PATHS
+        if not oauth and (method != "GET" or path not in paths.get(provider, ()) or body is not None):
             raise ReadBoundaryError("READ_ONLY_ENDPOINT_BLOCKED")
         if provider not in ORIGINS or (oauth and (
             query or set(body or {}) != {"grant_type", "appkey", "appsecret"}
@@ -187,14 +197,16 @@ class ReadOnlyTransport:
         try:
             # The sealed FX HTTP clock proof needs its own physical response.
             # Authenticated/account requests never enter the public cache.
-            if (method == "GET" and body is None and path != "/v1/orderbook"
+            if (not self._statements and method == "GET" and body is None and path != "/v1/orderbook"
                     and public_request_policy(url, headers)):
                 observation = shared_public_json(url, headers or {}, load,
                     priority="ORDER", max_age_seconds=0.5, timeout_seconds=self.timeout)
                 self.last_public_observation = observation
                 result = observation.payload, dict(observation.response_headers)
             else:
-                with critical_request_scope(provider, purpose="PROTECTION", timeout_seconds=self.timeout):
+                scope = (background_request_slot(provider, self.timeout) if self._statements else
+                         critical_request_scope(provider, purpose="PROTECTION", timeout_seconds=self.timeout))
+                with scope:
                     result = load()
             event["status"] = "AVAILABLE"
             return result

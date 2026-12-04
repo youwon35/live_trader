@@ -8,7 +8,8 @@ import os
 from threading import Lock
 
 from trading_runtime.order_coordination import CoordinationError
-from trading_runtime.portfolio_account_ledger import binance_spot_wallet, publish_account_ledger
+from trading_runtime.portfolio_account_ledger import binance_spot_wallet
+from trading_runtime.portfolio_statement_collection import StatementCollector
 from trading_runtime.portfolio_manager_feed import publish_portfolio_manager_report
 from trading_runtime.portfolio_observation import (
     binance_credential_hash,
@@ -16,14 +17,16 @@ from trading_runtime.portfolio_observation import (
     portfolio_account_view,
     portfolio_instrument_view,
 )
-from .account_profiles import saved_account_profiles
+from .account_profiles import account_observation_scopes, saved_account_profiles
 
 
 BINANCE_SPOT_ORIGIN = "https://api.binance.com"
 BINANCE_SPOT_ACCOUNT_PATH = "/api/v3/account"
 BINANCE_SPOT_BINDING_SLOT = "live-trader:binance-spot"
 PRIVATE_BINDING_KEY = "_portfolio_management_binding"
+PRIVATE_KIS_WALLET_KEY = "_portfolio_statement_kis_wallet"
 KIS_REPORT_SCOPE = "KIS_OWNED_ORDERS"
+STATEMENT_BROKERS = ("binance", "upbit", "kis", "toss")
 
 
 def binance_account_observation(payload, request, *, observed_at):
@@ -96,13 +99,17 @@ def _unverified_wallet(broker, wallet, currency, reason):
 
 
 class PortfolioManagementReads:
-    def __init__(self, coordinator=None):
+    def __init__(self, coordinator=None, *, statement_collector=None):
         self.coordinator = coordinator
         self._lock = Lock()
-        self._sequence = 0
         self._binding = None
         self._binance_view = {}
         self._kis_reconciliation = None
+        self._kis_wallet = None
+        self._statements = statement_collector or StatementCollector("live_trader")
+        self._statement_revision = 0
+        self._statement_brokers = set()
+        self._poll_sequence = dict.fromkeys(STATEMENT_BROKERS, 0)
 
     @staticmethod
     def _current_kis_profile_id():
@@ -128,31 +135,53 @@ class PortfolioManagementReads:
                                          protection=protection)
 
     def _publish_account_ledger(self):
-        configured = {profile["brokerId"] for profile in saved_account_profiles()}
+        from .read_only_account import runtime_settings
+        from .statement_reads import live_statement_source
+
+        settings = runtime_settings()
+        configured = {profile["brokerId"] for profile in saved_account_profiles(settings)}
         wallets = []
         if "binance" in configured:
             binding = self._binding
-            if _current_binding(binding, os.getenv("BINANCE_API_KEY", ""), os.getenv("BINANCE_BASE_URL", "")):
+            if _current_binding(binding, settings["BINANCE_API_KEY"], settings["BINANCE_BASE_URL"]):
                 wallets.append(binance_spot_wallet(binding))
             else:
                 wallets.append(_unverified_wallet("BINANCE", "SPOT", "USDT", "NOT_OBSERVED"))
-            futures_origin = os.getenv("BINANCE_FUTURES_BASE_URL", "").strip().rstrip("/")
+            futures_origin = settings["BINANCE_FUTURES_BASE_URL"].rstrip("/")
             if futures_origin in {"", "https://fapi.binance.com"}:
                 wallets.append(_unverified_wallet("BINANCE", "USDM_FUTURES", "USDT", "IDENTITY_UNVERIFIED"))
         for broker, wallet, currencies in (("kis", "CASH", ("KRW", "USD")),
                                           ("toss", "CASH", ("KRW", "USD")), ("upbit", "SPOT", ("KRW",))):
             if broker in configured:
-                wallets.extend(_unverified_wallet(broker.upper(), wallet, currency, "IDENTITY_UNVERIFIED") for currency in currencies)
-        publish_account_ledger("live_trader", wallets=wallets, inventory_complete=False)
+                for currency in currencies:
+                    if broker == "kis" and currency == "USD" and self._kis_wallet:
+                        wallets.append(self._kis_wallet)
+                    else:
+                        wallets.append(_unverified_wallet(broker.upper(), wallet, currency, "IDENTITY_UNVERIFIED"))
+        revision = self._statement_revision
+        credential_scopes = account_observation_scopes(settings)
+
+        def active():
+            return self._statement_revision == revision and account_observation_scopes(runtime_settings()) == credential_scopes
+
+        sources = []
+        for broker in STATEMENT_BROKERS:
+            if broker in configured and broker in self._statement_brokers:
+                source = live_statement_source(broker, settings, active=active)
+                if source is not None:
+                    sources.append(source)
+        self._statements.submit(wallets, sources, revision=(revision, tuple(credential_scopes.items())))
 
     def invalidate_accounts(self, brokers):
         with self._lock:
+            self._statement_revision += 1
+            self._statement_brokers.difference_update(brokers)
             if "binance" in brokers:
-                self._sequence += 1
                 self._binding = None
                 self._binance_view = {}
             if "kis" in brokers:
                 self._kis_reconciliation = None
+                self._kis_wallet = None
             self._publish_manager_report()
             self._publish_account_ledger()
 
@@ -173,30 +202,44 @@ class PortfolioManagementReads:
             )
             self._publish_manager_report()
 
-    def poll(self, router, broker_id, *, publish_manager_report=False):
-        if broker_id != "binance":
+    def poll(self, router, broker_id, *, publish_manager_report=False, collect_statements=False):
+        if broker_id not in STATEMENT_BROKERS:
             return router.poll_execution_events(broker_id)
         with self._lock:
-            self._sequence += 1
-            sequence = self._sequence
+            self._poll_sequence[broker_id] += 1
+            sequence = self._poll_sequence[broker_id]
+            revision = self._statement_revision
+            credential_scope = account_observation_scopes()[broker_id]
         binding = None
+        kis_wallet = None
+        observed = False
         try:
             result = router.poll_execution_events(broker_id)
-            if isinstance(result, dict) and PRIVATE_BINDING_KEY in result:
+            if isinstance(result, dict):
                 result = dict(result)
-                binding = result.pop(PRIVATE_BINDING_KEY)
+                binding = result.pop(PRIVATE_BINDING_KEY, None)
+                kis_wallet = result.pop(PRIVATE_KIS_WALLET_KEY, None)
+                observed = isinstance(result.get("accounts"), list)
             return result
         finally:
             with self._lock:
-                if sequence == self._sequence:
+                current = (sequence == self._poll_sequence[broker_id] and revision == self._statement_revision
+                           and credential_scope == account_observation_scopes()[broker_id])
+                if current and broker_id == "binance":
                     previous = self._binding
                     view = (portfolio_account_view(binding, coordinator=self.coordinator)
                             if binding is not None else {})
                     self._binding = binding
                     self._binance_view = view
-                    self._publish_account_ledger()
                     if publish_manager_report and (binding is not None or previous is not None):
                         self._publish_manager_report()
+                elif current and broker_id == "kis":
+                    self._kis_wallet = kis_wallet
+                if current and observed and (publish_manager_report or collect_statements):
+                    self._statement_brokers.add(broker_id)
+                if current and (broker_id in {"binance", "kis"} or
+                                observed and (publish_manager_report or collect_statements)):
+                    self._publish_account_ledger()
 
     def snapshot(self, *, accounts, positions, credential_id="", origin="", as_of=None):
         now = as_of or datetime.now(timezone.utc)

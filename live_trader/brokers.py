@@ -66,7 +66,7 @@ from .upbit_order_authority import (
     UpbitOrderAuthorityError,
     ordinary_upbit_final_mutation_boundary,
 )
-from .portfolio_management import PRIVATE_BINDING_KEY, binance_account_observation
+from .portfolio_management import PRIVATE_BINDING_KEY, PRIVATE_KIS_WALLET_KEY, binance_account_observation
 from .kis_order_authority import (
     KisOrderAuthorityError,
     kill_ordinary_kis_cancel_boundary,
@@ -1115,6 +1115,7 @@ def fetch_kis_overseas_balance(
     exchange: str = "NASD",
     currency: str = "USD",
     max_pages: int = 10,
+    include_statement_wallet: bool = False,
 ) -> dict[str, object]:
     """Fetch a complete read-only overseas balance snapshot.
 
@@ -1129,18 +1130,33 @@ def fetch_kis_overseas_balance(
     context_nk200 = ""
     continuation = ""
     seen_keys: set[tuple[str, str]] = set()
+    statement_scope = None
+    if include_statement_wallet:
+        from .account_profiles import account_observation_scopes
+        from .live_adapters import split_kis_account
+
+        statement_scope = account_observation_scopes()["kis"]
+        cano, product = split_kis_account(os.getenv("KIS_ACCOUNT_NO", ""), os.getenv("KIS_ACCOUNT_PRODUCT_CODE", ""))
+    statement_verified = include_statement_wallet and exchange == "NASD" and currency == "USD"
     for _ in range(max(1, int(max_pages))):
-        response = send_prepared_request(
-            build_kis_overseas_balance_request(
-                access_token=access_token,
-                exchange=exchange,
-                currency=currency,
-                context_fk200=context_fk200,
-                context_nk200=context_nk200,
-                continuation=continuation,
-            )
+        request = build_kis_overseas_balance_request(
+            access_token=access_token,
+            exchange=exchange,
+            currency=currency,
+            context_fk200=context_fk200,
+            context_nk200=context_nk200,
+            continuation=continuation,
         )
+        response = send_prepared_request(request)
         payload = ensure_kis_payload_ok(response, scope="해외주식 잔고")
+        if statement_verified:
+            statement_verified = (
+                request.can_send and request.method == "GET"
+                and request.url.partition("?")[0] == (
+                    "https://openapi.koreainvestment.com:9443/uapi/overseas-stock/v1/trading/inquire-balance")
+                and os.getenv("KIS_ENV", "").strip().lower() in {"", "real", "live"}
+                and payload.get("rt_cd") == "0" and account_observation_scopes()["kis"] == statement_scope
+            )
         page_positions = payload.get("output1")
         if isinstance(page_positions, list):
             position_rows = page_positions
@@ -1187,7 +1203,15 @@ def fetch_kis_overseas_balance(
 
         tr_cont = str(response.get("trCont") or "").strip().upper()
         if tr_cont not in {"M", "F"}:
-            return {"rt_cd": "0", "output1": output1, "output2": output2}
+            result = {"rt_cd": "0", "output1": output1, "output2": output2}
+            if statement_verified and tr_cont in {"", "D", "E"}:
+                from trading_runtime.portfolio_account_ledger import kis_us_wallet
+
+                wallet = kis_us_wallet(output1, account_number=cano, account_product=product,
+                                       observed_at=datetime.now(timezone.utc))
+                if wallet.get("accountKey"):
+                    result[PRIVATE_KIS_WALLET_KEY] = wallet
+            return result
         next_fk200 = str(payload.get("ctx_area_fk200") or payload.get("CTX_AREA_FK200") or "")
         next_nk200 = str(payload.get("ctx_area_nk200") or payload.get("CTX_AREA_NK200") or "")
         next_key = (next_fk200, next_nk200)
@@ -4291,7 +4315,7 @@ class LiveBrokerRouter:
                     execution_payload
                 )
                 domestic_payload = fetch_kis_domestic_balance(token)
-                overseas_payload = fetch_kis_overseas_balance(token)
+                overseas_payload = fetch_kis_overseas_balance(token, include_statement_wallet=True)
             accounts = parse_kis_accounts(domestic_payload)
             positions = [
                 *parse_kis_positions(domestic_payload),
@@ -4313,6 +4337,8 @@ class LiveBrokerRouter:
                 "orders": execution_truth.get("orders", []),
                 "execution_truth": execution_truth,
                 "source": "kis_balance_and_domestic_order_truth_poll",
+                **({PRIVATE_KIS_WALLET_KEY: overseas_payload[PRIVATE_KIS_WALLET_KEY]}
+                   if PRIVATE_KIS_WALLET_KEY in overseas_payload else {}),
             }
         if broker_id == "binance":
             account_request = None

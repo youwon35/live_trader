@@ -18,6 +18,7 @@ from trading_runtime.portfolio_observation import binance_credential_hash
 from live_trader import brokers, env_settings, live_adapters, state
 from live_trader.account_profiles import saved_account_profiles
 from live_trader.portfolio_management import PortfolioManagementReads
+from live_trader.read_only_account import ReadFailure
 
 
 TEST_KEY = "pm-live-synthetic-key"
@@ -89,10 +90,19 @@ def fake_live_portfolio_read(coordinator, *, uid=TEST_UID, key=TEST_KEY):
             "TRADING_SYSTEM_PORTFOLIO_MANAGER_DIR": str(coordinator.path.parent / "manager")}))
         stack.enter_context(patch.object(brokers, "send_prepared_request", side_effect=fixture.fake_private_read))
         stack.enter_context(patch.object(brokers, "http_json", side_effect=fixture.fake_public_read))
+        # These tests fake only the previous account-poll boundary. Until the
+        # background provider paths are invoked in their own integration suite,
+        # report unavailable rather than letting a worker use any native socket.
+        background = MagicMock()
+        background.request.side_effect = ReadFailure("OFFLINE_FIXTURE")
+        stack.enter_context(patch("live_trader.statement_reads.ReadOnlyTransport", return_value=background))
         original_snapshot = fixture.reader.snapshot
         stack.enter_context(patch.object(fixture.reader, "snapshot", side_effect=lambda **kwargs:
             original_snapshot(as_of=AS_OF, **kwargs)))
-        yield fixture
+        try:
+            yield fixture
+        finally:
+            fixture.reader._statements.wait(3)
 
 
 class PortfolioManagementReadsTests(unittest.TestCase):

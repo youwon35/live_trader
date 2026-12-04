@@ -14695,6 +14695,7 @@ def fetch_broker_snapshots(
     broker_ids: tuple[str, ...] | list[str],
     *,
     publish_manager_report: bool = False,
+    collect_statements: bool = False,
 ) -> dict[str, dict[str, object] | Exception]:
     """Fetch independent broker snapshots concurrently.
 
@@ -14712,6 +14713,7 @@ def fetch_broker_snapshots(
         try:
             return {broker_id: PORTFOLIO_MANAGEMENT_READS.poll(
                 router, broker_id, publish_manager_report=publish_manager_report,
+                collect_statements=collect_statements,
             )}
         except Exception as exc:  # Broker boundary is reported as structured data.
             return {broker_id: exc}
@@ -14720,7 +14722,8 @@ def fetch_broker_snapshots(
     with ThreadPoolExecutor(max_workers=min(4, len(selected)), thread_name_prefix="live-broker-read") as executor:
         futures = {
             broker_id: executor.submit(PORTFOLIO_MANAGEMENT_READS.poll, router, broker_id,
-                                       publish_manager_report=publish_manager_report)
+                                       publish_manager_report=publish_manager_report,
+                                       collect_statements=collect_statements)
             for broker_id in selected
         }
         for broker_id in selected:
@@ -14750,7 +14753,7 @@ def refresh_broker_reconciliation(*, publish_manager_report: bool = True) -> dic
         "account_review_scopes": review_scopes,
     }
     for broker_id, result in fetch_broker_snapshots(
-        router, broker_ids, publish_manager_report=publish_manager_report,
+        router, broker_ids, publish_manager_report=publish_manager_report, collect_statements=True,
     ).items():
         if isinstance(result, Exception):
             detail = f"{type(result).__name__}: {result}"[:500]
@@ -16402,7 +16405,7 @@ def _poll_execution_events_unlocked(
     snapshot_results = fetch_broker_snapshots(
         router,
         [item for item in broker_ids if item in attempted_snapshot_brokers],
-        publish_manager_report=not display_only,
+        publish_manager_report=not display_only, collect_statements=True,
     )
     if account_revision != STATE["account_configuration_revision"]:
         return _account_switch_interrupted_poll(include_snapshot)
