@@ -551,6 +551,18 @@ def _decimal_or_zero(value: object) -> Decimal:
     return number if number.is_finite() else Decimal("0")
 
 
+def _binance_limit_price_text(value: object) -> str:
+    """Preserve the reviewed price through Binance's decimal wire encoding."""
+    price = _decimal_or_zero(str(value or "0").replace(",", "").strip())
+    try:
+        wire = price.quantize(Decimal("0.000000000001"))
+    except InvalidOperation:
+        return "0"
+    if price <= 0 or wire != price:
+        return "0"
+    return format(wire, "f").rstrip("0").rstrip(".")
+
+
 def split_kis_account(account_no: str, product_code: str) -> tuple[str, str]:
     text = account_no.strip().replace(" ", "")
     product = product_code.strip() or "01"
@@ -1533,9 +1545,7 @@ def build_binance_futures_order_request(
         query["timeInForce"] = str(
             intent.get("time_in_force") or "GTC"
         ).strip().upper()
-        query["price"] = normalize_decimal_text(
-            intent.get("price") or 0
-        )
+        query["price"] = _binance_limit_price_text(intent.get("price"))
     blocked: list[str] = []
     if not symbol:
         blocked.append("symbol")
@@ -1741,7 +1751,9 @@ def build_binance_spot_order_request(intent: dict[str, object], *, test: bool = 
             raise ValueError("SHARED_CASH_BINANCE_ORDER_EVIDENCE_EXPIRED")
     if order_type == "LIMIT":
         query["timeInForce"] = str(intent.get("time_in_force") or "GTC")
-        query["price"] = normalize_decimal_text(intent.get("price") or 0)
+        query["price"] = _binance_limit_price_text(intent.get("price"))
+        if query["price"] == "0":
+            blocked.append("price")
     if not symbol:
         blocked.append("symbol")
     if not uses_quote_order_quantity and float(quantity or 0) <= 0:

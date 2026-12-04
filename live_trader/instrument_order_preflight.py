@@ -75,6 +75,25 @@ def _filter_map(symbol):
     return result
 
 
+def _binance_limit_price(wire, filters, *, futures):
+    rule = filters.get("PRICE_FILTER")
+    if not rule or not {"minPrice", "maxPrice", "tickSize"} <= rule.keys():
+        raise InstrumentEligibilityError("INSTRUMENT_ORDER_RULES_UNVERIFIED")
+    minimum, maximum, tick = (
+        _number(rule[key], zero=True) for key in ("minPrice", "maxPrice", "tickSize")
+    )
+    if maximum and minimum > maximum:
+        raise InstrumentEligibilityError("INSTRUMENT_ORDER_RULES_UNVERIFIED")
+    price = _number(wire["price"])
+    if price < minimum or (maximum and price > maximum):
+        raise InstrumentEligibilityError("INSTRUMENT_PRICE_RANGE")
+    # USDⓈ-M offsets the grid from minPrice. Spot applies the grid from zero.
+    offset = minimum if futures else Decimal(0)
+    if tick and (price - offset) % tick:
+        raise InstrumentEligibilityError("INSTRUMENT_PRICE_STEP")
+    return price
+
+
 def _binance_lot(filters, *, futures, market):
     standard = filters["LOT_SIZE"]
     lots = [filters["MARKET_LOT_SIZE"]] if market and futures else (
@@ -201,6 +220,7 @@ def _binance_evidence(prepared):
 
     filters = _filter_map(market)
     is_market = wire["type"] == "MARKET"
+    limit_price = None if is_market else _binance_limit_price(wire, filters, futures=futures)
     minimum, maximum, step = _binance_lot(filters, futures=futures, market=is_market)
     quote = _number(wire["quoteOrderQty"]) if "quoteOrderQty" in wire else None
     if quote is not None and (futures or not is_market or wire["side"] != "BUY" or "quantity" in wire
@@ -214,7 +234,7 @@ def _binance_evidence(prepared):
     notional = quote
     if notional is None and minimum_notional > 0:
         if not is_market:
-            notional = quantity * _number(wire["price"])
+            notional = quantity * limit_price
         else:
             refs = [_reference(reader, minutes, futures=futures) for minutes in sorted({minutes for amount, minutes in thresholds if amount > 0})]
             notional = quantity * min(price for price, _ in refs)
@@ -311,7 +331,10 @@ def kis_submission_check(intent, prepared):
             raise InstrumentEligibilityError("INSTRUMENT_QUANTITY_STEP")
         if not prepared.can_send:
             raise InstrumentEligibilityError("INSTRUMENT_ROUTE_UNVERIFIED")
-        _number(body["OVRS_ORD_UNPR"])
+        price = _number(body["OVRS_ORD_UNPR"])
+        requested_price = _number(str(intent.get("price") or 0).replace(",", "").strip())
+        if price != requested_price:
+            raise InstrumentEligibilityError("INSTRUMENT_PRICE_STEP")
         reader = _reader()
         reader._credentials("kis")
         settings = reader.settings
@@ -324,6 +347,8 @@ def kis_submission_check(intent, prepared):
         quote = api.quote("AMEX", "SOXS", stock_session_profile=profile, session_phase=phase)
         if quote.get("orderable") is not True or quote.get("lotSize") != "1":
             raise InstrumentEligibilityError("INSTRUMENT_SESSION_UNVERIFIED")
+        if price % _number(quote["priceTick"]):
+            raise InstrumentEligibilityError("INSTRUMENT_PRICE_STEP")
         if side == "BUY":
             payload, headers = api._get("/uapi/overseas-stock/v1/trading/inquire-psamount",
                 {"CANO": cano, "ACNT_PRDT_CD": product, "OVRS_EXCG_CD": "AMEX",

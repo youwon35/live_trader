@@ -31,11 +31,18 @@ class FakeBrokerReader:
         self.permission = True
         self.symbol_permission = True
         self.minimum_notional = "5"
+        self.price_filter = {"filterType": "PRICE_FILTER", "minPrice": "0.1", "maxPrice": "1000000", "tickSize": "0.1"}
         self.reads = []
 
     def _credentials(self, provider):
         if provider not in {"binance", "binance-futures", "kis"}:
             raise AssertionError(provider)
+
+    def _kis_token(self):
+        return "synthetic-token"
+
+    def _pace_kis(self):
+        pass
 
     def _get(self, provider, endpoint, *, query=None, headers=None):
         self._credentials(provider)
@@ -51,7 +58,7 @@ class FakeBrokerReader:
                 "isSpotTradingAllowed": True, "quoteOrderQtyMarketAllowed": True,
                 "permissionSets": [["SPOT"], ["TRD_GRP_001"]],
                 "filters": [{"filterType": "LOT_SIZE", **lot}, {"filterType": "MARKET_LOT_SIZE", **lot},
-                            {"filterType": "MIN_NOTIONAL", **notional}],
+                            {"filterType": "MIN_NOTIONAL", **notional}, *([self.price_filter] if self.price_filter else [])],
             }]}, {}
         if endpoint.endswith("/time"):
             return {"serverTime": int(OPEN.timestamp() * 1000)}, {}
@@ -175,37 +182,63 @@ class InstrumentOrderPreflightTests(unittest.TestCase):
         transport.preflight_reviewed_futures("BINANCE_USDM_FUTURES", native)
         self.assertEqual([], self.posts)
 
+    def test_btc_limit_price_bounds_and_route_specific_ticks_before_post(self):
+        spot = {"broker_id": "binance", "symbol": "BTCUSDT", "side": "BUY", "order_type": "LIMIT",
+                "quantity": "0.013", "identifier": "pm02-spot-grid"}
+        future = {**spot, "broker_id": "binance-futures", "side": "SELL", "identifier": "pm02-future-grid",
+                  "position_direction": "short", "max_leverage": 1, "required_margin_type": "ISOLATED"}
+        filter_values = {**self.reader.price_filter, "minPrice": "100.05", "maxPrice": "70000"}
+        self.reader.price_filter = None
+        self.assert_blocked("INSTRUMENT_ORDER_RULES_UNVERIFIED", {**spot, "price": "60000"})
+        self.reader.price_filter = filter_values
+        self.assert_blocked("INSTRUMENT_PRICE_RANGE", {**spot, "price": "100"})
+        self.assert_blocked("INSTRUMENT_PRICE_RANGE", {**future, "price": "70000.05"})
+        self.assert_blocked("INSTRUMENT_PRICE_STEP", {**spot, "price": "60000.05"})
+        self.assert_blocked("INSTRUMENT_PRICE_STEP", {**future, "price": "60000"})
+        self.assertEqual(0, self.admission_count)
+        self.assertTrue(self.router.place_order({**spot, "price": "60000"})["ok"])
+        self.assertTrue(self.router.place_order({**future, "price": "60000.05"})["ok"])
+        self.assertEqual(
+            [("/api/v3/order", ["60000"]), ("/fapi/v1/order", ["60000.05"])],
+            [(request.endpoint, parse_qs(urlsplit(request.url).query)["price"]) for request in self.posts],
+        )
+
     def test_soxs_kis_window_whole_share_and_exact_account_capacity(self):
         intent = {"broker_id": "kis", "symbol": "SOXS", "exchange": "AMEX", "side": "BUY",
                   "order_type": "00", "quantity": "5", "price": "8.50", "identifier": "pm02-kis"}
         calls = []
         available = {"value": "0"}
 
-        def quote(exchange, symbol, **_opts):
-            self.assertEqual(("AMEX", "SOXS"), (exchange, symbol))
-            return {"orderable": True, "lotSize": "1"}
-
-        def buy_capacity(endpoint, query):
+        def kis_get(provider, endpoint, *, query, headers):
+            self.assertEqual("kis", provider)
+            self.assertEqual("Bearer synthetic-token", headers["authorization"])
+            self.assertEqual(SETTINGS["KIS_APP_KEY"], headers["appkey"])
+            if endpoint.endswith("/price-detail"):
+                self.assertEqual({"AUTH": "", "EXCD": "AMS", "SYMB": "SOXS"}, query)
+                return {"rt_cd": "0", "output": {"rsym": "DAMSSOXS", "curr": "USD",
+                    "e_ordyn": "거래가능", "last": "8.50", "e_hogau": "0.01", "vnit": "1", "zdiv": "2"}}, {}
             self.assertTrue(endpoint.endswith("/inquire-psamount"))
             self.assertEqual({"ITEM_CD": "SOXS", "OVRS_EXCG_CD": "AMEX", "CANO": "12345678",
                               "ACNT_PRDT_CD": "01", "OVRS_ORD_UNPR": "8.5"}, query)
             calls.append(query)
-            return {"ord_psbl_qty": available["value"], "tr_crcy_cd": "USD"}, {}
+            return {"rt_cd": "0", "output": {"ord_psbl_qty": available["value"], "tr_crcy_cd": "USD"}}, {}
 
         with (patch.object(brokers, "kis_authenticated_mutation_preflight", side_effect=null_boundary),
               patch.object(brokers, "ordinary_kis_final_mutation_boundary", side_effect=null_boundary),
               patch.object(brokers, "issue_kis_access_token", return_value="synthetic-token"),
               patch.object(brokers, "build_kis_mutation_authority_intent",
                            return_value={"accountFingerprint": "fake", "credentialConfigurationHash": "fake"}),
-              patch("live_trader.kis_equity_reader.KisEquityReader") as kis):
-            kis.return_value.quote.side_effect = quote
-            kis.return_value._get.side_effect = buy_capacity
-            kis.return_value._output.side_effect = lambda value, _headers: value
+              patch.object(self.reader, "_get", side_effect=kis_get)):
             self.now = OPEN.replace(hour=22)
             self.assert_blocked("INSTRUMENT_MARKET_CLOSED", intent)
             self.now = OPEN
             self.assert_blocked("INSTRUMENT_MIN_QUANTITY", {**intent, "quantity": 0})
             self.assert_blocked("INSTRUMENT_QUANTITY_STEP", {**intent, "quantity": "1.5"})
+            self.assert_blocked("INSTRUMENT_ROUTE_UNVERIFIED", {**intent, "exchange": "NASD"})
+            with self.subTest("off exchange tick"):
+                self.assert_blocked("INSTRUMENT_PRICE_STEP", {**intent, "price": "8.505"})
+            with self.subTest("silently rounded by the wire builder"):
+                self.assert_blocked("INSTRUMENT_PRICE_STEP", {**intent, "price": "8.50001"})
             self.assert_blocked("INSTRUMENT_ACCOUNT_PERMISSION_DENIED", intent)
             available["value"] = "5"
             self.assertEqual(0, self.admission_count)
@@ -214,6 +247,8 @@ class InstrumentOrderPreflightTests(unittest.TestCase):
         self.assertEqual(1, len(self.posts))
         self.assertEqual("5", self.posts[0].body["ORD_QTY"])
         self.assertEqual("SOXS", self.posts[0].body["PDNO"])
+        self.assertEqual("AMEX", self.posts[0].body["OVRS_EXCG_CD"])
+        self.assertEqual("8.5", self.posts[0].body["OVRS_ORD_UNPR"])
 
     def test_soxs_toss_session_cap_and_buy_authority(self):
         self.router.coordination_owner_id = "live-runtime:pm02"

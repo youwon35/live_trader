@@ -23,8 +23,8 @@ SETTINGS={'KIS_OVERSEAS_FUNDING_MODE':'FOREIGN_CASH','KIS_APP_KEY':'SYNTHETIC_AP
 ACCOUNT=profiles.saved_account_profiles(SETTINGS)[0]
 
 
-def fixture(exchange='NASD',side='BUY'):
-    symbol='005930' if exchange=='KRX' else {'NASD':'AAPL','NYSE':'IBM','AMEX':'SPY'}[exchange]
+def fixture(exchange='NASD',side='BUY',*,symbol=None):
+    symbol=symbol or ('005930' if exchange=='KRX' else {'NASD':'AAPL','NYSE':'IBM','AMEX':'SPY'}[exchange])
     currency='KRW' if exchange=='KRX' else 'USD'
     contract=seal_quantity_contract({'schemaVersion':'native-equity-quantity-v1','provider':'kis','assetClass':'EQUITY',
         'quantityUnit':'SHARE','executionScope':'LOCAL_MODEL_ONLY','symbol':symbol,'baseCurrency':symbol,
@@ -71,7 +71,7 @@ def intent(spec,context,result,side='BUY'):
 
 class FakeReader:
     def __init__(self,exchange='NASD'):
-        self.settings=dict(SETTINGS);self.events=[];self.exchange=exchange;self.mutate=None
+        self.settings=dict(SETTINGS);self.events=[];self.exchange=exchange;self.mutate=None;self.terminal_orders=[]
     def _credentials(self,provider):
         if not self.settings.get('KIS_APP_SECRET'):raise reader_module.ReadFailure('CREDENTIALS_MISSING')
     def _kis_token(self):return 'synthetic-token'
@@ -86,6 +86,7 @@ class FakeReader:
             out={'rt_cd':'0','output':{'stck_shrn_iscd':symbol,'temp_stop_yn':'N','stck_prpr':'100','aspr_unit':'1','hts_deal_qty_unit_val':'1'}}
         elif path.endswith('/inquire-balance'):out={'rt_cd':'0','output1':[]}
         elif path.endswith('/inquire-nccs') or path.endswith('/inquire-psbl-rvsecncl'):out={'rt_cd':'0','output':[]}
+        elif path.endswith('/inquire-ccnl'):out={'rt_cd':'0','output':deepcopy(self.terminal_orders)}
         elif path.endswith('/inquire-psamount'):out={'rt_cd':'0','output':{'tr_crcy_cd':'USD','ord_psbl_frcr_amt':'10000','ovrs_ord_psbl_amt':'9000','ord_psbl_qty':'3','max_ord_psbl_qty':'999999','echm_af_ord_psbl_qty':'999999'}}
         elif path.endswith('/inquire-psbl-order'):out={'rt_cd':'0','output':{'ord_psbl_cash':'100000','nrcvb_buy_amt':'90000','nrcvb_buy_qty':'3' if query['ORD_DVSN']=='01' else '5','psbl_qty_calc_unpr':'130','max_buy_qty':'999999'}}
         else:raise AssertionError('Unexpected endpoint '+path)
@@ -189,10 +190,10 @@ class KisEquityOperationalTests(unittest.TestCase):
             with self.assertRaises((ValueError,reader_module.ReadFailure)):
                 reader_module.KisEquityReader(fake,clock=lambda:NOW).observe(contract,side='BUY',raw_open=100,protective_bps=50)
 
-    def _scope(self,currency='USD',deployment='deployment'):
+    def _scope(self,currency='USD',deployment='deployment',*,symbol=None):
         value={'deploymentId':deployment,'accountFingerprint':ACCOUNT['accountFingerprint'],'credentialConfigurationHash':ACCOUNT['credentialConfigurationHash'],
             'accountProfileId':ACCOUNT['profileId'],'reviewBindingHash':'d'*64,'capitalPercent':'100','quoteCurrency':currency,
-            'members':[{'strategyInstanceId':'member','sourceArtifactHash':'c'*64,'portfolioHash':'e'*64,'symbol':'AAPL' if currency=='USD' else '005930','quoteCurrency':currency}]}
+            'members':[{'strategyInstanceId':'member','sourceArtifactHash':'c'*64,'portfolioHash':'e'*64,'symbol':symbol or ('AAPL' if currency=='USD' else '005930'),'quoteCurrency':currency}]}
         return {**value,'scopeHash':service.stable_sha256(value)}
 
     def _observation(self,currency='USD',cash='10000'):
@@ -233,16 +234,16 @@ class KisEquityOperationalTests(unittest.TestCase):
         self.assertEqual(status['status'],'BLOCKED_BY_PRODUCTION_AUTHORITY')
         self.assertFalse(status['orderAuthorityGranted']);self.assertEqual(status['brokerCalls'],0)
 
-    def _identity_fixture(self):
-        spec,contract,context=fixture();ticket=quantity(spec,context)['modelResult']
+    def _identity_fixture(self, *, exchange='NASD', symbol='AAPL'):
+        spec,contract,context=fixture(exchange,symbol=symbol);ticket=quantity(spec,context)['modelResult']
         boundary={**context['exactOpenBoundary'],'startTime':'2026-10-16T01:30:00+00:00'}
         ticket=service.seal({**ticket,'boundaryHash':service.stable_sha256(boundary)})
         metadata={'deployment_id':'deployment','strategy_instance_id':'member','source_artifact_hash':'c'*64,'portfolio_hash':'e'*64,
             'native_account_fingerprint':ACCOUNT['accountFingerprint'],'native_quantity_model':ticket,'native_open_boundary':boundary}
-        dispatch={'broker_id':'kis','metadata':metadata,'order_date':'','organization_no':'1','broker_order_id':'2','side':'BUY','symbol':'AAPL',
+        dispatch={'broker_id':'kis','metadata':metadata,'order_date':'','organization_no':'1','broker_order_id':'2','side':'BUY','symbol':symbol,
             'order_id':'order-1','idempotency_key':'dispatch-1','state':'accepted','order_date_source':'AWAITING_BROKER_TRADING_DATE',
             'broker_order_identity_verified':False,'response':{'fixture':'unchanged broker acknowledgement'}}
-        official={'ord_dt':'20261015','ord_gno_brno':'1','odno':'2','pdno':'AAPL','sll_buy_dvsn_cd':'02','ovrs_excg_cd':'NASD','tr_crcy_cd':'USD',
+        official={'ord_dt':'20261015','ord_gno_brno':'1','odno':'2','pdno':symbol,'sll_buy_dvsn_cd':'02','ovrs_excg_cd':exchange,'tr_crcy_cd':'USD',
             'ft_ord_qty':'3','ft_ccld_qty':'0','nccs_qty':'3','ft_ccld_amt3':'0','prcs_stat_name':'미체결','ord_tmd':'103000'}
         return spec,context,dispatch,official
 
@@ -327,6 +328,48 @@ class KisEquityOperationalTests(unittest.TestCase):
             self.assertTrue(all(item==('NASD','20261015') for item in calls))
             self.assertTrue(book.order_dispatch_for_idempotency_key('dispatch-1')['broker_order_identity_verified'])
             self.assertEqual(runtime.store.project(scope,{'member':'100'})['ownedPositions']['member'],'3')
+
+    def test_soxs_partial_cancel_restarts_against_original_amex_order_without_double_booking(self):
+        spec, _, dispatch, official = self._identity_fixture(exchange="AMEX", symbol="SOXS")
+        scope = self._scope(symbol="SOXS")
+        broker = FakeReader("AMEX")
+        broker.terminal_orders = [{**official, "ft_ccld_qty": "1", "nccs_qty": "2",
+                                   "ft_ccld_amt3": "100", "prcs_stat_name": "부분체결"}]
+        with tempfile.TemporaryDirectory() as folder:
+            program_path = Path(folder) / "program.sqlite3"
+
+            def open_runtime(book):
+                return runtime_module.NativeEquityRuntime(
+                    folder, "deployment", [spec], reader=broker, dispatch_reader=book.order_dispatch_rows,
+                    dispatch_identity_writer=book.record_verified_kis_order_identity,
+                    dispatch_lookup=book.order_dispatch_for_idempotency_key,
+                )
+
+            book = program_ledger_module.ProgramLedger(program_path)
+            book.checkpoint_order_dispatch(dispatch)
+            runtime = open_runtime(book)
+            runtime.store.initialize(scope, self._observation(), now=NOW)
+            with self.assertRaisesRegex(ValueError, "ORDER_NOT_TERMINAL"):
+                runtime.sync_owned_fills(scope)
+            original = book.order_dispatch_for_idempotency_key("dispatch-1")
+            self.assertEqual("20261015:1:2", original["broker_order_key"])
+            self.assertTrue(original["broker_order_identity_verified"])
+
+            reopened_book = program_ledger_module.ProgramLedger(program_path)
+            reopened = open_runtime(reopened_book)
+            with self.assertRaisesRegex(ValueError, "ORDER_NOT_TERMINAL"):
+                reopened.sync_owned_fills(scope)
+            broker.terminal_orders[0].update(nccs_qty="0", prcs_stat_name="취소완료")
+            reopened.sync_owned_fills(scope)
+            reopened.sync_owned_fills(scope)
+            projection = reopened.store.project(scope, {"member": "100"})
+            self.assertEqual(("1", "9900"), (projection["ownedPositions"]["member"], projection["grossCash"]))
+            self.assertFalse(projection["actualFeesReconciled"])
+            self.assertEqual([original], reopened_book.order_dispatch_rows())
+            self.assertTrue(broker.events)
+            for endpoint, query, _ in broker.events:
+                self.assertTrue(endpoint.endswith("/inquire-ccnl"))
+                self.assertEqual(("AMEX", "20261015"), (query["OVRS_EXCG_CD"], query["ORD_STRT_DT"]))
 
     def test_terminal_receipts_use_numeric_order_number_after_official_order_time(self):
         spec,contract,context=fixture();buy=quantity(spec,context)['modelResult']
