@@ -2,11 +2,13 @@ from __future__ import annotations
 import ast
 from datetime import datetime, timezone
 import importlib
+from io import BytesIO
 import json
 from pathlib import Path
 import types
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 import test_paper_candidate_inbox as base
 import test_monitor_trial as trial
@@ -161,6 +163,23 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(account.ReadBoundaryError): self.transport.request("upbit","GET","/v1/accounts",body={})
         with self.assertRaises(account.ReadBoundaryError): self.transport.request("kis","GET","/uapi/domestic-stock/v1/trading/inquire-balance",headers={"tr_id":"TTTC0012U"})
         self.transport.opener.open.assert_not_called()
+
+    def test_binance_reference_price_fallback_requires_exact_broker_response(self):
+        endpoint = "/api/v3/referencePrice"
+        url = account.ORIGINS["binance"] + endpoint + "?symbol=BTCUSDT"
+        query = {"symbol": "BTCUSDT"}
+        for response_url, code, expected in ((url, -2043, None), (url, -1100, "HTTP_ERROR"),
+                                             ("https://evil.invalid", -2043, "REDIRECT_BLOCKED")):
+            with self.subTest(response_url=response_url, code=code):
+                self.transport.opener.open.side_effect = HTTPError(
+                    response_url, 400, "Bad Request", {}, BytesIO(json.dumps({"code": code}).encode()),
+                )
+                if expected:
+                    with self.assertRaisesRegex(account.ReadFailure, expected):
+                        self.transport.request("binance", "GET", endpoint, query=query)
+                else:
+                    payload, _ = self.transport.request("binance", "GET", endpoint, query=query)
+                    self.assertEqual({"symbol": "BTCUSDT", "referencePrice": None}, payload)
 
     def test_redirect_denied_before_follow_and_after_untrusted_opener(self):
         with self.assertRaisesRegex(account.ReadFailure,"REDIRECT_BLOCKED"):

@@ -108,7 +108,9 @@ class SharedCashBinanceQuoteTests(TestCase):
         self.assertEqual(Decimal(funds["available"]), cost)
 
     def test_ordinary_native_buy_uses_verified_higher_fee_once_and_reaches_fake_broker(self):
+        from test_portfolio_risk_admission import FakePortfolioRiskReads
         from trading_runtime.order_coordination import OrderCoordinator
+        from trading_runtime.portfolio_observation import approve_binance_spot_capital, binance_spot_binding
 
         cash = Decimal("7142.857142857143")
         intent = self.intent(position_percent=100, cash=str(cash))
@@ -126,29 +128,63 @@ class SharedCashBinanceQuoteTests(TestCase):
         adapters = importlib.import_module(P + ".live_adapters")
         brokers = importlib.import_module(P + ".brokers")
         authority = importlib.import_module(P + ".binance_order_authority")
+        account = importlib.import_module(P + ".read_only_account")
+        current_market = dict(market(spec()), quoteOrderQtyMarketAllowed=True, quoteAssetPrecision=5)
+        notional_filter = next(row for row in current_market["filters"] if row["filterType"] == "NOTIONAL")
+        notional_filter["applyMaxToMarket"] = True
         root = Path(self.enterContext(TemporaryDirectory()))
+        owner = "live-runtime:tr18-test"
+        coordinator = OrderCoordinator(root / "orders.sqlite3")
+        spot_account = {"accountType": "SPOT", "uid": 65491237,
+                        "balances": [{"asset": "USDT", "free": str(cash), "locked": "0"}]}
+        fixture = FakePortfolioRiskReads("fixture-key", "fixture-secret", lambda: spot_account)
+        fixture.configure(coordinator)
+        binding = binance_spot_binding(spot_account, credential_id=fixture.key, binding_slot="live-trader-binance-spot",
+                                      observed_at=datetime.now(timezone.utc), live=True)
+        approve_binance_spot_capital(binding, coordinator, owner_id=owner, mandate_id="fixture-native",
+                                   approved_quote=cash.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN))
         router = brokers.LiveBrokerRouter(
-            coordination_owner_id="live-runtime:tr18-test",
-            order_coordinator=OrderCoordinator(root / "orders.sqlite3"),
+            coordination_owner_id=owner, order_coordinator=coordinator,
         )
         requests = []
 
         def send(request):
             requests.append((request.method, request.endpoint, request.query))
             if request.method == "GET":
-                return {"ok": True, "json": {"balances": [{"asset": "USDT", "free": str(cash)}]}}
+                return {"ok": True, "json": spot_account}
             return {"ok": True, "json": {"orderId": 1, "status": "FILLED"}}
+
+        def read(_reader, provider, path, *, query=None, headers=None):
+            if path not in {"/api/v3/exchangeInfo", "/api/v3/depth", "/api/v3/referencePrice"}:
+                return fixture.read(_reader, provider, path, query=query, headers=headers)
+            self.assertEqual("binance", provider)
+            self.assertEqual(current_market["symbol"], query["symbol"])
+            self.assertIsNone(headers)
+            if path == "/api/v3/exchangeInfo":
+                return {"symbols": [current_market]}, {}
+            if path == "/api/v3/depth":
+                return {"asks": [["100", "1000"]]}, {}
+            if path == "/api/v3/referencePrice":
+                return {"symbol": query["symbol"], "referencePrice": "100",
+                        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000)}, {}
+            self.fail(path)
 
         with (
             patch.dict(os.environ, {"BINANCE_API_KEY": "fixture-key", "BINANCE_API_SECRET": "fixture-secret",
                                     "LIVE_TRADER_EMERGENCY_STOP_PATH": str(root / "stop.json")}),
             patch.object(adapters, "binance_symbol_rules", return_value={"minNotional": Decimal("5")}),
+            patch.object(account.ReadOnlyBrokerReader, "_get", autospec=True, side_effect=read),
             patch.object(brokers, "real_orders_enabled", return_value=True),
             patch.object(brokers, "send_prepared_request", side_effect=send),
             patch.object(authority, "_snapshot", return_value={
                 "applicationInstanceLeaseHeld": True, "functionalAuthorityOpen": False,
             }),
         ):
+            notional_filter["maxNotional"] = "7000"
+            with self.assertRaisesRegex(brokers.InstrumentOrderNotSent, "INSTRUMENT_MAX_NOTIONAL"):
+                router.place_order(payload)
+            self.assertEqual([], requests)
+            notional_filter["maxNotional"] = str(quote)
             self.assertTrue(router.place_order(payload)["ok"])
         self.assertEqual([entry[:2] for entry in requests], [("GET", "/api/v3/account"), ("POST", "/api/v3/order")])
         self.assertEqual(requests[-1][2]["quoteOrderQty"], payload["native_spot_quote_amount"])

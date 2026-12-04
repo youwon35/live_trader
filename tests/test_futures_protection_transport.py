@@ -139,7 +139,7 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(Decimal(".1"), rules["stepSize"])
         self.assertEqual(Decimal("10"), rules["maxQty"])
 
-    def test_normalizers_request_type_and_reducing_min_notional_exemption_is_futures_only(self):
+    def test_futures_normalizer_preserves_min_notional_exemption_for_reduction(self):
         rules = {"minQty": Decimal(".1"), "maxQty": Decimal("100"), "stepSize": Decimal(".1"), "minNotional": Decimal("5")}
         row = {"symbol": "SOLUSDT", "side": "SELL", "quantity": ".1", "price": "10", "order_type": "LIMIT",
                "risk_reducing": True, "reduce_only": True, "position_direction": "long"}
@@ -148,8 +148,8 @@ class ProtectionTests(unittest.TestCase):
             lookup.assert_called_with("SOLUSDT", futures=True, order_type="LIMIT")
             with self.assertRaises(RuntimeError):
                 adapters.normalize_binance_futures_intent({**row, "risk_reducing": False, "reduce_only": False})
-            with self.assertRaises(RuntimeError):
-                adapters.normalize_binance_spot_intent(row)
+            # Spot notional is evaluated against fresh rules at submission.
+            self.assertEqual("0.1", adapters.normalize_binance_spot_intent(row)["quantity"])
             lookup.assert_called_with("SOLUSDT", order_type="LIMIT")
 
     def test_futures_quantity_grid_is_anchored_at_minimum(self):

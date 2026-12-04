@@ -5,6 +5,7 @@ import hmac
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -26,7 +27,9 @@ class FakePortfolioRiskReads:
 
     def read(self, _reader, route, path, *, query=None, headers=None):
         self.paths.append((route, path))
-        if path not in {"/api/v3/ticker/price", "/fapi/v1/premiumIndex"}:
+        public = {"/api/v3/ticker/price", "/api/v3/exchangeInfo", "/api/v3/referencePrice", "/api/v3/depth",
+                  "/fapi/v1/premiumIndex"}
+        if path not in public:
             if headers != {"X-MBX-APIKEY": self.key} or not isinstance(query, str):
                 raise AssertionError("Private risk request did not use the order credential")
             encoded, separator, signature = query.rpartition("&signature=")
@@ -42,6 +45,12 @@ class FakePortfolioRiskReads:
             return self.account(), {}
         if path == "/api/v3/ticker/price":
             return [{"symbol": symbol, "price": "10"} for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT")], {}
+        if path == "/api/v3/exchangeInfo":
+            return self.spot_market_rules(query["symbol"]), {}
+        if path == "/api/v3/referencePrice":
+            return {"symbol": query["symbol"], "referencePrice": "10", "timestamp": time.time_ns() // 1_000_000}, {}
+        if path == "/api/v3/depth":
+            return {"asks": [["10", "1000"]]}, {}
         if path == "/fapi/v1/accountConfig":
             return {"multiAssetsMargin": False}, {}
         if path in {"/api/v3/openOrders", "/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders", "/fapi/v3/positionRisk"}:
@@ -52,6 +61,15 @@ class FakePortfolioRiskReads:
             return [{"symbol": parse_qs(query)["symbol"][0], **self.position_config}], {}
         raise AssertionError(path)
 
+    def spot_market_rules(self, symbol, maximum="1000"):
+        lot = {"minQty": "0.1", "maxQty": "1000", "stepSize": "0.1"}
+        return {"symbols": [{"symbol": symbol, "baseAsset": symbol.removesuffix("USDT"), "quoteAsset": "USDT",
+                             "status": "TRADING", "orderTypes": ["MARKET", "LIMIT"], "quoteAssetPrecision": 8,
+                             "isSpotTradingAllowed": True, "quoteOrderQtyMarketAllowed": True,
+                             "filters": [{"filterType": "LOT_SIZE", **lot}, {"filterType": "MARKET_LOT_SIZE", **lot},
+                                         {"filterType": "NOTIONAL", "minNotional": "1", "maxNotional": maximum,
+                                          "applyMinToMarket": True, "applyMaxToMarket": True, "avgPriceMins": 5}]}]}
+
     def attach(self, stack):
         def reader(settings):
             result = ReadOnlyBrokerReader(settings)
@@ -59,6 +77,7 @@ class FakePortfolioRiskReads:
             return result
 
         stack.enter_context(patch("live_trader.portfolio_risk_admission.ReadOnlyBrokerReader", side_effect=reader))
+        stack.enter_context(patch("live_trader.instrument_order_preflight.ReadOnlyBrokerReader", side_effect=reader))
 
     def configure(self, coordinator, *, gross="10000", margin="10000", revision=0):
         return configure_binance_risk_limits(coordinator, spot_account=self.account(), credential_id=self.key,
@@ -151,6 +170,23 @@ class LivePortfolioRiskAdmissionTests(unittest.TestCase):
         self.assertEqual("CANCELLED_BEFORE_SUBMIT", receipt["state"])
         self.assertEqual([], self.posts)
         self.assertTrue(self.spot("10", "new-revision")["ok"])
+
+    def test_spot_notional_filter_change_releases_reservation_without_transport(self):
+        self.fake.configure(self.coordinator, gross="100", margin="0")
+        journal = self.router._order_coordination.retirement_journal
+        register = journal.register
+
+        def tighten(*args):
+            register(*args)
+            self.fake.responses["/api/v3/exchangeInfo"] = self.fake.spot_market_rules("ETHUSDT", maximum="20")
+
+        with patch.object(journal, "register", side_effect=tighten):
+            with self.assertRaisesRegex(brokers.InstrumentOrderNotSent, "INSTRUMENT_MAX_NOTIONAL"):
+                self.spot("21", "venue-rules-changed")
+        receipt = self.coordinator.find_intent(owner_id="live-short:portfolio-risk", intent_key="venue-rules-changed")
+        self.assertEqual("CANCELLED_BEFORE_SUBMIT", receipt["state"])
+        self.assertEqual([], self.posts)
+        self.assertTrue(self.spot("20", "venue-cap-equality")["ok"])
 
     def test_missing_shared_limits_and_futures_terms_change_send_no_order(self):
         with self.assertRaisesRegex(brokers.PortfolioRiskOrderNotSent, "PORTFOLIO_RISK_LIMIT_REQUIRED"):

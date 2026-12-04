@@ -169,6 +169,8 @@ def send_binance_signed_request(
     response = send_prepared_request(prepared)
     payload = response.get("json") if isinstance(response.get("json"), dict) else {}
     if not short_mutation and retry_timestamp_error and int(payload.get("code") or 0) == -1021:
+        from trading_runtime.instrument_eligibility import InstrumentEligibilityError
+
         refresh_binance_time_offset(futures=futures)
         if retry_authority_check is not None:
             from trading_runtime.order_coordination import CoordinationError
@@ -179,7 +181,13 @@ def send_binance_signed_request(
                 # The first request was definitively rejected. Keep that
                 # outcome when the fresh authority disallows a second POST.
                 return response
-        response = send_prepared_request(builder())
+        try:
+            retry_request = builder()
+        except InstrumentEligibilityError:
+            # Evidence on the retry no longer permits a second POST. Keep
+            # the broker's definite rejection of the first attempt.
+            return response
+        response = send_prepared_request(retry_request)
     return response
 
 
@@ -3313,11 +3321,10 @@ class LiveBrokerRouter:
                             options["capital_wire_credential_hash"] = admission.credential_hash
                         options.update(portfolio_risk_reader=admission.collect, portfolio_check=admission.check)
                         sender = admission.sender
-                    if needs_eligibility:
-                        try:
-                            sender, options["instrument_check"] = checked_binance_sender(sender)
-                        except InstrumentEligibilityError as exc:
-                            raise InstrumentOrderNotSent(exc.code) from exc
+                    try:
+                        sender, options["instrument_check"] = checked_binance_sender(sender, reviewed=needs_eligibility)
+                    except InstrumentEligibilityError as exc:
+                        raise InstrumentOrderNotSent(exc.code) from exc
                     return self._coordinated_send(
                         checked_intent, lambda: send_binance_signed_request(
                             sender, retry_timestamp_error=normalized_intent.get("shared_cash_order") is not True,

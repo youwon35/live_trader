@@ -438,11 +438,9 @@ def normalize_binance_spot_intent(intent: dict[str, object]) -> dict[str, object
     exact_quote = _binance_exact_spot_quote(normalized, side, order_type)
     rules = binance_symbol_rules(symbol, order_type=order_type)
     notional = Decimal(exact_quote) if exact_quote is not None else _decimal_or_zero(normalized.get("notional"))
+    # The signed spot request applies the current notional filters to the
+    # rounded terms. A cached lower bound cannot decide MARKET flags.
     if order_type == "MARKET" and side == "BUY" and notional > 0:
-        if rules["minNotional"] > 0 and notional < rules["minNotional"]:
-            raise RuntimeError(
-                f"Binance {symbol} 최소 주문금액 {rules['minNotional']} USDT 미만입니다."
-            )
         normalized["quote_order_qty"] = exact_quote or normalize_decimal_text(notional)
         return normalized
     quantity = _decimal_or_zero(normalized.get("quantity") or normalized.get("qty"))
@@ -453,15 +451,6 @@ def normalize_binance_spot_intent(intent: dict[str, object]) -> dict[str, object
         raise RuntimeError(f"Binance {symbol} 주문 수량이 최소 수량보다 작습니다.")
     if rules["maxQty"] > 0 and quantity > rules["maxQty"]:
         raise RuntimeError(f"Binance {symbol} 주문 수량이 최대 수량을 초과합니다.")
-    reference_price = _decimal_or_zero(normalized.get("price"))
-    if (
-        rules["minNotional"] > 0
-        and reference_price > 0
-        and quantity * reference_price < rules["minNotional"]
-    ):
-        raise RuntimeError(
-            f"Binance {symbol} 최소 주문금액 {rules['minNotional']} USDT 미만입니다."
-        )
     normalized["quantity"] = normalize_decimal_text(quantity)
     normalized["qty"] = normalized["quantity"]
     return normalized

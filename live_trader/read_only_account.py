@@ -29,7 +29,7 @@ ORIGINS = {"binance": "https://api.binance.com", "binance-futures": "https://fap
            "upbit": "https://api.upbit.com", "kis": "https://openapi.koreainvestment.com:9443"}
 READ_PATHS = {
  "binance": {"/api/v3/time", "/api/v3/account", "/api/v3/openOrders", "/api/v3/exchangeInfo", "/api/v3/account/commission", "/api/v3/avgPrice", "/api/v3/ticker/price", "/api/v3/myTrades", "/api/v3/order",
-             "/api/v3/depth", "/api/v3/trades", "/sapi/v1/account/apiRestrictions"},
+             "/api/v3/depth", "/api/v3/trades", "/api/v3/referencePrice", "/sapi/v1/account/apiRestrictions"},
  "binance-futures": {"/fapi/v1/time", "/fapi/v3/account", "/fapi/v1/openOrders", "/fapi/v1/exchangeInfo",
                      "/fapi/v1/accountConfig", "/fapi/v1/premiumIndex", "/fapi/v1/openAlgoOrders",
                      "/fapi/v3/positionRisk", "/fapi/v1/symbolConfig"},
@@ -133,15 +133,26 @@ class ReadOnlyTransport:
         event = {"provider": provider, "method": method, "path": path, "status": "UNKNOWN"}
         self.events.append(event)
         def load():
-            with self.opener.open(req, timeout=remaining_request_seconds(self.timeout)) as response:
-                if response.status < 200 or response.status >= 300:
-                    raise ReadFailure("HTTP_ERROR")
+            try:
+                response = self.opener.open(req, timeout=remaining_request_seconds(self.timeout))
+            except urllib.error.HTTPError as error:
+                if (provider, path, error.code) != ("binance", "/api/v3/referencePrice", 400):
+                    error.close()
+                    raise
+                response = error
+            with response:
                 # Defense even for an injected opener which did not use NoRedirect.
                 if response.geturl() != url:
                     raise ReadFailure("REDIRECT_BLOCKED")
                 raw = response.read(4 * 1024 * 1024 + 1)
                 if len(raw) > 4 * 1024 * 1024:
                     raise ReadFailure("RESPONSE_LIMIT")
+                if not 200 <= response.status < 300:
+                    absent = json.loads(raw) if (provider, path, response.status) == ("binance", "/api/v3/referencePrice", 400) else None
+                    if (isinstance(absent, dict) and absent.get("code") == -2043
+                            and isinstance(query, dict) and set(query) == {"symbol"}):
+                        return {"symbol": query["symbol"], "referencePrice": None}, {}
+                    raise ReadFailure("HTTP_ERROR")
                 if provider == "kis" and path in {
                     "/uapi/domestic-stock/v1/trading/order-resv-ccnl",
                     "/uapi/overseas-stock/v1/trading/order-resv-list",
