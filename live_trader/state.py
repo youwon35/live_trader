@@ -13676,6 +13676,7 @@ def _invalidate_account_observations(brokers: set[str], scopes: dict[str, str]) 
         broker_poll_control()["brokers"].pop(broker, None)
     if "kis" in brokers:
         STATE["broker_order_truth"].pop("kis", None)
+        STATE["execution_events"].pop("kis_order_truth", None)
     STATE["reconciliation_last_run"] = None
     with ACCOUNT_RISK_BUDGET_LOCK:
         STATE["account_risk"] = load_account_risk_budget(ACCOUNT_RISK_BUDGET_PATH, account_scopes=scopes)
@@ -16427,9 +16428,11 @@ def _poll_execution_events_unlocked(
         validated_kis_order_truth = False
         if selected_broker == "kis":
             try:
-                truth_read = record_complete_kis_order_truth(
-                    result.get("execution_truth")
-                )
+                with ACCOUNT_OBSERVATION_LOCK:
+                    truth_read = (record_complete_kis_order_truth(result.get("execution_truth"))
+                                  if account_revision == STATE["account_configuration_revision"] else None)
+                if truth_read is None:
+                    return _account_switch_interrupted_poll(include_snapshot)
                 validated_kis_order_truth = truth_read.get("complete") is True and truth_read.get("fresh") is True
             except (TypeError, ValueError) as exc:
                 detail = f"KIS order truth: {type(exc).__name__}: {exc}"[:500]

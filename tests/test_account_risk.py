@@ -15,10 +15,18 @@ from live_trader.account_risk import (
     update_account_risk_budget,
 )
 from live_trader import state
+from live_trader.account_profiles import account_observation_scopes
 from live_trader.order_management import OrderIntent
 
 
 class AccountRiskBudgetTest(unittest.TestCase):
+    def test_scope_keeps_effective_defaults_and_detects_kis_product_change(self):
+        before = account_observation_scopes({"KIS_ACCOUNT_NO": "12345678-02", "BINANCE_API_KEY": "fixture"})
+        equivalent = {"KIS_ACCOUNT_NO": "12345678", "KIS_ACCOUNT_PRODUCT_CODE": "02", "KIS_ENV": "real",
+                      "BINANCE_API_KEY": "fixture", "BINANCE_BASE_URL": "https://api.binance.com"}
+        self.assertEqual(before, account_observation_scopes(equivalent))
+        self.assertNotEqual(before["kis"], account_observation_scopes({**equivalent, "KIS_ACCOUNT_PRODUCT_CODE": "01"})["kis"])
+
     def test_switching_account_preserves_each_day_baseline_without_carrying_old_balance(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "risk-budget.json"

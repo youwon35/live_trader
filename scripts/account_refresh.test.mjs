@@ -4,6 +4,21 @@ import {
   createStartupAccountRead,
   createAccountRefreshCoordinator,
 } from "../src/accountRefresh.js";
+import { createSnapshotResponseGate } from "../src/snapshotRefreshState.js";
+
+const accountGate = createSnapshotResponseGate();
+const slowOldAccount = accountGate.begin();
+assert.equal(accountGate.accept(accountGate.begin(), {
+  account_configuration_revision: 20, generated_at: "2026-09-06T10:00:00Z",
+}), true);
+assert.equal(accountGate.accept(accountGate.begin(), {
+  account_configuration_revision: 21, generated_at: "2026-09-06T09:59:58Z",
+}), true, "an account revision takes precedence over the wall clock");
+assert.equal(accountGate.accept(slowOldAccount, {
+  account_configuration_revision: 20, generated_at: "2026-09-06T10:00:10Z",
+}), false, "later timestamps cannot restore an earlier account");
+assert.equal(accountGate.accept(accountGate.begin(), { generated_at: "2026-09-06T10:00:12Z" }), false,
+  "an unscoped result cannot overwrite the accepted account configuration");
 
 const startup = createStartupAccountRead();
 let startupReads = 0;

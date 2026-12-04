@@ -21,12 +21,26 @@ _OBSERVATION_KEYS = {
     "binance-futures": (*_SPECS["binance"][1], "BINANCE_BASE_URL", "BINANCE_FUTURES_BASE_URL"),
     "upbit": (*_SPECS["upbit"][1], "UPBIT_BASE_URL"),
 }
+_OBSERVATION_DEFAULTS = {
+    "KIS_ENV": "real",
+    "KIS_BASE_URL": _SPECS["kis"][3],
+    "TOSS_BASE_URL": _SPECS["toss"][3],
+    "BINANCE_BASE_URL": _SPECS["binance"][3],
+    "BINANCE_FUTURES_BASE_URL": "https://fapi.binance.com",
+    "UPBIT_BASE_URL": _SPECS["upbit"][3],
+}
 
 
 def account_observation_scopes(settings: Mapping[str, Any] | None = None) -> dict[str, str]:
     settings = os.environ if settings is None else settings
+    account, _, suffix = str(settings.get("KIS_ACCOUNT_NO") or "").strip().partition("-")
+    canonical_kis = {"KIS_ACCOUNT_NO": account, "KIS_ACCOUNT_PRODUCT_CODE":
+                     str(settings.get("KIS_ACCOUNT_PRODUCT_CODE") or "").strip() or suffix or "01"}
+    def configured(key):
+        return canonical_kis.get(key, str(settings.get(key) or "").strip() or _OBSERVATION_DEFAULTS.get(key, ""))
+
     return {broker: stable_sha256({"broker": broker, "settings": {
-        key: str(settings.get(key) or "").strip() for key in keys
+        key: configured(key) for key in keys
     }}) for broker, keys in _OBSERVATION_KEYS.items()}
 
 
