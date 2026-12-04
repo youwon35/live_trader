@@ -14,7 +14,6 @@ import tempfile
 import types
 import unittest
 from unittest.mock import Mock, patch
-from urllib.parse import urlparse
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 SYSTEM_ROOT = APP_ROOT.parents[1]
@@ -44,6 +43,7 @@ from trading_runtime.artifact_governance import (
     stable_sha256, safe_file_token,
 )
 from trading_runtime.paper_live_contract import validate_paper_live_evidence
+from live_trader import server as live_server
 
 
 def write(path, payload):
@@ -281,55 +281,44 @@ class PaperCandidateInboxTests(unittest.TestCase):
             self.assertFalse(service.list_paper_candidates()["ok"])
 
     def test_get_route_authenticates_and_import_has_separate_authenticated_route(self):
-        source = (APP_ROOT / "live_trader" / "server.py").read_text(encoding="utf-8-sig")
-        tree = ast.parse(source)
-        method = next(node for cls in tree.body if isinstance(cls, ast.ClassDef) for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "do_GET")
-        namespace = {"urlparse": urlparse, "_FUNCTIONAL_STATUS_PATHS": {"/api/paper-candidates"}, "_FUNCTIONAL_BOOTSTRAP_PATH": "/__lt_native_bootstrap", "state": types.SimpleNamespace(paper_candidate_evidence_inbox=Mock(return_value={"ok": True}), snapshot=Mock(side_effect=AssertionError("runtime snapshot forbidden")))}
-        cls = ast.ClassDef(name="Harness", bases=[], keywords=[], body=[method], decorator_list=[])
-        ast.fix_missing_locations(cls)
-        exec(compile(ast.Module(body=[cls], type_ignores=[]), "<isolated-http>", "exec"), namespace)
-        handler = namespace["Harness"]()
+        handler = object.__new__(live_server.LiveTraderHandler)
         handler._authorize_functional_http = Mock(return_value=True)
         handler.send_json = Mock()
         handler.path = "/api/paper-candidates"
-        handler.do_GET()
-        handler._authorize_functional_http.assert_called_with(require_origin=False)
-        namespace["state"].snapshot.assert_not_called()
-        self.assertIn('/api/paper-candidates/import', source)
-        self.assertIn('import_paper_candidate_metadata', (APP_ROOT / "live_trader" / "state.py").read_text(encoding="utf-8-sig"))
+        with patch.object(live_server.state, 'paper_candidate_evidence_inbox', return_value={'ok': True}) as inbox, patch.object(
+            live_server.state, 'snapshot', side_effect=AssertionError('runtime snapshot forbidden'),
+        ):
+            handler.do_GET()
+            handler._authorize_functional_http.assert_called_once_with(require_origin=False)
+            inbox.assert_called_once_with()
+            handler.send_json.assert_called_once_with({'ok': True})
+        self.assertIn('/api/paper-candidates/import', live_server._FUNCTIONAL_MUTATION_PATHS)
         self.assertFalse(hasattr(service, "import_paper_candidate"))
 
 
     def test_import_post_denies_before_reading_body_and_only_routes_authorized_metadata(self):
-        source = (APP_ROOT / "live_trader" / "server.py").read_text(encoding="utf-8-sig")
-        tree = ast.parse(source)
-        method = next(node for cls in tree.body if isinstance(cls, ast.ClassDef) for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "do_POST")
-        mutation_paths = next(node.value for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "_FUNCTIONAL_MUTATION_PATHS" for target in node.targets))
-        paths = eval(compile(ast.Expression(mutation_paths), "<paths>", "eval"), {"frozenset": frozenset})
-        metadata = Mock(return_value={"ok": True, "authorizationGranted": False})
-        namespace = {"urlparse": urlparse, "_FUNCTIONAL_STATUS_PATHS": set(), "_FUNCTIONAL_MUTATION_PATHS": paths, "state": types.SimpleNamespace(import_paper_candidate_metadata=metadata)}
-        cls = ast.ClassDef(name="Harness", bases=[], keywords=[], body=[method], decorator_list=[])
-        ast.fix_missing_locations(cls)
-        exec(compile(ast.Module(body=[cls], type_ignores=[]), "<isolated-import-http>", "exec"), namespace)
-        handler = namespace["Harness"]()
+        handler = object.__new__(live_server.LiveTraderHandler)
         handler.path = "/api/paper-candidates/import"
         handler._authorize_functional_http = Mock(return_value=False)
         handler.read_json = Mock(return_value={"evidenceId": "fixture"})
         handler.send_json = Mock()
         handler._send_functional_http_denial = Mock()
-        handler.do_POST()
-        handler._authorize_functional_http.assert_called_once_with(require_origin=True)
-        handler.read_json.assert_not_called()
-        metadata.assert_not_called()
-        handler._authorize_functional_http.return_value = True
-        handler.do_POST()
-        metadata.assert_called_once_with({"evidenceId": "fixture"})
-        handler.send_json.assert_called_once_with({"ok": True, "authorizationGranted": False})
-        handler.path = "http://127.0.0.1/api/paper-candidates/import"
-        handler.read_json.reset_mock()
-        handler.do_POST()
-        handler._send_functional_http_denial.assert_called_once()
-        handler.read_json.assert_not_called()
+        with patch.object(live_server.state, 'import_paper_candidate_metadata', return_value={
+            'ok': True, 'authorizationGranted': False,
+        }) as metadata:
+            handler.do_POST()
+            handler._authorize_functional_http.assert_called_once_with(require_origin=True)
+            handler.read_json.assert_not_called()
+            metadata.assert_not_called()
+            handler._authorize_functional_http.return_value = True
+            handler.do_POST()
+            metadata.assert_called_once_with({"evidenceId": "fixture"})
+            handler.send_json.assert_called_once_with({"ok": True, "authorizationGranted": False})
+            handler.path = "http://127.0.0.1/api/paper-candidates/import"
+            handler.read_json.reset_mock()
+            handler.do_POST()
+            handler._send_functional_http_denial.assert_called_once()
+            handler.read_json.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

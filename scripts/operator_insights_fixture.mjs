@@ -110,6 +110,9 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
   else if(url.pathname==='/api/operator-note')body={ok:true,note};
   else if(url.pathname==='/api/operator-order-history')body={ok:true,events:snapshot.durable_audit,total:1,nextOffset:null};
   else if(url.pathname==='/api/functional-test')body=EMPTY_FUNCTIONAL_TEST_WORKSPACE;
+  else if(url.pathname==='/api/toss/operation/catalog')body={ok:true,items:[]};
+  else if(url.pathname==='/api/toss/operation/preferences')body={ok:true,budgetKrwByMarket:{KR:300000,US:300000},durationHours:6};
+  else if(url.pathname==='/api/toss/operation/status')body={ok:true,state:'IDLE'};
   else if(url.pathname==='/api/env-settings')body={settings:{fields:[],groups:[]}};
   else if(url.pathname==='/api/search-presets')body={schemaVersion:1,presets:[]};
   else if(url.pathname==='/api/artifact-metadata')body={items:{}};

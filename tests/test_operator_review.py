@@ -1,11 +1,18 @@
 from __future__ import annotations
 import ast
+from io import BytesIO
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from live_trader import state
+from live_trader.functional_http_session import FunctionalHttpSessionAuthority
 from live_trader.operator_review import OperatorReviewStore, record_key, manifest_weights
+from live_trader.server import LiveTraderHandler
+from test_functional_http_session import request_headers
 ROOT=Path(__file__).resolve().parents[1]
 
 def state_function(name, values):
@@ -54,14 +61,15 @@ class OperatorReviewTests(unittest.TestCase):
         self.assertEqual(manifest_weights(manifest,portfolio),{'i1:A':.15})
     def test_binding_uses_exact_active_session_not_latest_or_view(self):
         manifest=SimpleNamespace(to_dict=lambda:{'manifestHash':'exact'})
-        session=SimpleNamespace(lifecycle='RUNNING',deployment_manifest_hash='exact',deployment_id='running',session_id='session',mode='MONITOR')
+        session=SimpleNamespace(lifecycle='RUNNING',deployment_manifest_hash='exact',deployment_id='running',session_id='session',mode='MONITOR',
+                                to_dict=lambda:{'profile':'stock','deploymentId':'running','metadata':{}})
         calls=[]
         governance=SimpleNamespace(get_runtime_session=lambda key:(calls.append(key) or session),get_deployment_manifest_by_hash=lambda key:manifest)
-        fn=state_function('operator_runtime_bindings',{'STATE':{'active_runtime_session_ids':{'stock':'session'}},'OPERATIONAL_GOVERNANCE':governance})
-        result=fn({'profiles':{'stock':{'running':True,'deploymentId':'running'},'crypto':{'running':False}}})
-        self.assertEqual(calls,['session']);self.assertEqual(result[0]['manifest']['manifestHash'],'exact')
-        self.assertIsNone(fn({'profiles':{'stock':{'running':True,'deploymentId':'other'}}})[0]['manifest'])
-        self.assertEqual(fn({'running':False}),[])
+        with patch.dict(state.STATE, {'active_runtime_session_ids': {'stock': 'session'}}), patch.object(state, 'OPERATIONAL_GOVERNANCE', governance):
+            result=state.operator_runtime_bindings({'profiles':{'stock':{'running':True,'deploymentId':'running'},'crypto':{'running':False}}})
+            self.assertEqual(calls,['session']);self.assertEqual(result[0]['manifest']['manifestHash'],'exact')
+            self.assertIsNone(state.operator_runtime_bindings({'profiles':{'stock':{'running':True,'deploymentId':'other'}}})[0]['manifest'])
+            self.assertEqual(state.operator_runtime_bindings({'running':False}),[])
     def test_note_route_state_rejects_unrelated_record_without_touching_audit(self):
         rows=[{'event_id':'immutable-order-1','message':'original'}]
         fn=state_function('operator_note_document',{'durable_audit_rows':lambda:rows,'STATE':{'audit':[]},'record_key':record_key,'OPERATOR_REVIEW_STORE':self.store})
@@ -101,16 +109,35 @@ class OperatorReviewTests(unittest.TestCase):
         result=fn('missing-deployment','missing-strategy')
         self.assertFalse(result['ok']);self.assertEqual(calls[0][0],'missing-deployment');self.assertEqual(calls[0][1][0]['status'],'fail')
     def test_http_note_origin_and_content_type_boundary(self):
-        from urllib.parse import urlparse
-        tree=ast.parse((ROOT/'live_trader/server.py').read_text(encoding='utf-8'))
-        node=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='LiveTraderHandler')
-        method=next(n for n in node.body if isinstance(n,ast.FunctionDef) and n.name=='do_POST')
-        calls=[];responses=[]
-        scope={'urlparse':urlparse,'sqlite3':sqlite3,'_FUNCTIONAL_STATUS_PATHS':frozenset(),'_FUNCTIONAL_MUTATION_PATHS':frozenset(),'state':SimpleNamespace(operator_note_document=lambda *a:(calls.append(a) or {'ok':True}))}
-        exec(compile(ast.Module(body=[method],type_ignores=[]),'server.py','exec'),scope)
-        fake=SimpleNamespace(path='/api/operator-note',headers={'Host':'127.0.0.1:1','Origin':'https://untrusted.invalid','Content-Type':'application/json'},send_json=responses.append,read_json=lambda:{'record_key':self.key,'text':'memo','revision':0})
-        scope['do_POST'](fake);self.assertFalse(responses[-1]['ok']);self.assertFalse(calls)
-        fake.headers['Origin']='http://127.0.0.1:1';scope['do_POST'](fake);self.assertTrue(responses[-1]['ok']);self.assertEqual(len(calls),1)
-        fake.headers['Content-Type']='text/plain';scope['do_POST'](fake);self.assertFalse(responses[-1]['ok']);self.assertEqual(len(calls),1)
+        authority = FunctionalHttpSessionAuthority.mint(host='127.0.0.1', port=18795)
+        payload = {'record_key': self.key, 'text': 'memo', 'revision': 0}
+        body = json.dumps(payload).encode()
+
+        def handler(origin, content_type):
+            fake = object.__new__(LiveTraderHandler)
+            fake.path = '/api/operator-note'
+            fake.server = SimpleNamespace(functional_http_session_authority=authority)
+            fake.client_address = ('127.0.0.1', 50000)
+            fake.headers = request_headers(authority, origin=origin, csrf=authority.csrf_token)
+            fake.headers['Content-Type'] = content_type
+            fake.headers['Content-Length'] = str(len(body))
+            fake.rfile = BytesIO(body)
+            fake.send_json = Mock()
+            fake._send_functional_http_denial = Mock()
+            return fake
+
+        with patch.object(state, 'operator_note_document', return_value={'ok': True}) as note:
+            wrong_origin = handler('https://untrusted.invalid', 'application/json')
+            wrong_origin.do_POST()
+            wrong_origin._send_functional_http_denial.assert_called_once()
+            note.assert_not_called()
+            correct = handler(authority.expected_origin, 'application/json')
+            correct.do_POST()
+            correct.send_json.assert_called_once_with({'ok': True})
+            note.assert_called_once_with(self.key, payload)
+            invalid = handler(authority.expected_origin, 'text/plain')
+            invalid.do_POST()
+            self.assertEqual(invalid.send_json.call_args.kwargs['status'], 415)
+            note.assert_called_once_with(self.key, payload)
 
 if __name__=='__main__':unittest.main()
