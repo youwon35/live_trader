@@ -29939,11 +29939,10 @@ def operator_review_document(deployment_id):
     history = OPERATOR_REVIEW_STORE.preflights(scope)
     current = OPERATIONAL_GOVERNANCE.get_deployment_manifest(scope) if scope != "global" else None
     previous = OPERATIONAL_GOVERNANCE.get_deployment_manifest_by_hash(current.previous_manifest_hash) if current and current.previous_manifest_hash else None
-    # Prefer the immutable version actually running, including when viewing a different deployment.
+    # Compare only an unambiguous running version of the selected deployment.
     bindings = operator_runtime_bindings(LIVE_CONTINUOUS_CONTROLLER.snapshot())
-    running = next((row for row in bindings if row.get("manifest") and row.get("deploymentId") == scope), None)
-    if running is None and len(bindings) == 1 and bindings[0].get("manifest"):
-        running = bindings[0]
+    matching = [row for row in bindings if row.get("deploymentId") == scope]
+    running = matching[0] if len(matching) == 1 and (matching[0].get("manifest") or {}).get("deploymentId") == scope else None
     if running:
         previous = OPERATIONAL_GOVERNANCE.get_deployment_manifest_by_hash(running["manifest"]["manifestHash"])
     proposed = None

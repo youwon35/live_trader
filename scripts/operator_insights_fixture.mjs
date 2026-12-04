@@ -69,22 +69,39 @@ snapshot.technical_logs=snapshot.durable_audit;
 snapshot.program_ledger.execution_events=[{event_id:'fill1',order_id:'fixture-order',broker_id:'kis',symbol:'005930',side:'BUY',state:'PARTIALLY_FILLED',occurred_at:'2026-09-10T01:30:00Z',quantity:1,price:100000,raw:{fee:0,quantity:1,price:100000,quantity_mode:'cumulative'}}];
 snapshot.execution_events={recent:snapshot.program_ledger.execution_events,last_poll:'2026-09-10T01:31:00Z'};
 const before={deploymentId:'fixture-deployment',metadata:{allowedSymbols:['005930']},strategyArtifactHash:'a'.repeat(64),brokerRoute:'kis',accountFingerprint:'c'.repeat(64),reviewWeights:{'s:005930':.5},reviewRisk:{strategy_capital_limit_krw:200000},riskPolicyHash:'one'};
-const review={ok:true,scope:'fixture-deployment',comparisonBasis:'실행 중 고정 버전',before,after:{...before,reviewWeights:{'s:005930':.25},reviewRisk:{strategy_capital_limit_krw:300000},riskPolicyHash:'two'},history:[{recorded_at:'2026-09-10T02:00:00Z',checks:[{label:'새 권한 문제',status:'fail',detail:'인증 권한을 확인하세요'},{label:'시세',status:'pass'}]},{recorded_at:'2026-09-10T01:00:00Z',checks:[{label:'시세',status:'fail',detail:'시세 없음'}]}]};
+const review={ok:true,scope:'fixture-deployment',comparisonBasis:'현재 저장 버전',before,after:{...before,reviewWeights:{'s:005930':.25},reviewRisk:{strategy_capital_limit_krw:300000},riskPolicyHash:'two'},history:[{recorded_at:'2026-09-10T02:00:00Z',checks:[{label:'새 권한 문제',status:'fail',detail:'인증 권한을 확인하세요'},{label:'시세',status:'pass'}]},{recorded_at:'2026-09-10T01:00:00Z',checks:[{label:'시세',status:'fail',detail:'시세 없음'}]}]};
+const budgetPath = '/api/portfolio-manager/deployment-budget-review';
+const budgetScope = {deploymentId:'fixture-deployment',deploymentRevision:7,definitionHash:'e'.repeat(64),capitalBasis:'ACCOUNT_AVAILABLE_CASH',observedPercent:'20.5'};
+const budgetProposal = {...budgetScope,schemaVersion:'live-deployment-budget-proposal-v1',decisionId:'fixture-decision',planId:'fixture-plan',planVersion:3,targetPercent:'12.75',expiresAt:'2026-12-04T10:00:00Z'};
+const budgetResponse = {schemaVersion:'live-deployment-budget-review-v1',deploymentChanged:false,capitalChanged:false,orderAuthorityGranted:false,ordersSubmitted:0};
 const server=createServer(async(req,res)=>{try{const url=new URL(req.url,'http://127.0.0.1');if(req.method!=='GET'||url.pathname.startsWith('/api/')){res.writeHead(403);res.end('offline-only');return;}const file=resolve(dist,url.pathname==='/'?'index.html':url.pathname.slice(1));if(!file.startsWith(dist+sep)){res.writeHead(403);res.end();return;}const bytes=await readFile(file);res.writeHead(200,{'Content-Type':{'.html':'text/html','.js':'application/javascript','.css':'text/css','.svg':'image/svg+xml'}[extname(file)]||'application/octet-stream'});res.end(bytes);}catch{res.writeHead(404);res.end();}});
 await new Promise(done=>server.listen(0,'127.0.0.1',done));const origin=`http://127.0.0.1:${server.address().port}`;
 await mkdir(output,{recursive:true});
 const browser=await chromium.launch({channel:'msedge',headless:true});
-const report={ok:false,brokerIO:0,external:[],writes:[],views:[],errors:[]};
+const report={ok:false,brokerIO:0,external:[],writes:[],budgetReads:[],views:[],errors:[]};
 try{
 for(const width of [1024,1920])for(const theme of ['light','dark']){
  const context=await browser.newContext({viewport:{width,height:1100},serviceWorkers:'block'});
  let note={record_key:reviewKey,text:'',revision:0,updated_at:'',history:[]};
- await context.addInitScript(()=>localStorage.setItem('live_trader.deploymentContext.v1',JSON.stringify('fixture-deployment')));
+ await context.addInitScript(()=>{
+  localStorage.setItem('live_trader.deploymentContext.v1',JSON.stringify('fixture-deployment'));
+  window.pywebview={api:{functional_http_session:async()=>({ok:true,available:true,csrfHeader:'X-LiveTrader-CSRF',csrfToken:'fixture-csrf-'.repeat(4)})}};
+ });
  await context.route('**/*',async route=>{
   const req=route.request(),url=new URL(req.url());if(url.origin!==origin){report.external.push(url.origin);await route.abort();return;}
   if(!url.pathname.startsWith('/api/')){await route.continue();return;}
   let body={ok:true};
-  if(req.method()!=='GET' && ['/api/execution-events','/api/reconcile'].includes(url.pathname)){ report.writes.push(url.pathname);body={ok:true,snapshot}; } else if(req.method()!=='GET'){
+  if(url.pathname===budgetPath){
+   assert.equal(req.method(),'POST');
+   assert.equal(req.headers()['x-livetrader-csrf'],'fixture-csrf-'.repeat(4));
+   const payload=req.postDataJSON();assert.equal(payload.deploymentId,budgetScope.deploymentId);
+   if (!payload.proposal) body={...budgetResponse,ok:true,status:'SCOPE_ONLY',scope:budgetScope};
+   else if (payload.proposal.deploymentRevision===budgetScope.deploymentRevision) {
+    assert.deepEqual(payload.proposal,budgetProposal);
+    body={...budgetResponse,ok:true,status:'BOUND_REVIEW_ONLY',scope:budgetScope,review:{planId:budgetProposal.planId,planVersion:3,targetPercent:'12.75',deltaPercentagePoints:'-7.75',expiresAt:budgetProposal.expiresAt}};
+   } else body={...budgetResponse,ok:false,status:'REJECTED',reasonCode:'LIVE_DEPLOYMENT_CHANGED'};
+   report.budgetReads.push(body.status);
+  } else if(req.method()!=='GET' && ['/api/execution-events','/api/reconcile'].includes(url.pathname)){ report.writes.push(url.pathname);body={ok:true,snapshot}; } else if(req.method()!=='GET'){
    report.writes.push(url.pathname);assert.equal(url.pathname,'/api/operator-note','only explicit local memo save may POST');
    const payload=req.postDataJSON();assert.equal(payload.record_key,reviewKey);assert.equal(payload.revision,note.revision);
    note={...note,text:payload.text,revision:note.revision+1,updated_at:'2026-09-10T03:00:00Z',history:[{text:payload.text,revision:note.revision+1,updated_at:'2026-09-10T03:00:00Z'},...note.history]};body={ok:true,note};
@@ -108,6 +125,13 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
  await page.getByText('새 권한 문제 · 인증 권한을 확인하세요',{exact:true}).waitFor();assert.ok((await page.getByLabel('직전 시작 점검과 비교').textContent()).includes('해결 1'));
  assert.ok((await page.getByLabel('실제 실행 고정 정보').textContent()).includes('조회 선택과 다름'));await page.getByLabel('실제 실행 고정 정보').locator('button').first().click();await capture('preflight');await page.getByLabel('실제 실행 고정 정보').locator('button').first().click();
  await nav('운용 전략');await page.getByText('기존 배포와 달라진 설정',{exact:true}).click();await page.getByText('목표 비중 s:005930',{exact:true}).waitFor();await capture('deployment');
+ await page.getByText('중앙 계획의 자본 배정 제안 검토',{exact:true}).click();
+ await page.getByRole('button',{name:'배포 기준 조회',exact:true}).click();await page.getByText(/저장된 초기 자본 배정 20\.5%/).waitFor();
+ const proposalInput=page.getByLabel('자본 배정 제안 JSON',{exact:true});
+ await proposalInput.fill(JSON.stringify(budgetProposal));await page.getByRole('button',{name:'제안 비교',exact:true}).click();
+ await page.getByText(/제안 12\.75% \(-7\.75%p\)/).waitFor();await capture('deployment-budget-review');
+ await proposalInput.fill(JSON.stringify({...budgetProposal,deploymentRevision:6}));await page.getByRole('button',{name:'제안 비교',exact:true}).click();
+ await page.getByText(/배포 리비전이나 고정 정의가 바뀌었습니다/).waitFor();assert.equal(await page.getByText(/제안 12\.75%/).count(),0);
  await nav('실거래 운용');await page.getByText('중지 방법별 영향 비교',{exact:true}).click();assert.ok((await page.getByText('새 주문이 없는 이유 · 005930',{exact:true}).locator('..').textContent()).includes('조회 중인 배포는 실행 중이 아닙니다'));await capture('runtime');
  await page.getByRole('tab',{name:'한도·안전장치',exact:true}).click();await page.getByRole('button',{name:/리스크 정책·재시도·선물 계산/}).click();
  const input=page.locator('.risk-settings-panel input');await input.fill('400000');await page.getByLabel('금액 한도 미리보기').getByText(/현재 사용 200,000원 · 보유 기준 잔여 200,000원/).waitFor();await input.fill('300000');await capture('capital');

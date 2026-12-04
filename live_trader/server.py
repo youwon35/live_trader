@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import env_settings, state
+from .deployment_budget_review import PATH as DEPLOYMENT_BUDGET_REVIEW_PATH, deployment_budget_review
 from .functional_test_workspace import FUNCTIONAL_TEST_WORKSPACE
 from .functional_http_session import (
     FunctionalHttpSessionAuthority,
@@ -480,6 +481,9 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
         if parsed.path in _PORTFOLIO_CAPITAL_PATHS:
             self.send_json({"ok": False, "reasonCode": "CAPITAL_NATIVE_POST_REQUIRED"}, status=405)
             return
+        if parsed.path == DEPLOYMENT_BUDGET_REVIEW_PATH:
+            self.send_json({"ok": False, "reasonCode": "LIVE_DEPLOYMENT_NATIVE_POST_REQUIRED"}, status=405)
+            return
         if parsed.path in _FUNCTIONAL_STATUS_PATHS and not self._authorize_functional_http(
             require_origin=False
         ):
@@ -718,6 +722,9 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             from .portfolio_capital import live_capital_adjustment_request
 
             self.send_json(live_capital_adjustment_request(parsed.path.rsplit("/", 1)[1], payload))
+            return
+        if parsed.path == DEPLOYMENT_BUDGET_REVIEW_PATH:
+            self.send_json(deployment_budget_review(payload if self.path == parsed.path else None))
             return
         if shared_control:
             self._shared_order_control(parsed, payload=payload)

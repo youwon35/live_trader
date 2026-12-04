@@ -71,11 +71,74 @@ export function CapitalAllowance({ snapshot, context, limit }) {
   const view = capitalAllowance(snapshot, context, limit);
   return <div className="operator-insights" aria-label="금액 한도 미리보기"><strong>입력 한도와 보유 사용량 · {context.symbol || '종목 미선택'}</strong><p>입력 {amount(view.limit)}원 · 현재 사용 {amount(view.used)}{view.used != null ? '원' : ''} · 보유 기준 잔여 {amount(view.remaining)}{view.remaining != null ? '원' : ''}</p>{view.over > 0 && <p>현재 보유가 입력 한도를 {amount(view.over)}원 초과합니다.</p>}{view.pending > 0 && <p>관련 미체결·미확정 {view.pending}건 · 추가 주문 가능액은 대조 전 미확인입니다.</p>}<small>{view.reason} 입력값은 기존 방식대로 입력칸을 벗어나면 저장 요청됩니다.</small></div>;
 }
+
+const budgetReviewReasons = {
+  LIVE_DEPLOYMENT_EXACT_REQUEST_REQUIRED: '조회할 Live 배포를 선택해 주세요.',
+  LIVE_DEPLOYMENT_NOT_UNIQUE: '선택한 배포와 일치하는 Live 등록을 하나로 확인할 수 없습니다.',
+  LIVE_DEPLOYMENT_NOT_REVIEWABLE: '계좌가 연결되어 검토 가능한 Live 배포를 선택해 주세요.',
+  LIVE_DEPLOYMENT_ID_MISMATCH: '제안이 현재 선택한 배포를 대상으로 하지 않습니다.',
+  LIVE_DEPLOYMENT_CHANGED: '배포 리비전이나 고정 정의가 바뀌었습니다. 최신 배포 기준으로 제안을 다시 작성해 주세요.',
+  LIVE_DEPLOYMENT_CHANGED_DURING_REVIEW: '검토 도중 배포가 바뀌었습니다. 다시 조회해 주세요.',
+  LIVE_CAPITAL_POLICY_CHANGED: '제안의 현재 비율이나 계산 기준이 저장된 운용 정책과 다릅니다.',
+  LIVE_CAPITAL_POLICY_UNVERIFIED: '저장된 초기 자본 배정 정책을 확인할 수 없습니다.',
+  PROPOSAL_EXACT_FIELDS_REQUIRED: '배포와 계획의 식별자 및 리비전이 포함된 제안 JSON이 필요합니다.',
+  PROPOSAL_EXPIRY_INVALID: '제안 종료 시각과 시간대를 확인해 주세요.',
+  PROPOSAL_EXPIRED: '제안 유효기간이 끝났습니다.',
+  PROPOSAL_PERCENT_INVALID: '현재 비율과 목표 비율을 0~100 사이의 숫자 문자열로 확인해 주세요.',
+};
+
+function DeploymentBudgetReview({ deploymentId }) {
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const [message, setMessage] = useState('');
+  const inputId = useId();
+
+  async function checkProposal(withProposal) {
+    setResult(null);
+    setMessage('');
+    const body = { deploymentId };
+    if (withProposal) {
+      try { body.proposal = JSON.parse(text); }
+      catch { setMessage('제안 JSON 형식을 확인해 주세요.'); return; }
+    }
+    setBusy(true);
+    try {
+      const response = await request('/api/portfolio-manager/deployment-budget-review', { method: 'POST', body });
+      if (response.ok !== true || response.schemaVersion !== 'live-deployment-budget-review-v1' ||
+          response.scope?.deploymentId !== deploymentId || response.orderAuthorityGranted !== false ||
+          response.capitalChanged !== false || response.deploymentChanged !== false || response.ordersSubmitted !== 0) {
+        throw new Error(budgetReviewReasons[response.reasonCode] || 'Live 배포 검토 자료를 확인할 수 없습니다.');
+      }
+      setResult(response);
+    } catch (error) { setMessage(error.message); }
+    finally { setBusy(false); }
+  }
+
+  return <InlineDisclosure>
+    <summary>중앙 계획의 자본 배정 제안 검토</summary>
+    <label htmlFor={inputId}>자본 배정 제안 JSON</label>
+    <textarea id={inputId} rows={4} value={text} maxLength={4096} disabled={busy}
+      onChange={event => { setText(event.target.value); setResult(null); setMessage(''); }} />
+    <div className="operator-note-actions">
+      <button className="secondary-button" type="button" disabled={busy} onClick={() => checkProposal(false)}>배포 기준 조회</button>
+      <button className="secondary-button" type="button" disabled={busy || !text.trim()} onClick={() => checkProposal(true)}>제안 비교</button>
+    </div>
+    {message && <p role="status">{message}</p>}
+    {result && <div role="status">
+      <p>{result.scope.deploymentId} · 리비전 {result.scope.deploymentRevision} · 저장된 초기 자본 배정 {result.scope.observedPercent}%</p>
+      <dl><div><dt>고정 정의 해시</dt><dd>{result.scope.definitionHash}</dd></div></dl>
+      {result.review && <p>계획 {result.review.planId} · 버전 {result.review.planVersion} · 제안 {result.review.targetPercent}% ({result.review.deltaPercentagePoints}%p) · 유효기간 {stamp(result.review.expiresAt)}</p>}
+    </div>}
+    <small>저장된 초기 가용 현금 배정 비율을 비교합니다. 조회 결과는 미적용 상태이며 실제 배정, 보유량 및 주문은 별도 절차에서 확인합니다.</small>
+  </InlineDisclosure>;
+}
+
 export function DeploymentChanges({ snapshot, scope }) {
   const [open,setOpen] = useState(false);
   const data = useReview(scope, snapshot.operator_review_revision, open);
   const view = deploymentChanges(data);
-  return <InlineDisclosure className="operator-insights" onToggle={event => setOpen(event.currentTarget.open)}><summary>기존 배포와 달라진 설정</summary>{data.loading ? <p>고정 구성 비교 중</p> : data.error ? <p>{data.error}</p> : <><p>{data.comparisonBasis || '비교 기준 미확인'} → 조회 배포의 현재 설정</p>{data.comparisonError && <p>{data.comparisonError}</p>}{view.changes.length ? <div className="operator-table-scroll"><table><thead><tr><th>변경 항목</th><th>이전</th><th>현재</th></tr></thead><tbody>{view.changes.map(row => <tr key={row.label}><th>{row.label}</th><td>{row.before}</td><td>{row.after}</td></tr>)}</tbody></table></div> : <p>{view.known ? '확인 가능한 항목에서 변경 없음' : '비교 기준 없음'}</p>}{view.unknown.length > 0 && <InlineDisclosure><summary>비교 근거가 부족한 항목 {view.unknown.length}</summary>{view.unknown.map(row => <p key={row}>{row}</p>)}</InlineDisclosure>}<small>종목·목표 비중·위험 설정의 확인된 변경만 표시합니다. 배포 교체나 실행 승인은 하지 않습니다.</small></>}</InlineDisclosure>;
+  return <InlineDisclosure className="operator-insights" onToggle={event => setOpen(event.currentTarget.open)}><summary>기존 배포와 달라진 설정</summary>{data.loading ? <p>고정 구성 비교 중</p> : data.error ? <p>{data.error}</p> : <><p>{data.comparisonBasis || '비교 기준 미확인'} → 조회 배포의 현재 설정</p>{data.comparisonError && <p>{data.comparisonError}</p>}{view.changes.length ? <div className="operator-table-scroll"><table><thead><tr><th>변경 항목</th><th>이전</th><th>현재</th></tr></thead><tbody>{view.changes.map(row => <tr key={row.label}><th>{row.label}</th><td>{row.before}</td><td>{row.after}</td></tr>)}</tbody></table></div> : <p>{view.known ? '확인 가능한 항목에서 변경 없음' : '비교 기준 없음'}</p>}{view.unknown.length > 0 && <InlineDisclosure><summary>비교 근거가 부족한 항목 {view.unknown.length}</summary>{view.unknown.map(row => <p key={row}>{row}</p>)}</InlineDisclosure>}<small>종목·목표 비중·위험 설정의 확인된 변경만 표시합니다. 배포 교체나 실행 승인은 하지 않습니다.</small></>}{open && scope && <DeploymentBudgetReview key={scope} deploymentId={scope} />}</InlineDisclosure>;
 }
 export function OrderInvestigation({ snapshot, order }) {
   const view = orderInvestigation(snapshot, order);

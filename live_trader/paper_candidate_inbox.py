@@ -211,6 +211,12 @@ def _deployment(root: Path, registry: dict, strategy: dict, portfolio: dict | No
     if not matches:
         return {"deploymentId": "", "revision": 0, "mode": "UNREGISTERED", "lifecycle": "", "definitionHash": ""}
     entry = matches[0]
+    verify_deployment_definition(root, entry)
+    return {key: entry.get(key) for key in ("deploymentId", "revision", "mode", "lifecycle", "definitionHash")}
+
+
+def verify_deployment_definition(root: Path, entry: dict[str, Any]) -> None:
+    """Check a registry entry against the bounded immutable definition read."""
     deployment_id = str(entry.get("deploymentId") or "")
     definition = _read(root / "deployments" / "definitions" / f"{safe_file_token(deployment_id, 'deployment')}.json", root)
     digest = stable_sha256({key: value for key, value in definition.items() if key != "definitionHash"})
@@ -221,7 +227,6 @@ def _deployment(root: Path, registry: dict, strategy: dict, portfolio: dict | No
             raise CandidateBlocked("Deployment registry 범위가 불변 정의와 다릅니다.")
     if type(entry.get("revision")) is not int or entry["revision"] < 1:
         raise CandidateBlocked("Deployment revision을 확인할 수 없습니다.")
-    return {key: entry.get(key) for key in ("deploymentId", "revision", "mode", "lifecycle", "definitionHash")}
 
 
 def _candidate(root, evidence, registry, catalogs):
