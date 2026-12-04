@@ -22,7 +22,8 @@ def _server_path_constants(tree):
              "_FUNCTIONAL_BOOTSTRAP_PATH", "_PORTFOLIO_CAPITAL_PATHS"}
     assignments = [node for node in tree.body if isinstance(node, ast.Assign)
                    and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)]
-    namespace = {}
+    budget_review = importlib.import_module(base.PACKAGE + ".deployment_budget_review")
+    namespace = {"DEPLOYMENT_BUDGET_REVIEW_PATH": budget_review.PATH}
     exec(compile(ast.Module(body=assignments, type_ignores=[]), "<server-paths>", "exec"), namespace)
     return namespace
 
