@@ -19,6 +19,22 @@ from live_trader.order_management import OrderIntent
 
 
 class AccountRiskBudgetTest(unittest.TestCase):
+    def test_switching_account_preserves_each_day_baseline_without_carrying_old_balance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "risk-budget.json"
+            start = datetime(2026, 7, 30, 9, 0).astimezone()
+            row = {"broker_id": "binance", "currency": "USDT", "broker_cash": 100}
+            first_scope, second_scope = {"binance": "first"}, {"binance": "second"}
+            update_account_risk_budget(path, [row], now=start, account_scopes=first_scope)
+            self.assertEqual({}, load_account_risk_budget(path, account_scopes=second_scope)["budgets"])
+            second = update_account_risk_budget(path, [{**row, "broker_cash": 70}], now=start,
+                                                account_scopes=second_scope)["budgets"]["binance:USDT"]
+            self.assertEqual((70, 70), (second["starting_equity"], second["available_cash"]))
+            first = update_account_risk_budget(path, [{**row, "broker_cash": 90}], now=start,
+                                               account_scopes=first_scope)["budgets"]["binance:USDT"]
+            self.assertEqual((100, 90), (first["starting_equity"], first["available_cash"]))
+            self.assertNotIn("account_scope", first)
+
     def test_budget_is_restart_safe_and_computes_drawdown(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "risk-budget.json"

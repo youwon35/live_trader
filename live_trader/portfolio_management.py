@@ -8,6 +8,7 @@ import os
 from threading import Lock
 
 from trading_runtime.order_coordination import CoordinationError
+from trading_runtime.portfolio_account_ledger import binance_spot_wallet, publish_account_ledger
 from trading_runtime.portfolio_manager_feed import publish_portfolio_manager_report
 from trading_runtime.portfolio_observation import (
     binance_credential_hash,
@@ -90,6 +91,10 @@ def _current_binding(binding, credential_id, origin):
         return False
 
 
+def _unverified_wallet(broker, wallet, currency, reason):
+    return {"broker": broker, "wallet": wallet, "currency": currency, "reason": reason}
+
+
 class PortfolioManagementReads:
     def __init__(self, coordinator=None):
         self.coordinator = coordinator
@@ -121,6 +126,35 @@ class PortfolioManagementReads:
         reconciliation, protection = self._kis_report_sections()
         publish_portfolio_manager_report("live_trader", account=account, reconciliation=reconciliation,
                                          protection=protection)
+
+    def _publish_account_ledger(self):
+        configured = {profile["brokerId"] for profile in saved_account_profiles()}
+        wallets = []
+        if "binance" in configured:
+            binding = self._binding
+            if _current_binding(binding, os.getenv("BINANCE_API_KEY", ""), os.getenv("BINANCE_BASE_URL", "")):
+                wallets.append(binance_spot_wallet(binding))
+            else:
+                wallets.append(_unverified_wallet("BINANCE", "SPOT", "USDT", "NOT_OBSERVED"))
+            futures_origin = os.getenv("BINANCE_FUTURES_BASE_URL", "").strip().rstrip("/")
+            if futures_origin in {"", "https://fapi.binance.com"}:
+                wallets.append(_unverified_wallet("BINANCE", "USDM_FUTURES", "USDT", "IDENTITY_UNVERIFIED"))
+        for broker, wallet, currencies in (("kis", "CASH", ("KRW", "USD")),
+                                          ("toss", "CASH", ("KRW", "USD")), ("upbit", "SPOT", ("KRW",))):
+            if broker in configured:
+                wallets.extend(_unverified_wallet(broker.upper(), wallet, currency, "IDENTITY_UNVERIFIED") for currency in currencies)
+        publish_account_ledger("live_trader", wallets=wallets, inventory_complete=False)
+
+    def invalidate_accounts(self, brokers):
+        with self._lock:
+            if "binance" in brokers:
+                self._sequence += 1
+                self._binding = None
+                self._binance_view = {}
+            if "kis" in brokers:
+                self._kis_reconciliation = None
+            self._publish_manager_report()
+            self._publish_account_ledger()
 
     def publish_kis_reconciliation(self, scope, observed_at, summary):
         profile_id = scope.get("accountProfileId")
@@ -160,6 +194,7 @@ class PortfolioManagementReads:
                             if binding is not None else {})
                     self._binding = binding
                     self._binance_view = view
+                    self._publish_account_ledger()
                     if publish_manager_report and (binding is not None or previous is not None):
                         self._publish_manager_report()
 

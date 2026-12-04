@@ -121,6 +121,7 @@ from .contracts import (
 from .direct_strategy import normalized_ready as direct_execution_ready, manifest_members as direct_manifest_members, validate_manifest as validate_direct_manifest
 from .audit_store import SQLiteAuditEventStore
 from .operational_governance import OperationalGovernanceStore, stable_sha256 as governance_sha256
+from .account_profiles import account_observation_scopes
 from .account_risk import (
     broker_account_risk,
     load_account_risk_budget,
@@ -1105,6 +1106,7 @@ DOCTOR_DIAGNOSTICS_LOCK = threading.RLock()
 OPERATOR_CHECKLIST_LOCK = threading.RLock()
 RISK_SETTINGS_LOCK = threading.RLock()
 ACCOUNT_RISK_BUDGET_LOCK = threading.RLock()
+ACCOUNT_OBSERVATION_LOCK = threading.RLock()
 
 
 def _upbit_functional_blocked(reason: str) -> dict[str, Any]:
@@ -5872,7 +5874,8 @@ STATE: dict[str, Any] = {
     "manual_new_entries_blocked": False,
     "operator_confirmed": False,
     "risk_settings": load_risk_setting_values(),
-    "account_risk": load_account_risk_budget(ACCOUNT_RISK_BUDGET_PATH),
+    "account_risk": load_account_risk_budget(ACCOUNT_RISK_BUDGET_PATH, account_scopes=account_observation_scopes()),
+    "account_configuration_revision": time.time_ns() // 1_000_000,
     "checklist": load_operator_checklist_values(),
     "retry_policy": dict(DEFAULT_RETRY_POLICY),
     "automation": {
@@ -11693,6 +11696,7 @@ def short_live_status_snapshot():
 
 
 def snapshot() -> dict[str, Any]:
+    account_configuration_revision = STATE["account_configuration_revision"]
     brokers = [broker.to_dict() for broker in broker_readiness()]
     portfolios = portfolio_rows()
     strategies = strategy_rows(portfolios)
@@ -11758,6 +11762,7 @@ def snapshot() -> dict[str, Any]:
     effective_kill_switch = bool(STATE["kill_switch"]) or emergency.get("active") is True
     payload = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "account_configuration_revision": account_configuration_revision,
         "execution_availability": ordinary_execution_availability(continuous_runtime),
         "short_live_test_status": short_live_status_snapshot(),
         "mode": STATE["mode"],
@@ -13649,6 +13654,34 @@ def set_flag(
     }
 
 
+def _invalidate_account_observations(brokers: set[str], scopes: dict[str, str]) -> None:
+    """Clear operational observations for identities which just changed."""
+    STATE["account_configuration_revision"] += 1
+    STATE["operator_confirmed"] = False
+    STATE["new_entries_blocked"] = True
+    cache = STATE["broker_reconciliation"]
+    for name in ("accounts", "positions", "errors"):
+        cache[name] = [row for row in cache.get(name, ()) if row.get("broker_id") not in brokers]
+    for name in ("successful_account_brokers", "successful_position_brokers"):
+        cache[name] = [broker for broker in cache.get(name, ()) if broker not in brokers]
+    for name in ("position_observations", "account_observations", "account_review_scopes"):
+        for broker in brokers:
+            cache.get(name, {}).pop(broker, None)
+    for name, fields in (("execution_events", ("broker_observations", "read_coverage")),
+                         ("program_ledger", ("broker_observations",))):
+        for field in fields:
+            for broker in brokers:
+                STATE[name].get(field, {}).pop(broker, None)
+    for broker in brokers:
+        broker_poll_control()["brokers"].pop(broker, None)
+    if "kis" in brokers:
+        STATE["broker_order_truth"].pop("kis", None)
+    STATE["reconciliation_last_run"] = None
+    with ACCOUNT_RISK_BUDGET_LOCK:
+        STATE["account_risk"] = load_account_risk_budget(ACCOUNT_RISK_BUDGET_PATH, account_scopes=scopes)
+    PORTFOLIO_MANAGEMENT_READS.invalidate_accounts(brokers)
+
+
 @_serialized_safety_mutation
 @_serialized_upbit_order_authority
 @_serialized_binance_order_authority
@@ -13736,7 +13769,13 @@ def save_environment_settings(
                 "changed_keys": [], "settings": env_settings.env_settings_snapshot(), "snapshot": snapshot()}
     if real_orders_forced_disabled:
         disarm_real_orders_for_process_start()
-    settings = env_settings.save_env_settings(submitted)
+    with ACCOUNT_OBSERVATION_LOCK:
+        prior_scopes = account_observation_scopes()
+        settings = env_settings.save_env_settings(submitted)
+        current_scopes = account_observation_scopes()
+        switched_brokers = {broker for broker, scope in current_scopes.items() if scope != prior_scopes[broker]}
+        if switched_brokers:
+            _invalidate_account_observations(switched_brokers, current_scopes)
     after = {
         str(item.get("key") or ""): item
         for item in settings.get("fields", [])
@@ -13778,6 +13817,7 @@ def save_environment_settings(
         "reason": "environment settings saved",
         "settings": settings,
         "changed_keys": changed_keys,
+        "account_configuration_changed": bool(switched_brokers),
         "real_orders_forced_disabled": real_orders_forced_disabled,
         "forced_disable_reason": (
             "broker-identity-or-endpoint-changed"
@@ -14692,8 +14732,10 @@ def fetch_broker_snapshots(
 
 def refresh_broker_reconciliation(*, publish_manager_report: bool = True) -> dict[str, Any]:
     from .reconciliation_review import configured_review_scopes
-    review_scopes = configured_review_scopes(os.environ)
-    router = LiveBrokerRouter()
+    with ACCOUNT_OBSERVATION_LOCK:
+        account_revision = STATE["account_configuration_revision"]
+        review_scopes = configured_review_scopes(os.environ)
+        router = LiveBrokerRouter()
     broker_ids = ("kis", "binance", "binance-futures", "upbit") + (("toss",) if all(os.getenv(key, "").strip() for key in ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET", "TOSS_ACCOUNT_SEQ")) else ())
     data: dict[str, Any] = {
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -14726,9 +14768,12 @@ def refresh_broker_reconciliation(*, publish_manager_report: bool = True) -> dic
             data["position_observations"][broker_id] = {
                 "observedAt": data["fetched_at"],
             }
-    STATE["broker_reconciliation"] = data
-    refresh_account_risk_budget(data["accounts"])
-    return data
+    with ACCOUNT_OBSERVATION_LOCK:
+        if account_revision != STATE["account_configuration_revision"]:
+            return STATE["broker_reconciliation"]
+        STATE["broker_reconciliation"] = data
+        refresh_account_risk_budget(data["accounts"])
+        return data
 
 
 def refresh_account_risk_budget(
@@ -14741,6 +14786,7 @@ def refresh_account_risk_budget(
             budget = update_account_risk_budget(
                 ACCOUNT_RISK_BUDGET_PATH,
                 accounts,
+                account_scopes=account_observation_scopes(),
             )
     except OSError as exc:
         previous = (
@@ -16296,9 +16342,10 @@ def _poll_execution_events_unlocked(
     )
     force = len(broker_ids) == 1 if force_snapshot is None else bool(force_snapshot)
     from live_trader.reconciliation_review import configured_review_scopes
-    from os import environ as review_environment
-    review_scopes = configured_review_scopes(review_environment)
-    router = LiveBrokerRouter()
+    with ACCOUNT_OBSERVATION_LOCK:
+        account_revision = STATE["account_configuration_revision"]
+        review_scopes = configured_review_scopes(os.environ)
+        router = LiveBrokerRouter()
     events: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     snapshot_accounts: list[dict[str, Any]] = []
@@ -16356,6 +16403,8 @@ def _poll_execution_events_unlocked(
         [item for item in broker_ids if item in attempted_snapshot_brokers],
         publish_manager_report=not display_only,
     )
+    if account_revision != STATE["account_configuration_revision"]:
+        return _account_switch_interrupted_poll(include_snapshot)
     for selected_broker in broker_ids:
         if selected_broker not in attempted_snapshot_brokers:
             continue
@@ -16501,50 +16550,52 @@ def _poll_execution_events_unlocked(
         "cash_count": len(changed_accounts),
         "position_count": len(changed_positions),
     }
-    merge_broker_reconciliation_cache(
-        snapshot_accounts,
-        snapshot_positions,
-        successful_snapshot_brokers,
-        errors,
-        successful_account_brokers=successful_account_snapshot_brokers,
-        successful_position_brokers=successful_position_snapshot_brokers,
-        account_review_scopes=review_scopes,
-    )
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    # Record exact-broker success only after real event-ledger processing above.
-    # These volatile read observations never seed or approve a program baseline.
-    observed_at = datetime.now(timezone.utc).isoformat()
-    event_observations = completed_broker_poll_observations(
-        STATE.get("broker_reconciliation", {}), completed_event_snapshot_brokers,
-        STATE.get("execution_events", {}).get("broker_observations", {}), errors,
-        observed_at=observed_at, execution_reads=execution_read_coverage,
-    )
-    ledger_observations = completed_broker_poll_observations(
-        STATE.get("broker_reconciliation", {}), completed_event_snapshot_brokers,
-        STATE.get("program_ledger", {}).get("broker_observations", {}), errors,
-        observed_at=observed_at, execution_reads=execution_read_coverage,
-    )
-    for error in errors:
-        failed_broker = str(error.get("broker_id") or "")
-        execution_read_coverage[failed_broker] = {"status": "error", "coverage": "UNVERIFIED", "source": "", "detail": "주문·체결 읽기를 확인하지 못했습니다."}
-    STATE["execution_events"] = {
-        "last_poll": now,
-        "broker_observations": event_observations,
-        "read_coverage": execution_read_coverage,
-        "errors": errors,
-        "event_count": len(events),
-        "recorded_count": recorded,
-        "local_order_update_count": local_order_updates,
-        "synced_cash_count": 0,
-        "synced_position_count": 0,
-        "observed_cash_count": int(observed["cash_count"]),
-        "observed_position_count": int(observed["position_count"]),
-        "snapshot_changed_brokers": sorted(changed_snapshot_brokers),
-        "snapshot_skipped_brokers": sorted(skipped_snapshot_brokers),
-        "kis_order_truth": kis_order_truth_snapshot(),
-    }
-    STATE["program_ledger"]["last_event_sync"] = now
-    STATE["program_ledger"]["broker_observations"] = ledger_observations
+    with ACCOUNT_OBSERVATION_LOCK:
+        if account_revision != STATE["account_configuration_revision"]:
+            return _account_switch_interrupted_poll(include_snapshot)
+        merge_broker_reconciliation_cache(
+            snapshot_accounts,
+            snapshot_positions,
+            successful_snapshot_brokers,
+            errors,
+            successful_account_brokers=successful_account_snapshot_brokers,
+            successful_position_brokers=successful_position_snapshot_brokers,
+            account_review_scopes=review_scopes,
+        )
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Exact-broker read observations never seed or approve a program baseline.
+        observed_at = datetime.now(timezone.utc).isoformat()
+        event_observations = completed_broker_poll_observations(
+            STATE.get("broker_reconciliation", {}), completed_event_snapshot_brokers,
+            STATE.get("execution_events", {}).get("broker_observations", {}), errors,
+            observed_at=observed_at, execution_reads=execution_read_coverage,
+        )
+        ledger_observations = completed_broker_poll_observations(
+            STATE.get("broker_reconciliation", {}), completed_event_snapshot_brokers,
+            STATE.get("program_ledger", {}).get("broker_observations", {}), errors,
+            observed_at=observed_at, execution_reads=execution_read_coverage,
+        )
+        for error in errors:
+            failed_broker = str(error.get("broker_id") or "")
+            execution_read_coverage[failed_broker] = {"status": "error", "coverage": "UNVERIFIED", "source": "", "detail": "주문·체결 읽기를 확인하지 못했습니다."}
+        STATE["execution_events"] = {
+            "last_poll": now,
+            "broker_observations": event_observations,
+            "read_coverage": execution_read_coverage,
+            "errors": errors,
+            "event_count": len(events),
+            "recorded_count": recorded,
+            "local_order_update_count": local_order_updates,
+            "synced_cash_count": 0,
+            "synced_position_count": 0,
+            "observed_cash_count": int(observed["cash_count"]),
+            "observed_position_count": int(observed["position_count"]),
+            "snapshot_changed_brokers": sorted(changed_snapshot_brokers),
+            "snapshot_skipped_brokers": sorted(skipped_snapshot_brokers),
+            "kis_order_truth": kis_order_truth_snapshot(),
+        }
+        STATE["program_ledger"]["last_event_sync"] = now
+        STATE["program_ledger"]["broker_observations"] = ledger_observations
     telegram_fill_count = notify_new_live_fills(events, existing_event_ids)
     new_event_count = len(new_events)
     audit_signature = hashlib.sha256(
@@ -16594,6 +16645,11 @@ def _poll_execution_events_unlocked(
         "kis_order_truth": kis_order_truth_snapshot(),
         **({"snapshot": snapshot()} if include_snapshot else {}),
     }
+
+
+def _account_switch_interrupted_poll(include_snapshot: bool) -> dict[str, Any]:
+    return {"ok": False, "reason": "계좌 연결이 바뀌었습니다. 현재 계좌를 다시 조회하세요.",
+            **({"snapshot": snapshot()} if include_snapshot else {})}
 
 
 def _poll_includes_kis(

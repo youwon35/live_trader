@@ -1735,7 +1735,11 @@ export function shortLiveHeaderState(snapshot = {}) {
 function App() {
   const startup = useStartupProgress();
   const [preferencesAttempt, setPreferencesAttempt] = useState(0);
-  const [snapshot, setSnapshot] = useState(fallbackSnapshot);
+  const [currentSnapshot, setSnapshot] = useState(fallbackSnapshot);
+  const [accountSwitchPending, setAccountSwitchPending] = useState(false);
+  const snapshot = accountSwitchPending ? {
+    ...disconnectedSnapshot(currentSnapshot.emergency_stop, currentSnapshot), api_connected: currentSnapshot.api_connected,
+  } : currentSnapshot;
   const [selectedNav, setSelectedNav] = useState(LIVE_STARTUP_ROUTE);
   const [loading, setLoading] = useState(false);
   const [snapshotRefreshing, setSnapshotRefreshing] = useState(false);
@@ -1767,6 +1771,7 @@ function App() {
   const startupAccountReadRef = useRef(null);
   if (!startupAccountReadRef.current) startupAccountReadRef.current = createStartupAccountRead();
   const snapshotSafetyEpochRef = useRef(0);
+  const accountSwitchInFlightRef = useRef(false);
   const emergencyActionInFlightRef = useRef("");
   const emergencyStopButtonRef = useRef(null);
   const safetyConfirmationReturnFocusRef = useRef(null);
@@ -1834,9 +1839,9 @@ function App() {
   }
 
   function refresh() {
-    if (emergencyActionInFlightRef.current) return Promise.resolve();
+    if (emergencyActionInFlightRef.current || accountSwitchInFlightRef.current) return Promise.resolve();
     return snapshotReadCoordinatorRef.current.runSnapshot(async () => {
-      if (emergencyActionInFlightRef.current) return;
+      if (emergencyActionInFlightRef.current || accountSwitchInFlightRef.current) return;
       const safetyEpoch = snapshotSafetyEpochRef.current;
       const responseToken = snapshotResponseGateRef.current.begin();
       setSnapshotRefreshing(true);
@@ -1869,6 +1874,7 @@ function App() {
   }
 
   function refreshBrokerAccounts() {
+    if (accountSwitchInFlightRef.current) return Promise.resolve({ ok: false, busy: true });
     if (accountRefreshRequestRef.current) return accountRefreshRequestRef.current;
     if (emergencyActionInFlightRef.current) return Promise.resolve({ ok: false, busy: true });
     const safetyEpoch = snapshotSafetyEpochRef.current;
@@ -1881,11 +1887,12 @@ function App() {
         if (safetyEpoch !== snapshotSafetyEpochRef.current || emergencyActionInFlightRef.current) return { ok: false, busy: true };
         setAccountRefreshState((current) => ({ ...current, waitingForSnapshot: false }));
         const result = await accountRefreshCoordinatorRef.current.run();
-        if (safetyEpoch !== snapshotSafetyEpochRef.current) return result;
+        if (safetyEpoch !== snapshotSafetyEpochRef.current
+          || (result?.snapshot && !snapshotResponseGateRef.current.accept(responseToken, result.snapshot))) return result;
         setAccountRefreshState((current) => accountRefreshResultState(current, result));
         const startupRead = startupAccountObservation(result);
         startup.finish("accounts", startupRead.ok, startupRead.detail, startupRead);
-        if (result?.snapshot && snapshotResponseGateRef.current.accept(responseToken, result.snapshot)) {
+        if (result?.snapshot) {
           setSnapshot({ ...result.snapshot, api_connected: true });
           setConnectionError("");
         }
@@ -2071,7 +2078,28 @@ function App() {
     }
   }
 
+  async function saveBrokerEnvironment(values, confirmed) {
+    const action = () => saveEnvSettings(values, confirmed);
+    if (accountSwitchInFlightRef.current) return { ok: false, reason: "계좌 연결 변경을 확인 중입니다." };
+    accountSwitchInFlightRef.current = true;
+    snapshotSafetyEpochRef.current += 1;
+    setAccountSwitchPending(true);
+    setAccountRefreshState(initialAccountRefreshState);
+    try {
+      const result = await runAction(action, { preserveSnapshotWithoutPayload: true });
+      if (result.account_configuration_changed) {
+        setKisPreparationViews({});
+        setMarketGapViews({});
+      }
+      return result;
+    } finally {
+      accountSwitchInFlightRef.current = false;
+      setAccountSwitchPending(false);
+    }
+  }
+
   async function runRuntimeStart(profileId, mode, selectionContext = deploymentContext, batchContext = null) {
+    if (accountSwitchInFlightRef.current) return { ok: false, reason: "계좌 연결 변경을 확인 중입니다." };
     const args = [profileId, mode, selectionContext.portfolioId, selectionContext.id, selectionContext.strategyId];
     const brokerId = String(selectionContext.brokerId || "").toLowerCase();
     if (profileId === "crypto" && mode === "MONITOR" && args.slice(2).every((value) => value === "") && !batchContext) {
@@ -2590,7 +2618,7 @@ function App() {
           onAccountRefresh={refreshBrokerAccounts}
           accountRefreshState={accountRefreshState}
           onReconciliationReview={(payload) => runAction(() => submitReconciliationReview(payload), { preserveSnapshotWithoutPayload: true })}
-          onEnvSettings={(values, confirmed) => runAction(() => saveEnvSettings(values, confirmed), { preserveSnapshotWithoutPayload: true })}
+          onEnvSettings={saveBrokerEnvironment}
           appearance={appearance}
           updateAppearance={updateAppearance}
           layoutMode={layoutMode}

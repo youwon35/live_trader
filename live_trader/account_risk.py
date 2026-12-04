@@ -43,7 +43,7 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
-def load_account_risk_budget(path: Path) -> dict[str, Any]:
+def load_account_risk_budget(path: Path, *, account_scopes: dict[str, str] | None = None) -> dict[str, Any]:
     payload = _read(path)
     budgets = (
         payload.get("budgets")
@@ -53,13 +53,18 @@ def load_account_risk_budget(path: Path) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "updated_at": str(payload.get("updated_at") or ""),
-        "budgets": {
-            str(key): dict(value)
-            for key, value in budgets.items()
-            if isinstance(value, dict)
-        },
+        "budgets": _visible_budgets(budgets, account_scopes),
         "error": "",
     }
+
+
+def _visible_budgets(budgets, account_scopes):
+    if account_scopes is None:
+        return {str(key): dict(value) for key, value in budgets.items() if isinstance(value, dict)}
+    return {_account_key(value): {name: number for name, number in value.items() if name != "account_scope"}
+            for value in budgets.values() if isinstance(value, dict)
+            and value.get("broker_id") in account_scopes
+            and value.get("account_scope") == account_scopes[value["broker_id"]]}
 
 
 def update_account_risk_budget(
@@ -67,6 +72,7 @@ def update_account_risk_budget(
     accounts: list[dict[str, Any]],
     *,
     now: datetime | None = None,
+    account_scopes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Persist a restart-safe equity baseline for each broker/currency.
 
@@ -88,14 +94,17 @@ def update_account_risk_budget(
         if not isinstance(row, dict):
             continue
         key = _account_key(row)
+        scope = account_scopes.get(str(row.get("broker_id") or "").strip().lower()) if account_scopes is not None else None
         equity = _number(
             row.get("broker_equity")
             if row.get("broker_equity") is not None
             else row.get("broker_cash")
         )
         available = _number(row.get("broker_cash"))
-        if not key or equity is None or equity < 0 or available is None:
+        if not key or equity is None or equity < 0 or available is None or (account_scopes is not None and not scope):
             continue
+        if scope:
+            key = f"{key}:{scope}"
         previous = budgets.get(key) if isinstance(budgets.get(key), dict) else {}
         starting_equity = _number(previous.get("starting_equity"))
         same_day = (
@@ -118,6 +127,7 @@ def update_account_risk_budget(
         budgets[key] = {
             "broker_id": str(row.get("broker_id") or "").strip().lower(),
             "currency": str(row.get("currency") or "").strip().upper(),
+            **({"account_scope": scope} if scope else {}),
             "day": day,
             "starting_equity": starting_equity,
             "current_equity": equity,
@@ -139,7 +149,7 @@ def update_account_risk_budget(
         "budgets": budgets,
     }
     _write(path, document)
-    return {**document, "error": ""}
+    return {**document, "budgets": _visible_budgets(budgets, account_scopes), "error": ""}
 
 
 def broker_account_risk(

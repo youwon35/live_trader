@@ -4,15 +4,20 @@ export function createSnapshotResponseGate() {
   let issued = 0;
   let accepted = 0;
   let observedAt = null;
+  let accountRevision = null;
   return {
     begin() { return ++issued; },
     accept(token, snapshot) {
+      const revision = snapshot?.account_configuration_revision;
+      if (accountRevision !== null && (!Number.isSafeInteger(revision) || revision < accountRevision)) return false;
       const stamp = Date.parse(snapshot?.generated_at || "");
       const hasStamp = Number.isFinite(stamp);
-      if (observedAt !== null && hasStamp && stamp < observedAt) return false;
-      if (token < accepted && !(hasStamp && observedAt !== null && stamp > observedAt)) return false;
+      const accountChanged = accountRevision !== null && revision > accountRevision;
+      if (!accountChanged && observedAt !== null && hasStamp && stamp < observedAt) return false;
+      if (token < accepted && !accountChanged && !(hasStamp && observedAt !== null && stamp > observedAt)) return false;
       accepted = Math.max(accepted, token);
       if (hasStamp) observedAt = stamp;
+      if (Number.isSafeInteger(revision)) accountRevision = revision;
       return true;
     },
     acceptFailure(token) {

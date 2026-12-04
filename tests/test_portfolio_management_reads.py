@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -14,7 +15,7 @@ from trading_runtime.capital_grants import CapitalGrantLedger, VerifiedCapitalLi
 from trading_runtime.order_coordination import OrderCoordinator
 from trading_runtime.portfolio_observation import binance_credential_hash
 
-from live_trader import brokers, live_adapters, state
+from live_trader import brokers, env_settings, live_adapters, state
 from live_trader.account_profiles import saved_account_profiles
 from live_trader.portfolio_management import PortfolioManagementReads
 
@@ -128,6 +129,54 @@ class PortfolioManagementReadsTests(unittest.TestCase):
         self.assertEqual(raw, self.report.read_text(encoding="utf-8"))
         self.fixture.refresh()
         self.assertEqual({"status": "UNAVAILABLE"}, json.loads(self.report.read_text(encoding="utf-8"))["account"])
+
+    def test_account_ledger_invalidates_signed_spot_and_discards_old_account_read(self):
+        self.fixture.account = {"uid": TEST_UID, "accountType": "SPOT", "balances": [
+            {"asset": "USDT", "free": "40", "locked": "2"},
+        ]}
+        state.refresh_broker_reconciliation(publish_manager_report=False)
+        ledger = self.report.with_name("live_trader-account-ledger.json")
+        first = json.loads(ledger.read_text(encoding="utf-8"))["wallets"][0]
+        self.assertEqual(("40", "42"), (first["availableCash"], first["nav"]))
+        self.assertNotIn(TEST_KEY, ledger.read_text(encoding="utf-8"))
+        self.assertNotIn(str(TEST_UID), ledger.read_text(encoding="utf-8"))
+
+        account = {"broker_id": "binance", "currency": "USDT", "broker_cash": 40}
+        revision = state.STATE["account_configuration_revision"]
+        state.STATE["broker_reconciliation"]["account_observations"]["binance"] = {"observedAt": "stale-original"}
+        snapshot_at_save = []
+
+        def save(values):
+            os.environ.update(values)
+            return settings_snapshot()
+
+        def settings_snapshot():
+            return {"fields": [{"key": "BINANCE_API_KEY", "configured": True}]}
+
+        def finish_old_read(*args, **kwargs):
+            snapshot_at_save.append(state.save_environment_settings({"BINANCE_API_KEY": "synthetic-new-key"}))
+            return {"binance": {"accounts": [account], "positions": []}}
+
+        keys = ("broker_reconciliation", "execution_events", "program_ledger", "broker_snapshot_poll", "broker_order_truth")
+        with patch.dict(state.STATE, {key: deepcopy(state.STATE[key]) for key in keys}), \
+             patch.object(env_settings, "save_env_settings", side_effect=save), \
+             patch.object(env_settings, "env_settings_snapshot", side_effect=settings_snapshot), \
+             patch.object(state, "_binance_functional_durable_authority_open", return_value=False), \
+             patch.object(state, "_upbit_functional_durable_authority_open", return_value=False), \
+             patch.object(state, "real_orders_enabled", return_value=False), \
+             patch.object(state, "snapshot", side_effect=lambda: {"account_configuration_revision": state.STATE["account_configuration_revision"]}), \
+             patch.object(state, "append_audit"), \
+             patch.object(state, "fetch_broker_snapshots", side_effect=finish_old_read):
+            result = state.refresh_broker_reconciliation()
+            self.assertNotIn("binance", result["successful_account_brokers"])
+            self.assertNotIn("binance", result["account_observations"])
+            self.assertNotIn(account, result["accounts"])
+        self.assertTrue(snapshot_at_save[0]["account_configuration_changed"])
+        self.assertGreater(snapshot_at_save[0]["snapshot"]["account_configuration_revision"], revision)
+        second = json.loads(ledger.read_text(encoding="utf-8"))["wallets"][0]
+        self.assertEqual("NOT_OBSERVED", second["reason"])
+        self.assertNotIn("accountKey", second)
+        self.assertNotIn("nav", second)
 
     def test_manager_feed_cache_error_does_not_break_verified_read(self):
         blocked = self.coordinator.path.parent / "blocked"

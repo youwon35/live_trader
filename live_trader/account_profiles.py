@@ -13,6 +13,22 @@ _SPECS = {
     "upbit": ("Upbit 현물", ("UPBIT_ACCESS_KEY", "UPBIT_SECRET_KEY"), "UPBIT_BASE_URL", "https://api.upbit.com", "KRW"),
 }
 
+# Private observation scopes. Both USD-M and Spot use the same Binance credential.
+_OBSERVATION_KEYS = {
+    "kis": (*_SPECS["kis"][1], "KIS_ENV", "KIS_BASE_URL"),
+    "toss": (*_SPECS["toss"][1], "TOSS_BASE_URL"),
+    "binance": (*_SPECS["binance"][1], "BINANCE_BASE_URL"),
+    "binance-futures": (*_SPECS["binance"][1], "BINANCE_BASE_URL", "BINANCE_FUTURES_BASE_URL"),
+    "upbit": (*_SPECS["upbit"][1], "UPBIT_BASE_URL"),
+}
+
+
+def account_observation_scopes(settings: Mapping[str, Any] | None = None) -> dict[str, str]:
+    settings = os.environ if settings is None else settings
+    return {broker: stable_sha256({"broker": broker, "settings": {
+        key: str(settings.get(key) or "").strip() for key in keys
+    }}) for broker, keys in _OBSERVATION_KEYS.items()}
+
 
 def direct_account_route_blocker(broker: str) -> str:
     if broker == "binance-futures":
