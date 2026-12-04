@@ -90,13 +90,16 @@ function inventoryUtcMicros(value) {
 
 function validAccountInventoryDiagnostics(diagnostic, result, inputDraft, readAccount) {
   const envelopeKeys = ["schemaVersion", "status", "inventory", "fullAccountReady", "financialReady", "orderAuthorityGranted"];
+  const hasUsAccountEcho = diagnostic && Object.hasOwn(diagnostic, "usAccountEcho");
+  if (hasUsAccountEcho) envelopeKeys.push("usAccountEcho");
   if (!readAccount || !exactFeeKeys(diagnostic, envelopeKeys)
     || diagnostic.schemaVersion !== "kis-account-inventory-preparation/v1"
     || ["fullAccountReady", "financialReady", "orderAuthorityGranted"].some((key) => diagnostic[key] !== false)) return false;
   const selected = result.source.instruments.filter((item) => item.instanceId === inputDraft.instanceId);
   if (selected.length !== 1 || !["kis-kr", "kis-us"].includes(selected[0].broker)) return false;
-  if (diagnostic.status === "UNAVAILABLE") return diagnostic.inventory === null;
+  if (diagnostic.status === "UNAVAILABLE") return diagnostic.inventory === null && !hasUsAccountEcho;
   if (diagnostic.status !== "OBSERVED_LIMITED_SCOPES") return false;
+  if (hasUsAccountEcho && !["MATCHED", "MISMATCH", "UNAVAILABLE"].includes(diagnostic.usAccountEcho)) return false;
   const inventory = diagnostic.inventory;
   const keys = ["schemaVersion", "status", "provider", "scopes", "startedAt", "completedAt", "assessedAt",
     "freshnessBoundarySeconds", "collectionMonotonicDurationSeconds", "freshnessExpiresAt", "freshnessStatus",
@@ -145,6 +148,8 @@ function validAccountInventoryDiagnostics(diagnostic, result, inputDraft, readAc
   // these formatted hashes are provenance labels, never proof of authority.
   return inventory.startedAt === inventory.scopes[0].startedAt
     && inventory.completedAt === inventory.scopes[3].completedAt
+    && (!hasUsAccountEcho || diagnostic.usAccountEcho === "UNAVAILABLE"
+      || (freshAtAssessment && inventory.scopes[2].paginationStatus === "COMPLETE" && inventory.scopes[2].rowCount > 0))
     && canonicalFeeJson(inventory.reasons) === canonicalFeeJson(reasons);
 }
 
@@ -672,6 +677,13 @@ export default function PaperCandidateEvidencePanel({ strategyId = "", onRegiste
             </div>}
             {preparationResult.observation?.accountInventoryDiagnostics && <div className="live-assistant-provisional-note" role="note" aria-label="계좌 조회 범위 기록">
               <strong>계좌 조회 범위 기록 · 전체 계좌 대조 미완료</strong>
+              {preparationResult.observation.accountInventoryDiagnostics.usAccountEcho && (
+                <p>미국 보유내역 응답의 계좌 확인 · {({
+                  MATCHED: "조회 계좌와 일치",
+                  MISMATCH: "조회 계좌와 불일치",
+                  UNAVAILABLE: "응답에서 미확인",
+                })[preparationResult.observation.accountInventoryDiagnostics.usAccountEcho]}</p>
+              )}
               {preparationResult.observation.accountInventoryDiagnostics.inventory ? <>
                 <p>수집 {preparationResult.observation.accountInventoryDiagnostics.inventory.startedAt} ~ {preparationResult.observation.accountInventoryDiagnostics.inventory.completedAt} · 평가 {preparationResult.observation.accountInventoryDiagnostics.inventory.assessedAt}</p>
                 <p>{preparationResult.observation.accountInventoryDiagnostics.inventory.freshnessStatus === "STALE_OR_CLOCK_INVALID"

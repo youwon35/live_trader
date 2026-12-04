@@ -380,11 +380,14 @@ class ReadOnlyBrokerReader:
 
     def observe_kis_account_inventory_preparation(self):
         """Explicit bounded KR/US inventory records, never whole-account authority."""
-        from .kis_account_inventory_observation import KisAccountInventoryReader, safe_inventory_summary
+        from .kis_account_inventory_observation import (
+            KisAccountInventoryReader, safe_inventory_summary, us_holdings_account_echo,
+        )
         from .kis_account_verification import inventory_preparation
         try:
             capture = KisAccountInventoryReader(self).observe(max_pages=2)
-            return inventory_preparation(safe_inventory_summary(capture))
+            summary = safe_inventory_summary(capture)
+            return inventory_preparation(summary, us_account_echo=us_holdings_account_echo(capture, summary, self.settings))
         except (ValueError, OSError, RuntimeError, TypeError, KeyError, ArithmeticError):
             return inventory_preparation()
 

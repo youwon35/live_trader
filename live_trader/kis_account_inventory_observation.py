@@ -376,6 +376,23 @@ def safe_inventory_summary(capture, *, now=None):
     return {**body, 'contentHash': _hash(body)}
 
 
+def us_holdings_account_echo(capture, summary, settings):
+    from trading_runtime.portfolio_observation import kis_us_holdings_account_echo
+
+    if summary['freshnessStatus'] != 'WITHIN_LOCAL_15_SECOND_BOUNDARY':
+        return 'UNAVAILABLE'
+    index = next(index for index, scope in enumerate(summary['scopes']) if scope['scopeId'] == 'US_POSITIONS')
+    if summary['scopes'][index]['paginationStatus'] != 'COMPLETE':
+        return 'UNAVAILABLE'
+    settings_hash, account, profile = _binding(settings)
+    if (settings_hash != capture['readerSettingsHash'] or profile != capture['accountBinding']
+            or _hash(account) != capture['accountQueryHash']):
+        return 'UNAVAILABLE'
+    rows = (row for page in capture['scopes'][index]['pages'] for row in page['body']['output1'])
+    return kis_us_holdings_account_echo(rows, account_number=account['CANO'],
+                                        account_product=account['ACNT_PRDT_CD'])
+
+
 def validate_inventory_summary(summary):
     """Strict public shape/derivations only; a JSON hash is never attestation."""
     if type(summary) is not dict or type(summary.get('scopes')) is not list or len(summary['scopes']) != 4:

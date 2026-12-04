@@ -668,6 +668,31 @@ test("stale inventory and old assessment freshness remain records requiring a re
   } finally { allowPreparation = false; globalThis.window = previous; }
 });
 
+test("KIS holdings echo displays a bounded account comparison and rejects a claimed match on partial data", async () => {
+  const previous = globalThis.window;
+  try {
+    globalThis.window = preparationWindow([]); allowPreparation = true;
+    for (const [status, expected] of [["MATCHED", /조회 계좌와 일치/], ["MISMATCH", /조회 계좌와 불일치/],
+      ["UNAVAILABLE", /응답에서 미확인/]]) {
+      const { view, source } = await kisProvisionalView();
+      const diagnostic = { ...inventoryDiagnostics(), usAccountEcho: status };
+      Object.assign(diagnostic.inventory.scopes[2], { rowCount: 1, distinctIdentityCount: 1 });
+      const html = await renderInventoryReply(view, source, diagnostic);
+      assert.match(html, /미국 보유내역 응답의 계좌 확인/);
+      assert.match(html, expected);
+      assert.match(html, /전체 계좌 준비 완료 아님/);
+    }
+    const { view, source } = await kisProvisionalView();
+    const diagnostic = inventoryDiagnostics();
+    diagnostic.usAccountEcho = "MATCHED";
+    Object.assign(diagnostic.inventory.scopes[2], { rowCount: 1, distinctIdentityCount: 1, paginationStatus: "PARTIAL" });
+    diagnostic.inventory.reasons.push("KIS_INVENTORY_US_POSITIONS_PAGINATION_PARTIAL");
+    const html = await renderInventoryReply(view, source, diagnostic);
+    assert.match(html, /계좌 조회 범위 기록의 형식과 권한 제한을 확인하지 못했습니다/);
+    assert.doesNotMatch(html, /조회 계좌와 일치/);
+  } finally { allowPreparation = false; globalThis.window = previous; }
+});
+
 test("inventory freshness derivations preserve the fifteen-second microsecond boundary", async () => {
   const previous = globalThis.window;
   try {

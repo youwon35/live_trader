@@ -61,6 +61,7 @@ class AccountVerificationIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.transport.request.call_count, 4)
                 diagnostic = result['observation']['accountInventoryDiagnostics']
                 self.assertEqual(diagnostic['status'], 'OBSERVED_LIMITED_SCOPES')
+                self.assertEqual(diagnostic['usAccountEcho'], 'UNAVAILABLE')
                 self.assertEqual(len(diagnostic['inventory']['scopes']), 4)
                 self.assertEqual(len(diagnostic['inventory']['uncoveredScopes']), 7)
                 self.assertFalse(diagnostic['fullAccountReady'])
@@ -72,6 +73,41 @@ class AccountVerificationIntegrationTests(unittest.TestCase):
                 for value in ('SYNTHETIC_KEY', 'SYNTHETIC_SECRET', 'SYNTHETIC_TOKEN',
                               'PRIVATE_REMOTE_MESSAGE', '987654.3210', '12345678', 'PRIVATE_KR_NAME'):
                     self.assertNotIn(value, public)
+
+    def test_us_holdings_account_echo_is_public_status_only_and_never_expands_authority(self):
+        original_request = self.transport.request.side_effect
+        for first, second, header, expected in (
+            ('12345678', '12345678', 'D', 'MATCHED'),
+            ('12345678', '87654321', 'D', 'MISMATCH'),
+            ('12345678', '****5678', 'D', 'UNAVAILABLE'),
+            ('12345678', '12345678', '', 'UNAVAILABLE'),
+            (None, None, 'D', 'UNAVAILABLE'),
+        ):
+            with self.subTest(status=expected, header=header):
+                def request(provider, method, path, **kwargs):
+                    body, headers = original_request(provider, method, path, **kwargs)
+                    if path.endswith('/overseas-stock/v1/trading/inquire-balance'):
+                        self.assertEqual(kwargs['query']['CANO'], '12345678')
+                        self.assertEqual(kwargs['query']['ACNT_PRDT_CD'], '01')
+                        self.assertEqual(kwargs['headers']['tr_id'], 'TTTS3012R')
+                        headers['tr_cont'] = header
+                        for row, cano in zip(body['output1'], (first, second)):
+                            row.update({'cano': cano, 'acnt_prdt_cd': '01'})
+                        if first is None:
+                            body['output1'] = []
+                    return body, headers
+                self.transport.request.side_effect = request
+                self.transport.reset_mock()
+                result = self.preview()
+                self.assertEqual(self.transport.request.call_count, 4)
+                diagnostic = result['observation']['accountInventoryDiagnostics']
+                self.assertEqual(diagnostic['usAccountEcho'], expected)
+                self.assertFalse(diagnostic['fullAccountReady'])
+                self.assertFalse(diagnostic['financialReady'])
+                self.assertFalse(diagnostic['orderAuthorityGranted'])
+                self.assertFalse(result['executable'])
+                self.assertNotIn('12345678', json.dumps(diagnostic))
+                self.assertNotIn('87654321', json.dumps(diagnostic))
 
     def test_read_account_false_never_calls_inventory_or_any_other_account_reader(self):
         self.request['readAccount'] = False
