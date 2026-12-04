@@ -4,6 +4,7 @@ import { verifyAppearancePolish, verifySelectedCards } from './surface_polish_pr
 import assert from 'node:assert/strict';
 import { probeRestoredUi, inspectRestoredTabs } from './font_restore_probe.mjs';
 const fontReview=process.env.FONT_RESTORE_REVIEW==='1';
+const budgetReviewOnly=process.env.LIVE_BUDGET_REVIEW_ONLY==='1';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -14,7 +15,7 @@ import { EMPTY_FUNCTIONAL_TEST_WORKSPACE } from '../src/functionalTestModel.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
-const output = resolve(root, 'output/playwright/operator-insights');
+const output = resolve(root, budgetReviewOnly ? 'output/playwright/deployment-budget-review' : 'output/playwright/operator-insights');
 const appSource = await readFile(resolve(root, 'src/App.jsx'), 'utf8');
 const fallbackLiteral = appSource.match(/const fallbackSnapshot = (\{[\s\S]*?\n\});\s*const PANEL_SIZE_STORAGE_KEY/);
 assert.ok(fallbackLiteral, 'the fail-closed fixture base must be an explicit static literal');
@@ -135,14 +136,19 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
  await page.getByText(/제안 12\.75% \(-7\.75%p\)/).waitFor();await capture('deployment-budget-review');
  await proposalInput.fill(JSON.stringify({...budgetProposal,deploymentRevision:6}));await page.getByRole('button',{name:'제안 비교',exact:true}).click();
  await page.getByText(/배포 리비전이나 고정 정의가 바뀌었습니다/).waitFor();assert.equal(await page.getByText(/제안 12\.75%/).count(),0);
+ if(budgetReviewOnly){assert.equal(report.errors.length,0);await context.close();continue;}
  await nav('실거래 운용');await page.getByText('중지 방법별 영향 비교',{exact:true}).click();assert.ok((await page.getByText('새 주문이 없는 이유 · 005930',{exact:true}).locator('..').textContent()).includes('조회 중인 배포는 실행 중이 아닙니다'));await capture('runtime');
  await page.getByRole('tab',{name:'한도·안전장치',exact:true}).click();await page.getByRole('button',{name:/리스크 정책·재시도·선물 계산/}).click();
  const input=page.locator('.risk-settings-panel input');await input.fill('400000');await page.getByLabel('금액 한도 미리보기').getByText(/현재 사용 200,000원 · 보유 기준 잔여 200,000원/).waitFor();await input.fill('300000');await capture('capital');
- await nav('계좌·잔고');await page.getByText('종목·체결·수수료 대조 근거',{exact:true}).click();await page.getByText('거래소 2주, 원장 1주',{exact:true}).waitFor();await page.getByText(/통화 미기록 · 기준 미기록 · 확정 비용 미확인/).waitFor();await capture('reconciliation');
+ await nav('계좌·잔고');const accountDetails=page.locator('.account-observation-disclosure');
+ if(!await accountDetails.getByText('종목·체결·수수료 대조 근거',{exact:true}).isVisible()) await accountDetails.getByText('계좌 조회·대조 상세',{exact:true}).click();
+ await accountDetails.getByText('종목·체결·수수료 대조 근거',{exact:true}).click();await page.getByText('거래소 2주, 원장 1주',{exact:true}).waitFor();await page.getByText(/통화 미기록 · 기준 미기록 · 확정 비용 미확인/).waitFor();await capture('reconciliation');
  await nav('주문·체결');await page.getByText('주문 조사 내역 · 마지막 대조',{exact:true}).waitFor();await page.getByText('첫 번째 조회에서 주문 상태 미확정',{exact:false}).first().waitFor();assert.equal(await page.getByRole('button',{name:'상태 대조 후 재시도',exact:true}).isDisabled(),true);await capture('order');
  await nav('작업 기록');const editor=page.getByLabel('실행 기록 메모 입력');await editor.waitFor();await editor.fill('확인 후 다음 대조에서 재확인');await page.getByRole('button',{name:'메모 저장',exact:true}).click();await page.getByText('메모 저장됨',{exact:true}).waitFor();await capture('note');await page.reload();await page.getByLabel('실행 기록 메모 입력').waitFor();await page.waitForFunction(()=>document.querySelector('[aria-label="실행 기록 메모 입력"]')?.value==='확인 후 다음 대조에서 재확인');
  assert.equal(report.errors.length,0);await context.close();
 }
-assert.equal(report.external.length,0);report.ok=true;
+assert.equal(report.external.length,0);
+if(budgetReviewOnly){assert.deepEqual(report.writes,[]);assert.deepEqual(report.budgetReads,Array.from({length:4},()=>['SCOPE_ONLY','BOUND_REVIEW_ONLY','REJECTED']).flat());}
+report.ok=true;
 }finally{await writeFile(resolve(output,'report.json'),JSON.stringify(report,null,2));await browser.close();await new Promise(done=>server.close(done));}
 console.log(JSON.stringify(report));
