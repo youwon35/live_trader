@@ -1,5 +1,6 @@
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -165,6 +166,30 @@ class LiveEquityCashReservationTests(unittest.TestCase):
                 self.assertTrue(second.place("005930", price="19", identifier="second-fit")["ok"])
                 self.assertEqual(1, len(first.sent))
                 self.assertEqual(1, len(second.sent))
+
+    def test_kis_soxs_sector_limit_blocks_then_allows_exact_safe_order(self):
+        from trading_runtime.kis_sector_risk import (KisSectorExposureLine, KisSectorObservation,
+            configure_kis_semiconductor_limit, record_kis_sector_observation)
+
+        self.now = datetime(2026, 12, 5, tzinfo=UTC).timestamp()
+        fixture = make_live_fixture(self.coordinator, "kis")
+        fixture.router._cash_proof_reader = lambda wire: exact_synthetic_cash_evidence(wire, observed_at=self.now)
+        identity = credential_account_identity(broker="kis", account_number="12345678", account_product="01")
+        configure_kis_semiconductor_limit(self.coordinator, account_identity=identity, gross_limit_usd="76",
+                                          expected_revision=0)
+        holdings = (KisSectorExposureLine("1" * 64, 18 * 10**8), KisSectorExposureLine("2" * 64, -8 * 10**8))
+        pending = (KisSectorExposureLine("3" * 64, 7 * 10**8),)
+        record_kis_sector_observation(self.coordinator,
+            KisSectorObservation(identity, self.now, "USD", 8, holdings, pending, True, True, "4" * 64))
+        wire = {"asset": "US_STOCK", "currency": "USD", "exchange": "AMEX"}
+        with patch("live_trader.instrument_order_preflight.kis_submission_check", return_value=lambda: None):
+            # $33 observed gross + 3 × ($14 limit + $1 fees) = $78, over the $76 cap.
+            with self.assertRaisesRegex(brokers.PortfolioRiskOrderNotSent, "PORTFOLIO_SECTOR_GROSS_LIMIT_EXCEEDED"):
+                fixture.place("SOXS", price="14", identifier="sector-over", **wire)
+            self.assertEqual([], fixture.sent)
+            self.assertTrue(fixture.place("SOXS", price="13", identifier="sector-fit", **wire)["ok"])
+        self.assertEqual("SOXS", fixture.sent[0]["PDNO"])
+        self.assertEqual(1, len(fixture.sent))
 
     def test_toss_official_buying_power_does_not_authorize_buy(self):
         fixture = make_live_fixture(self.coordinator, "toss")

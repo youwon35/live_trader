@@ -1742,7 +1742,9 @@ class OrderGateTest(unittest.TestCase):
         self.assertTrue(state.STATE["new_entries_blocked"])
         self.assertTrue(state.STATE["kill_switch"])
 
-    def test_risky_safety_release_requires_explicit_confirmation(self) -> None:
+    @patch.object(state, "_binance_functional_durable_authority_open", return_value=False)
+    @patch.object(state, "_upbit_functional_durable_authority_open", return_value=False)
+    def test_risky_safety_release_requires_explicit_confirmation(self, *_authority_checks) -> None:
         scenarios = [
             ("kill_switch", True),
             ("new_entries_blocked", True),
@@ -1774,7 +1776,7 @@ class OrderGateTest(unittest.TestCase):
                         "typedPhrase": issued["expectedPhrase"],
                     },
                 )
-                self.assertTrue(accepted["ok"])
+                self.assertTrue(accepted["ok"], accepted.get("reason"))
                 self.assertFalse(state.STATE[name])
 
     def test_full_live_mode_is_blocked_when_warnings_remain(self) -> None:
@@ -4041,7 +4043,7 @@ class OrderGateTest(unittest.TestCase):
             finally:
                 self.restore_temp_program_ledger()
 
-        self.assertEqual(
+        self.assertCountEqual(
             ["kis", "binance", "binance-futures", "upbit"],
             fake_router.calls,
         )

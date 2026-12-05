@@ -1,9 +1,11 @@
-"""Read-only review of a central plan's proposal for one saved Live deployment."""
+"""Validate a central plan proposal against one saved Live deployment."""
 
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 import re
 
+from trading_runtime import DeploymentStore
 from trading_runtime.artifact_governance import stable_sha256
 
 from .direct_strategy import SCHEMA as DIRECT_BINDING_SCHEMA
@@ -52,7 +54,7 @@ def _matching_entries(deployment_id, roots):
     return matches
 
 
-def _published_scope(deployment_id, roots):
+def _published_scope(deployment_id, roots, *, with_entry=False):
     matches = _matching_entries(deployment_id, roots)
     if len(matches) != 1:
         raise ReviewBlocked("LIVE_DEPLOYMENT_NOT_UNIQUE")
@@ -96,8 +98,10 @@ def _published_scope(deployment_id, roots):
     # blocked by the existing read-only reader; this route never recovers it.
     if _matching_entries(deployment_id, roots) != matches:
         raise ReviewBlocked("LIVE_DEPLOYMENT_CHANGED_DURING_REVIEW")
-    return {"deploymentId": deployment_id, "deploymentRevision": entry["revision"],
-            "definitionHash": entry["definitionHash"], "capitalBasis": BASIS, "observedPercent": format(percent.normalize(), "f")}
+    scope = {"deploymentId": deployment_id, "deploymentRevision": entry["revision"],
+             "definitionHash": entry["definitionHash"], "capitalBasis": BASIS, "observedPercent": format(percent.normalize(), "f"),
+             "grantTransferSupported": entry.get("route") == "binance"}
+    return (scope, entry) if with_entry else scope
 
 
 def _review(proposal, scope, now):
@@ -144,3 +148,27 @@ def deployment_budget_review(payload, *, roots=None, now=None):
         return {**result, "ok": False, "status": "REJECTED", "reasonCode": str(exc)}
     except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
         return {**result, "ok": False, "status": "REJECTED", "reasonCode": "LIVE_DEPLOYMENT_EVIDENCE_UNAVAILABLE"}
+
+
+@contextmanager
+def current_binance_capital_proposal(proposal, *, account_binding_id):
+    """Hold the deployment revision during a native shared grant operation."""
+    from trading_runtime.capital_review import DeploymentCapitalProposal
+
+    if not isinstance(proposal, dict) or not _match(proposal.get("deploymentId"), _ID):
+        raise ReviewBlocked("PROPOSAL_EXACT_FIELDS_REQUIRED")
+    deployment_id = proposal["deploymentId"]
+    roots = configured_artifact_roots()
+    _published_scope(deployment_id, roots)
+    with ExitStack() as locks:
+        for root in sorted(root for root in roots if (root / "deployments").is_dir()):
+            locks.enter_context(DeploymentStore(root).locked())
+        scope, entry = _published_scope(deployment_id, roots, with_entry=True)
+        if entry.get("route") != "binance" or entry.get("accountId") != account_binding_id:
+            raise ReviewBlocked("CAPITAL_PROPOSAL_SCOPE_INVALID")
+        review = _review(proposal, scope, datetime.now(timezone.utc))
+        yield DeploymentCapitalProposal(
+            deployment_id=deployment_id, plan_id=review["planId"], decision_id=review["decisionId"],
+            proposal_hash=review["proposalHash"], expires_at=datetime.fromisoformat(review["expiresAt"]).timestamp(),
+            observed_percent=Decimal(scope["observedPercent"]), target_percent=Decimal(review["targetPercent"]),
+        )

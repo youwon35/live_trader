@@ -5,12 +5,16 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from live_trader.account_profiles import saved_account_profiles
 from live_trader import state
 from live_trader.deployment_budget_review import BASIS, PATH, SCHEMA, deployment_budget_review
 from live_trader.direct_strategy import SCHEMA as DIRECT_BINDING_SCHEMA
 from live_trader.server import LiveTraderHandler
 from trading_runtime import DeploymentStore, seal_strategy_artifact
 from trading_runtime.artifact_governance import stable_sha256
+from trading_runtime.capital_review import BinanceSpotCapitalReview, binance_spot_open_orders_proof
+from trading_runtime.order_coordination import OrderCoordinator
+from trading_runtime.portfolio_observation import approve_binance_spot_capital, binance_spot_binding
 
 
 class DeploymentBudgetReviewTests(TestCase):
@@ -150,6 +154,86 @@ class DeploymentBudgetReviewTests(TestCase):
             result = post.send_json.call_args.args[0]
             self.assertEqual(result["status"], "BOUND_REVIEW_ONLY")
             self.assert_non_mutating(result)
+
+    def test_native_binance_proposal_requires_explicit_confirmation_and_replays_once(self):
+        root = self.root / "binance"
+        settings = {"BINANCE_API_KEY": "fixture-key", "BINANCE_API_SECRET": "fixture-secret", "BINANCE_BASE_URL": ""}
+        account = saved_account_profiles(settings)[0]["accountBindingId"]
+        source = seal_strategy_artifact({"id": "sealed-spot", "strategy_id": "sealed-spot"})
+        store = DeploymentStore(root)
+        store.create_definition(deployment_id=self.deployment_id, strategy_artifact=source, portfolio_artifact=None,
+            account_id=account, environment="LIVE", symbol="BTCUSDT", route="binance", permissions={
+                "liveReviewBindingHash": "a" * 64, "liveCapitalPolicy": {"basis": BASIS, "percent": 20.5},
+            })
+        self.entry = store.transition(self.deployment_id, lifecycle="before-live-small", mode="MONITOR", actor="fixture",
+                                      reason="native offline approval")
+        self.now = datetime.now(timezone.utc)
+        proposal = self.proposal(targetPercent="15")
+        coordinator = OrderCoordinator(root / "shared.sqlite3", clock=lambda: self.now.timestamp())
+        service = BinanceSpotCapitalReview(coordinator, app_id="live_trader")
+
+        def observation():
+            return binance_spot_binding({"uid": 12345678, "accountType": "SPOT",
+                "balances": [{"asset": "USDT", "free": "100", "locked": "0"}]},
+                credential_id=settings["BINANCE_API_KEY"], binding_slot="live-trader:binance-spot",
+                observed_at=self.now, live=True)
+
+        def open_orders(*_):
+            return binance_spot_open_orders_proof([], credential_id=settings["BINANCE_API_KEY"],
+                                                   observed_at=self.now, live=True)
+
+        target = approve_binance_spot_capital(observation(), coordinator, owner_id="live-runtime:proposal-a",
+                    mandate_id=f"live-deployment:{self.deployment_id}", approved_quote="20.5")["grantId"]
+        companion = approve_binance_spot_capital(observation(), coordinator, owner_id="live-runtime:proposal-b",
+                    mandate_id="live-deployment:companion", approved_quote="20")["grantId"]
+        recall = service.preview(observation(), event="RECALL", targets=[{"grantId": companion, "activeQuote": "10"}],
+                                 open_orders=open_orders())
+        self.now += timedelta(seconds=1)
+        service.apply(observation(), review_id=recall["reviewId"], open_orders=open_orders())
+        self.now += timedelta(seconds=1)
+
+        def post(action, payload, authorize=True):
+            handler = object.__new__(LiveTraderHandler)
+            handler.path = "/api/portfolio-capital/" + action
+            handler._authorize_functional_http = Mock(return_value=authorize)
+            handler.send_json = Mock()
+            handler.read_json = Mock(return_value=payload)
+            handler.do_POST()
+            if not authorize:
+                handler.read_json.assert_not_called()
+                return None
+            return handler.send_json.call_args.args[0]
+
+        prefix = "live_trader.portfolio_capital."
+        preview_body = {"proposal": proposal, "companionGrantId": companion}
+        with (patch("live_trader.deployment_budget_review.configured_artifact_roots", return_value=[root]),
+              patch(prefix + "runtime_settings", return_value=settings),
+              patch(prefix + "OrderCoordinator", return_value=coordinator),
+              patch(prefix + "read_binance_spot_capital_account", side_effect=lambda **_: ({}, observation())),
+              patch(prefix + "_read_binance_spot_open_orders", side_effect=open_orders),
+              patch(prefix + "binance_functional_authority_open_fail_closed", return_value=False),
+              patch(prefix + "_PENDING_CAPITAL_REVIEW", None)):
+            post("proposal-preview", preview_body, authorize=False)
+            review = post("proposal-preview", preview_body)
+            self.assertTrue(review["ok"], review)
+            self.assertEqual("TRANSFER", review["event"])
+            self.assertFalse(review["orderAuthorityGranted"])
+            self.assertEqual("20.50000000", {row["grantId"]: row["activeQuote"] for row in
+                                                service.list_grants(observation())["grants"]}[target])
+            self.now += timedelta(seconds=1)
+            wrong = post("apply", {"reviewId": review["reviewId"]})
+            self.assertEqual("CAPITAL_PROPOSAL_SCOPE_INVALID", wrong["reasonCode"])
+            applied = post("proposal-apply", {"reviewId": review["reviewId"], "proposal": proposal})
+            self.assertTrue(applied["applied"], applied)
+            self.assertFalse(applied["orderAuthorityGranted"])
+            self.assertTrue(post("proposal-preview", preview_body)["applied"])
+            current = {row["grantId"]: row["activeQuote"] for row in service.list_grants(observation())["grants"]}
+            self.assertEqual({target: "15.00000000", companion: "15.50000000"}, current)
+            self.assertEqual([], coordinator.list_owned(owner_id="live-runtime:proposal-a")["intents"])
+            store.transition(self.deployment_id, lifecycle="live-small", mode="MONITOR", actor="fixture",
+                             reason="new revision", expected_revision=self.entry["revision"])
+            stale = post("proposal-apply", {"reviewId": review["reviewId"], "proposal": proposal})
+            self.assertEqual("LIVE_DEPLOYMENT_CHANGED", stale["reasonCode"])
 
 
 class DeploymentComparisonTests(TestCase):

@@ -4,7 +4,8 @@ import { verifyAppearancePolish, verifySelectedCards } from './surface_polish_pr
 import assert from 'node:assert/strict';
 import { probeRestoredUi, inspectRestoredTabs } from './font_restore_probe.mjs';
 const fontReview=process.env.FONT_RESTORE_REVIEW==='1';
-const budgetReviewOnly=process.env.LIVE_BUDGET_REVIEW_ONLY==='1';
+const budgetTransfer=process.env.LIVE_BUDGET_TRANSFER==='1';
+const budgetReviewOnly=budgetTransfer || process.env.LIVE_BUDGET_REVIEW_ONLY==='1';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -15,7 +16,7 @@ import { EMPTY_FUNCTIONAL_TEST_WORKSPACE } from '../src/functionalTestModel.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
-const output = resolve(root, budgetReviewOnly ? 'output/playwright/deployment-budget-review' : 'output/playwright/operator-insights');
+const output = resolve(root, budgetTransfer ? 'output/playwright/deployment-budget-transfer' : budgetReviewOnly ? 'output/playwright/deployment-budget-review' : 'output/playwright/operator-insights');
 const appSource = await readFile(resolve(root, 'src/App.jsx'), 'utf8');
 const fallbackLiteral = appSource.match(/const fallbackSnapshot = (\{[\s\S]*?\n\});\s*const PANEL_SIZE_STORAGE_KEY/);
 assert.ok(fallbackLiteral, 'the fail-closed fixture base must be an explicit static literal');
@@ -75,11 +76,19 @@ const budgetPath = '/api/portfolio-manager/deployment-budget-review';
 const budgetScope = {deploymentId:'fixture-deployment',deploymentRevision:7,definitionHash:'e'.repeat(64),capitalBasis:'ACCOUNT_AVAILABLE_CASH',observedPercent:'20.5'};
 const budgetProposal = {...budgetScope,schemaVersion:'live-deployment-budget-proposal-v1',decisionId:'fixture-decision',planId:'fixture-plan',planVersion:3,targetPercent:'12.75',expiresAt:'2026-12-04T10:00:00Z'};
 const budgetResponse = {schemaVersion:'live-deployment-budget-review-v1',deploymentChanged:false,capitalChanged:false,orderAuthorityGranted:false,ordersSubmitted:0};
+const proposalHash='a'.repeat(64), companionGrantId='b'.repeat(64), destinationGrantId='c'.repeat(64), transferId='e'.repeat(32);
+const grants = [
+ {grantId:destinationGrantId,mandateId:'live-deployment:fixture-deployment',activeQuote:'20.5'},
+ {grantId:companionGrantId,mandateId:'live-deployment:fixture-companion',activeQuote:'10'},
+];
+const transferReceipt={ok:true,orderAuthorityGranted:false,reviewId:transferId,event:'TRANSFER',deploymentProposalHash:proposalHash,
+ quoteBasis:'100',expiresAt:budgetProposal.expiresAt,changes:grants.map((row,index)=>({...row,beforeQuote:row.activeQuote,afterQuote:index ? '17.75' : '12.75'}))};
 const server=createServer(async(req,res)=>{try{const url=new URL(req.url,'http://127.0.0.1');if(req.method!=='GET'||url.pathname.startsWith('/api/')){res.writeHead(403);res.end('offline-only');return;}const file=resolve(dist,url.pathname==='/'?'index.html':url.pathname.slice(1));if(!file.startsWith(dist+sep)){res.writeHead(403);res.end();return;}const bytes=await readFile(file);res.writeHead(200,{'Content-Type':{'.html':'text/html','.js':'application/javascript','.css':'text/css','.svg':'image/svg+xml'}[extname(file)]||'application/octet-stream'});res.end(bytes);}catch{res.writeHead(404);res.end();}});
 await new Promise(done=>server.listen(0,'127.0.0.1',done));const origin=`http://127.0.0.1:${server.address().port}`;
 await mkdir(output,{recursive:true});
-const browser=await chromium.launch({channel:'msedge',headless:true});
-const report={ok:false,brokerIO:0,external:[],writes:[],budgetReads:[],views:[],errors:[]};
+const chromePath = process.env.CHROME_PATH;
+const browser=await chromium.launch(chromePath ? {executablePath:chromePath,headless:true} : {channel:'msedge',headless:true});
+const report={ok:false,brokerIO:0,external:[],writes:[],budgetReads:[],transferRequests:[],views:[],errors:[]};
 try{
 for(const width of [1024,1920])for(const theme of ['light','dark']){
  const context=await browser.newContext({viewport:{width,height:1100},serviceWorkers:'block'});
@@ -96,12 +105,23 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
    assert.equal(req.method(),'POST');
    assert.equal(req.headers()['x-livetrader-csrf'],'fixture-csrf-'.repeat(4));
    const payload=req.postDataJSON();assert.equal(payload.deploymentId,budgetScope.deploymentId);
-   if (!payload.proposal) body={...budgetResponse,ok:true,status:'SCOPE_ONLY',scope:budgetScope};
+   const scope={...budgetScope,grantTransferSupported:budgetTransfer};
+   if (!payload.proposal) body={...budgetResponse,ok:true,status:'SCOPE_ONLY',scope};
    else if (payload.proposal.deploymentRevision===budgetScope.deploymentRevision) {
     assert.deepEqual(payload.proposal,budgetProposal);
-    body={...budgetResponse,ok:true,status:'BOUND_REVIEW_ONLY',scope:budgetScope,review:{planId:budgetProposal.planId,planVersion:3,targetPercent:'12.75',deltaPercentagePoints:'-7.75',expiresAt:budgetProposal.expiresAt}};
+    body={...budgetResponse,ok:true,status:'BOUND_REVIEW_ONLY',scope,review:{planId:budgetProposal.planId,planVersion:3,targetPercent:'12.75',deltaPercentagePoints:'-7.75',expiresAt:budgetProposal.expiresAt,proposalHash}};
    } else body={...budgetResponse,ok:false,status:'REJECTED',reasonCode:'LIVE_DEPLOYMENT_CHANGED'};
    report.budgetReads.push(body.status);
+  } else if(budgetTransfer&&url.pathname.startsWith('/api/portfolio-capital/')){
+   assert.equal(req.method(),'POST');assert.equal(req.headers()['x-livetrader-csrf'],'fixture-csrf-'.repeat(4));
+   const action=url.pathname.split('/').at(-1);report.transferRequests.push(action);
+   if(action==='list'){assert.deepEqual(req.postDataJSON(),{});body={ok:true,orderAuthorityGranted:false,grants};}
+   else if(action==='proposal-preview'){
+    assert.deepEqual(req.postDataJSON(),{proposal:budgetProposal,companionGrantId});body=transferReceipt;
+   } else{
+    assert.equal(action,'proposal-apply');assert.deepEqual(req.postDataJSON(),{proposal:budgetProposal,reviewId:transferId});
+    body={...transferReceipt,applied:true};
+   }
   } else if(req.method()!=='GET' && ['/api/execution-events','/api/reconcile'].includes(url.pathname)){ report.writes.push(url.pathname);body={ok:true,snapshot}; } else if(req.method()!=='GET'){
    report.writes.push(url.pathname);assert.equal(url.pathname,'/api/operator-note','only explicit local memo save may POST');
    const payload=req.postDataJSON();assert.equal(payload.record_key,reviewKey);assert.equal(payload.revision,note.revision);
@@ -135,6 +155,17 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
  const proposalInput=page.getByLabel('자본 배정 제안 JSON',{exact:true});
  await proposalInput.fill(JSON.stringify(budgetProposal));await page.getByRole('button',{name:'제안 비교',exact:true}).click();
  await page.getByText(/제안 12\.75% \(-7\.75%p\)/).waitFor();await capture('deployment-budget-review');
+ if(budgetTransfer){
+  const start=report.transferRequests.length;
+  await page.getByRole('button',{name:'같은 계좌의 공용 배정 조회',exact:true}).click();
+  await page.getByLabel('함께 조정할 Live 배포',{exact:true}).selectOption(companionGrantId);
+  await page.getByRole('button',{name:'자본 재배정 미리보기',exact:true}).click();
+  const approve=page.getByRole('button',{name:'표시된 두 운용 한도 재배정 확정',exact:true});
+  await approve.waitFor();await page.getByText('live-deployment:fixture-companion · 10 → 17.75 USDT',{exact:true}).waitFor();
+  assert.deepEqual(report.transferRequests.slice(start),['list','proposal-preview']);await capture('deployment-budget-transfer');
+  await approve.click();await page.getByText('공용 운용 한도 재배정 완료',{exact:true}).waitFor();
+  assert.deepEqual(report.transferRequests.slice(start),['list','proposal-preview','proposal-apply']);
+ }
  await proposalInput.fill(JSON.stringify({...budgetProposal,deploymentRevision:6}));await page.getByRole('button',{name:'제안 비교',exact:true}).click();
  await page.getByText(/배포 리비전이나 고정 정의가 바뀌었습니다/).waitFor();assert.equal(await page.getByText(/제안 12\.75%/).count(),0);
  assert.equal(report.writes.length,priorWrites,'budget review alone must not issue writes');

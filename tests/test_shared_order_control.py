@@ -1,6 +1,7 @@
 """Offline tests for the shared order stop and read-only restart reconciliation."""
 
 from email.message import Message
+from decimal import Decimal
 from pathlib import Path
 import tempfile
 import time
@@ -11,7 +12,11 @@ from unittest.mock import Mock, patch
 from live_trader.functional_http_session import APP_SESSION_COOKIE, CSRF_HEADER, FunctionalHttpSessionAuthority
 from live_trader.order_coordination import LiveOrderCoordination
 from live_trader.server import LiveTraderHandler
-from trading_runtime.order_coordination import CoordinationError, OrderCoordinator
+from live_trader.settled_cash_dispatch import CashBuyWire
+from trading_runtime.order_coordination import CoordinationError, OrderCoordinator, canonical_request_hash, credential_account_identity
+from trading_runtime.portfolio_observation import approve_binance_spot_capital
+from test_equity_cash_reservation import exact_synthetic_cash_evidence
+from test_portfolio_capital_approval import fixture_spot_capital_binding
 
 
 HALT = "/api/shared-order-halt"
@@ -39,12 +44,31 @@ class SharedOrderControlTests(unittest.TestCase):
         self.addCleanup(coordinator_factory.stop)
 
     def dispatch(self, send, *, route="binance", symbol="BTCUSDT"):
+        intent = {"broker_id": route, "symbol": symbol, "side": "BUY",
+                  "quantity": "1", "price": "10", "identifier": "exact-client-id"}
+        if route == "kis":
+            identity = credential_account_identity(broker="kis", account_number="12345678", account_product="01")
+            wire = CashBuyWire("kis", identity, "KRW", symbol, intent["identifier"], Decimal(1), Decimal(10),
+                               canonical_request_hash(intent))
+
+            def submit(before_send):
+                before_send()
+                return send()
+
+            return self.live.dispatch(owner_id=self.owner, route=route, submit=submit, intent=intent,
+                                      cash_wire=wire, cash_evidence=exact_synthetic_cash_evidence(wire),
+                                      cash_settings_check=lambda: None)
         return self.live.dispatch(
             owner_id=self.owner, route=route, submit=send,
-            intent={"broker_id": route, "symbol": symbol, "side": "BUY",
-                    "quantity": "1", "price": "10", "identifier": "exact-client-id"},
-            budget_evidence={"currency": "USDT" if route == "binance" else "KRW",
-                             "required": "10", "available": "20", "observedAt": time.time()},
+            intent=intent,
+            budget_evidence={"currency": "USDT", "required": "10", "available": "20", "observedAt": time.time(),
+                             "capitalBinding": fixture_spot_capital_binding("synthetic-key")},
+        )
+
+    def approve_binance_fixture(self):
+        return approve_binance_spot_capital(
+            fixture_spot_capital_binding("synthetic-key"), self.coordinator,
+            owner_id=self.owner, mandate_id="fixture:shared-order-control", approved_quote=Decimal(20),
         )
 
     def handler(self, path, body, *, authorize=True):
@@ -103,6 +127,7 @@ class SharedOrderControlTests(unittest.TestCase):
         self.assertEqual("live_trader", cleared["status"]["updatedBy"])
         self.assertFalse(cleared["status"]["halted"])
         sent.assert_not_called()
+        self.approve_binance_fixture()
         register = self.live.retirement_journal.register
 
         def stop_after_reservation(*args):
@@ -118,6 +143,7 @@ class SharedOrderControlTests(unittest.TestCase):
         self.assertTrue(intent["reconciled"])
 
     def test_restart_matches_the_existing_order_and_keeps_ownership(self):
+        self.approve_binance_fixture()
         send = Mock(side_effect=TimeoutError("synthetic"))
         with self.assertRaises(TimeoutError):
             self.dispatch(send)

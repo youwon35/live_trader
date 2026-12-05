@@ -87,16 +87,41 @@ const budgetReviewReasons = {
   PROPOSAL_PERCENT_INVALID: '현재 비율과 목표 비율을 0~100 사이의 숫자 문자열로 확인해 주세요.',
 };
 
+const capitalProposalReasons = {
+  CAPITAL_PROPOSAL_GRANTS_NOT_OWNED: '같은 계좌의 두 Live 배정을 확인할 수 없습니다.',
+  CAPITAL_PROPOSAL_BASELINE_CHANGED: '현재 공용 배정 또는 가용 현금이 제안의 기준과 다릅니다.',
+  CAPITAL_PROPOSAL_OPERATING_LIMIT_EXCEEDED: '한 배정의 기존 승인 한도를 넘거나 조정할 금액이 없습니다.',
+  CAPITAL_PROPOSAL_SCOPE_INVALID: '제안의 배포나 공용 계좌 범위가 일치하지 않습니다.',
+  CAPITAL_PROPOSAL_STALE_REVIEW: '기존 제안의 검토가 만료됐거나 기준 잔고가 바뀌었습니다.',
+  CAPITAL_PROPOSAL_REPLAY_CONFLICT: '같은 제안 ID에 다른 내용이나 배포가 연결되어 있습니다.',
+  CAPITAL_REVIEW_GRANT_HAD_ORDER_EXPOSURE: '회수할 배정에 주문 이력이 있어 소유 현금 대사가 필요합니다.',
+  CAPITAL_REVIEW_UNRECONCILED_ORDERS: '확정되지 않은 주문을 먼저 대사해 주세요.',
+  CAPITAL_REVIEW_FLAT_WALLET_REQUIRED: '현재 보유분이 없는 계좌에서만 이 재배정을 진행할 수 있습니다.',
+  CAPITAL_REVIEW_OPEN_ORDERS_UNVERIFIED: '브로커 미결 주문이 없는지 확인해야 합니다.',
+  CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED: '계좌 설정이나 검토가 바뀌었습니다. 다시 미리보기를 열어 주세요.',
+};
+
 function DeploymentBudgetReview({ deploymentId }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
   const [message, setMessage] = useState('');
+  const [companionGrants, setCompanionGrants] = useState(null);
+  const [companionGrantId, setCompanionGrantId] = useState('');
+  const [transfer, setTransfer] = useState(null);
   const inputId = useId();
+  const companionId = useId();
+
+  function clearTransfer() {
+    setCompanionGrants(null);
+    setCompanionGrantId('');
+    setTransfer(null);
+  }
 
   async function checkProposal(withProposal) {
     setResult(null);
     setMessage('');
+    clearTransfer();
     const body = { deploymentId };
     if (withProposal) {
       try { body.proposal = JSON.parse(text); }
@@ -115,11 +140,44 @@ function DeploymentBudgetReview({ deploymentId }) {
     finally { setBusy(false); }
   }
 
+  async function capitalAction(action, body, onSuccess) {
+    setMessage('');
+    setBusy(true);
+    try {
+      const response = await request(`/api/portfolio-capital/${action}`, { method: 'POST', body });
+      if (response.ok !== true || response.orderAuthorityGranted !== false) {
+        throw new Error(capitalProposalReasons[response.reasonCode] || budgetReviewReasons[response.reasonCode] || '공용 자본 원장의 이체 조건을 확인할 수 없습니다.');
+      }
+      onSuccess(response);
+    } catch (error) { setMessage(error.message); }
+    finally { setBusy(false); }
+  }
+
+  const loadGrants = () => capitalAction('list', {}, response => {
+    const mandate = `live-deployment:${deploymentId}`;
+    if (!Array.isArray(response.grants) || response.grants.filter(row => row.mandateId === mandate).length !== 1) {
+      throw new Error('선택한 배포에 연결된 공용 자본 배정이 없습니다.');
+    }
+    setCompanionGrants(response.grants.filter(row => row.mandateId !== mandate && !/^0(?:\.0+)?$/.test(row.activeQuote)));
+  });
+
+  function transferAction(apply) {
+    if (!apply) setTransfer(null);
+    const props = apply ? { reviewId: transfer.reviewId } : { companionGrantId };
+    return capitalAction(apply ? 'proposal-apply' : 'proposal-preview', { proposal: JSON.parse(text), ...props }, response => {
+      if (response.deploymentProposalHash !== result.review.proposalHash || response.event !== 'TRANSFER'
+          || !Array.isArray(response.changes) || response.changes.length !== 2 || (apply && response.applied !== true)) {
+        throw new Error('계획과 공용 자본 원장의 검토 응답을 연결할 수 없습니다.');
+      }
+      setTransfer(response);
+    });
+  }
+
   return <InlineDisclosure>
     <summary>중앙 계획의 자본 배정 제안 검토</summary>
     <label htmlFor={inputId}>자본 배정 제안 JSON</label>
     <textarea id={inputId} rows={4} value={text} maxLength={4096} disabled={busy}
-      onChange={event => { setText(event.target.value); setResult(null); setMessage(''); }} />
+      onChange={event => { setText(event.target.value); setResult(null); setMessage(''); clearTransfer(); }} />
     <div className="operator-note-actions">
       <button className="secondary-button" type="button" disabled={busy} onClick={() => checkProposal(false)}>배포 기준 조회</button>
       <button className="secondary-button" type="button" disabled={busy || !text.trim()} onClick={() => checkProposal(true)}>제안 비교</button>
@@ -130,7 +188,25 @@ function DeploymentBudgetReview({ deploymentId }) {
       <dl><div><dt>고정 정의 해시</dt><dd>{result.scope.definitionHash}</dd></div></dl>
       {result.review && <p>계획 {result.review.planId} · 버전 {result.review.planVersion} · 제안 {result.review.targetPercent}% ({result.review.deltaPercentagePoints}%p) · 유효기간 {stamp(result.review.expiresAt)}</p>}
     </div>}
-    <small>저장된 초기 가용 현금 배정 비율을 비교합니다. 조회 결과는 미적용 상태이며 실제 배정, 보유량 및 주문은 별도 절차에서 확인합니다.</small>
+    {result?.scope.grantTransferSupported && result.review && result.review.direction !== 'KEEP' && result.review.targetPercent !== '0' && <>
+      <button className="secondary-button" type="button" disabled={busy} onClick={loadGrants}>같은 계좌의 공용 배정 조회</button>
+      {companionGrants?.length === 0 && <p>같은 계좌에서 함께 조정할 Live 배정이 없습니다.</p>}
+      {companionGrants?.length > 0 && <>
+        <label htmlFor={companionId}>함께 조정할 Live 배포</label>
+        <select id={companionId} value={companionGrantId} disabled={busy || transfer?.applied} onChange={event => { setCompanionGrantId(event.target.value); setTransfer(null); }}>
+          <option value="">배포 선택</option>
+          {companionGrants.map(row => <option key={row.grantId} value={row.grantId}>{row.mandateId} · {row.activeQuote} USDT</option>)}
+        </select>
+        <button className="secondary-button" type="button" disabled={busy || !companionGrantId || transfer?.applied} onClick={() => transferAction(false)}>자본 재배정 미리보기</button>
+      </>}
+      {transfer && <div role="status">
+        <p>가용 현금 기준 {transfer.quoteBasis} USDT · 유효기간 {stamp(transfer.expiresAt)}</p>
+        <ul>{transfer.changes.map(row => <li key={row.grantId}>{row.mandateId} · {row.beforeQuote} → {row.afterQuote} USDT</li>)}</ul>
+        {transfer.applied ? <p>공용 운용 한도 재배정 완료</p> : <button className="secondary-button" type="button" disabled={busy} onClick={() => transferAction(true)}>표시된 두 운용 한도 재배정 확정</button>}
+      </div>}
+      <small>같은 Binance 현물 계좌에서 이미 승인된 Live 배정만 재조정합니다. 거래 이력이 있는 배정에서 회수하려면 별도 증빙이 필요합니다.</small>
+    </>}
+    <small>저장된 초기 가용 현금 배정 비율을 비교합니다. 구매 권한과 배포 정의는 유지됩니다.</small>
   </InlineDisclosure>;
 }
 

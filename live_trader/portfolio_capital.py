@@ -10,6 +10,7 @@ from trading_runtime.portfolio_observation import binance_credential_hash, portf
 
 from .account_profiles import saved_account_profiles
 from .binance_order_authority import binance_functional_authority_open_fail_closed, binance_route_authority_serialization
+from .deployment_budget_review import ReviewBlocked, current_binance_capital_proposal
 from .native_spot_quantity import decimal_value
 from .owned_deployment_capital import OwnedCapitalStore
 from .portfolio_management import BINANCE_SPOT_ORIGIN, binance_account_observation
@@ -89,6 +90,7 @@ def _read_binance_spot_open_orders(expected_credential_hash):
 
 _CAPITAL_REVIEW_FIELDS = {
     "list": set(), "preview": {"event", "targets"}, "apply": {"reviewId"},
+    "proposal-preview": {"proposal", "companionGrantId"}, "proposal-apply": {"proposal", "reviewId"},
 }
 _CAPITAL_EVENTS = {"INCREASE", "RECALL", "CLOSE", "TRANSFER"}
 # One in-process review, protected by the Binance route lock. Retain a
@@ -112,7 +114,11 @@ def live_capital_adjustment_request(action, payload):
                    or not all(isinstance(value, str) for value in row.values()) for row in payload["targets"])
         ):
             raise CoordinationError("CAPITAL_EXACT_REQUEST_REQUIRED")
-        if action == "apply" and (not isinstance(payload["reviewId"], str) or not re.fullmatch(r"[0-9a-f]{32}", payload["reviewId"])):
+        applying = action in {"apply", "proposal-apply"}
+        if applying and (not isinstance(payload["reviewId"], str) or not re.fullmatch(r"[0-9a-f]{32}", payload["reviewId"])):
+            raise CoordinationError("CAPITAL_EXACT_REQUEST_REQUIRED")
+        if action == "proposal-preview" and (not isinstance(payload["companionGrantId"], str)
+                                              or not re.fullmatch(r"[0-9a-f]{64}", payload["companionGrantId"])):
             raise CoordinationError("CAPITAL_EXACT_REQUEST_REQUIRED")
 
         with binance_route_authority_serialization():
@@ -124,18 +130,19 @@ def live_capital_adjustment_request(action, payload):
                 raise CoordinationError("CAPITAL_BINANCE_SPOT_READ_UNVERIFIED")
             credential_hash = binance_credential_hash(settings["BINANCE_API_KEY"])
             expected_review = (payload.get("reviewId"), config_revision, credential_hash)
-            if action == "apply" and _PENDING_CAPITAL_REVIEW != expected_review:
+            if applying and _PENDING_CAPITAL_REVIEW != expected_review:
                 raise CoordinationError("CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED")
 
         _, observation = read_binance_spot_capital_account(expected_credential_hash=credential_hash)
         open_orders = (_read_binance_spot_open_orders(credential_hash)
-                       if action == "apply" or (action == "preview" and payload["event"] != "INCREASE") else None)
+                       if applying or action == "proposal-preview"
+                       or (action == "preview" and payload["event"] != "INCREASE") else None)
 
         with binance_route_authority_serialization():
             if (observation.credential_hash != credential_hash or settings != runtime_settings()
                     or config_revision != state.STATE.get("config_revision")):
                 raise CoordinationError("CAPITAL_BINDING_CREDENTIAL_CHANGED")
-            if action == "apply" and _PENDING_CAPITAL_REVIEW != expected_review:
+            if applying and _PENDING_CAPITAL_REVIEW != expected_review:
                 raise CoordinationError("CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED")
             if action != "list" and binance_functional_authority_open_fail_closed():
                 raise CoordinationError("CAPITAL_BINANCE_FUNCTIONAL_AUTHORITY_OPEN")
@@ -145,11 +152,25 @@ def live_capital_adjustment_request(action, payload):
             elif action == "preview":
                 result = service.preview(observation, event=payload["event"], targets=payload["targets"], open_orders=open_orders)
                 _PENDING_CAPITAL_REVIEW = (result["reviewId"], config_revision, credential_hash)
+            elif action.startswith("proposal-"):
+                accounts = [row for row in saved_account_profiles(settings) if row["brokerId"] == "binance"]
+                if len(accounts) != 1:
+                    raise CoordinationError("CAPITAL_PROPOSAL_SCOPE_INVALID")
+                with current_binance_capital_proposal(payload["proposal"], account_binding_id=accounts[0]["accountBindingId"]) as proposal:
+                    if action == "proposal-preview":
+                        result = service.preview_deployment_transfer(observation, proposal=proposal,
+                            companion_grant_id=payload["companionGrantId"], open_orders=open_orders)
+                        _PENDING_CAPITAL_REVIEW = (result["reviewId"], config_revision, credential_hash)
+                    else:
+                        result = service.apply(observation, review_id=payload["reviewId"], open_orders=open_orders,
+                                               deployment_proposal_hash=proposal.proposal_hash)
             else:
                 result = service.apply(observation, review_id=payload["reviewId"], open_orders=open_orders)
         return {"ok": True, **result, "orderAuthorityGranted": False}
     except CoordinationError as exc:
         return {"ok": False, "reasonCode": exc.code, "orderAuthorityGranted": False}
+    except ReviewBlocked as exc:
+        return {"ok": False, "reasonCode": str(exc), "orderAuthorityGranted": False}
     except (OSError, RuntimeError, ValueError):
         return {"ok": False, "reasonCode": "CAPITAL_BINANCE_SPOT_REVIEW_UNAVAILABLE", "orderAuthorityGranted": False}
 

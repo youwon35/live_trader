@@ -88,7 +88,7 @@ _FUNCTIONAL_STATUS_PATHS = frozenset(
     }
 )
 _PORTFOLIO_CAPITAL_PATHS = frozenset(
-    f"/api/portfolio-capital/{action}" for action in ("list", "preview", "apply")
+    f"/api/portfolio-capital/{action}" for action in ("list", "preview", "apply", "proposal-preview", "proposal-apply")
 )
 _FUNCTIONAL_MUTATION_PATHS = frozenset(
     {
