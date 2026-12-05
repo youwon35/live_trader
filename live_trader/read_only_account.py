@@ -434,6 +434,34 @@ class ReadOnlyBrokerReader:
         return summarize_settlement_history(capture, expected_start_date=start_date,
             expected_end_date=end_date, max_pages=max_pages)
 
+    def read_kis_cash_buy_evidence(self, wire, *, access_token):
+        """Read only the selected order's account using its prepared token."""
+        from trading_runtime.kis_cash_reservation import KIS_CASH_READ_ROUTES, read_kis_cash_reservation_evidence
+        from trading_runtime.order_coordination import CoordinationError, credential_account_identity
+
+        self._credentials("kis")
+        number, product = split_kis_account(self.settings["KIS_ACCOUNT_NO"], self.settings["KIS_ACCOUNT_PRODUCT_CODE"])
+        account_identity = credential_account_identity(broker="kis", account_number=number, account_product=product)
+        if (wire.broker != "kis" or wire.account_identity != account_identity or not access_token
+                or self.settings.get("KIS_ENV", "").lower() not in {"", "real", "live"}):
+            raise CoordinationError("CASH_RESERVATION_ACCOUNT_PERMISSION_REQUIRED")
+
+        def get(path, tr_id, params, continuation):
+            if ((path, tr_id) not in KIS_CASH_READ_ROUTES or KIS_TR_IDS.get(path) != tr_id or continuation not in {"", "N"}
+                    or (params.get("CANO"), params.get("ACNT_PRDT_CD")) != (number, product)):
+                raise ReadBoundaryError("READ_ONLY_CASH_SCOPE_BLOCKED")
+            headers = {"authorization": f"Bearer {access_token}", "appkey": self.settings["KIS_APP_KEY"],
+                       "appsecret": self.settings["KIS_APP_SECRET"], "tr_id": tr_id, "custtype": "P"}
+            if continuation:
+                headers["tr_cont"] = continuation
+            self._pace_kis()
+            payload, response_headers = self._get("kis", path, query=params, headers=headers)
+            return payload, response_headers.get("tr_cont", "").strip().upper()
+
+        return read_kis_cash_reservation_evidence(account_number=number, account_product=product,
+            currency=wire.currency, symbol=wire.symbol, quantity=wire.quantity, limit_price=wire.limit_price,
+            request_hash=wire.request_hash, get=get, exchange=wire.exchange)
+
     def observe_kis_integrated_financial_preparation(self):
         """Explicit preparation: one account GET and existing local books, no writes."""
         from .kis_integrated_margin_observation import (

@@ -10,6 +10,11 @@ from trading_runtime.order_coordination import CoordinationError, canonical_requ
 
 _KIS_CASH_CHECK = ContextVar("live_kis_cash_check", default=None)
 _TOSS_CONFIGURATION = ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET", "TOSS_ACCOUNT_SEQ")
+OFFICIAL_CASH_PROOF = object()
+
+
+class CashEvidenceNotSent(CoordinationError):
+    """The provider could not prove this cash buy before any mutation."""
 
 
 def _positive(value):
@@ -32,21 +37,34 @@ class CashBuyWire:
     quantity: Decimal
     limit_price: Decimal
     request_hash: str
+    exchange: str | None = None
 
 
 def read_cash_buy_evidence(reader, wire):
     from trading_runtime.cash_reservations import CashReservationEvidence, cash_order_cost_units
 
     if not callable(reader):
-        raise CoordinationError("STOCK_CASH_EVIDENCE_REQUIRED")
-    evidence = reader(wire)
+        raise CashEvidenceNotSent("STOCK_CASH_EVIDENCE_REQUIRED")
+    try:
+        evidence = reader(wire)
+    except CoordinationError as exc:
+        raise CashEvidenceNotSent(exc.code) from exc
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, ArithmeticError):
+        raise CashEvidenceNotSent("STOCK_CASH_EVIDENCE_REQUIRED") from None
     if type(evidence) is not CashReservationEvidence:
-        raise CoordinationError("STOCK_CASH_EVIDENCE_REQUIRED")
+        raise CashEvidenceNotSent("STOCK_CASH_EVIDENCE_REQUIRED")
     if (evidence.account_identity != wire.account_identity or evidence.request_hash != wire.request_hash
             or evidence.currency != wire.currency or evidence.broker != wire.broker or evidence.unit_scale != 8
             or evidence.order_cost_units < cash_order_cost_units(wire.quantity, wire.limit_price, 0, unit_scale=8)):
-        raise CoordinationError("CASH_RESERVATION_WIRE_MISMATCH")
+        raise CashEvidenceNotSent("CASH_RESERVATION_WIRE_MISMATCH")
     return evidence
+
+
+def read_official_toss_cash_buy_evidence(wire, *, api, settings):
+    from trading_runtime.toss_cash_reservation import read_toss_cash_buy_evidence
+
+    return read_toss_cash_buy_evidence(api, account_identity=wire.account_identity,
+                                       account_seq=settings.get("TOSS_ACCOUNT_SEQ"), currency=wire.currency)
 
 
 def toss_account_identity(api, settings):
@@ -107,7 +125,7 @@ def kis_buy_wire(prepared, intent, settings):
         raise CoordinationError("CASH_RESERVATION_BOUNDED_WIRE_REQUIRED")
     return CashBuyWire("kis", identity, currency, body["PDNO"], client_id, _positive(body.get("ORD_QTY")),
         _positive(body.get("ORD_UNPR" if currency == "KRW" else "OVRS_ORD_UNPR")),
-        _kis_buy_hash(prepared.url, body, prepared.headers, client_id))
+        _kis_buy_hash(prepared.url, body, prepared.headers, client_id), body.get("OVRS_EXCG_CD"))
 
 
 @contextmanager

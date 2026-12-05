@@ -46,6 +46,7 @@ class LiveCashFixture:
         self.coordinator, self.broker, self.owner = coordinator, broker, owner
         self.sent = []
         self.canceled = []
+        self.reads = []
         self.account_number = "12345678901"
         self.settings = dict(_SETTINGS)
         self.observe = observe or self.default_snapshot
@@ -87,7 +88,11 @@ class LiveCashFixture:
         if method == "POST" and url.endswith("/oauth2/token"):
             return 200, {}, {"access_token": "fixture-token", "token_type": "bearer", "expires_in": 3600}
         if method == "GET" and url.endswith("/api/v1/accounts"):
+            self.reads.append(("accounts", None))
             return 200, {}, {"result": [{"accountSeq": 7, "accountType": "BROKERAGE", "accountNo": self.account_number}]}
+        if method == "GET" and url.endswith("/api/v1/buying-power?currency=KRW"):
+            self.reads.append(("buying-power", headers.get("X-Tossinvest-Account")))
+            return 200, {}, {"result": {"currency": "KRW", "cashBuyingPower": "1000000"}}
         if method == "POST" and url.endswith("/api/v1/orders"):
             body = json.loads(data)
             self.sent.append(body)
@@ -161,6 +166,69 @@ class LiveEquityCashReservationTests(unittest.TestCase):
                 self.assertEqual(1, len(first.sent))
                 self.assertEqual(1, len(second.sent))
 
+    def test_toss_official_buying_power_does_not_authorize_buy(self):
+        fixture = make_live_fixture(self.coordinator, "toss")
+        fixture.router = brokers.LiveBrokerRouter(order_coordinator=self.coordinator, coordination_owner_id=fixture.owner)
+        with self.assertRaisesRegex(brokers.OrderAuthorityNotSent, "STOCK_CASH_SETTLED_BALANCE_UNVERIFIED"):
+            fixture.place()
+        self.assertIn(("buying-power", "7"), fixture.reads)
+        self.assertEqual([], fixture.sent)
+        self.assertEqual([], self.coordinator.list_owned(owner_id=fixture.owner)["intents"])
+
+    def test_toss_official_reader_blocks_switched_account_before_buying_power(self):
+        fixture = make_live_fixture(self.coordinator, "toss")
+        fixture.router = brokers.LiveBrokerRouter(order_coordinator=self.coordinator, coordination_owner_id=fixture.owner)
+        transport = fixture.toss_transport
+
+        def changed_account(method, url, headers, data, timeout):
+            if method == "GET" and url.endswith("/api/v1/accounts") and fixture.reads:
+                fixture.account_number = "99999999999"
+            return transport(method, url, headers, data, timeout)
+
+        with (patch.object(fixture, "toss_transport", side_effect=changed_account),
+              self.assertRaisesRegex(brokers.OrderAuthorityNotSent, "STOCK_CASH_ACCOUNT_PERMISSION_UNVERIFIED")):
+            fixture.place()
+        self.assertEqual([("accounts", None), ("accounts", None)], fixture.reads)
+        self.assertEqual([], fixture.sent)
+        self.assertEqual([], self.coordinator.list_owned(owner_id=fixture.owner)["intents"])
+
+    def test_kis_official_reader_binds_account_and_fails_closed_on_partial_evidence(self):
+        fixture = make_live_fixture(self.coordinator, "kis")
+        fixture.router = brokers.LiveBrokerRouter(order_coordinator=self.coordinator, coordination_owner_id=fixture.owner)
+        capacity = {"rt_cd": "0", "output": {"ord_psbl_cash": "1000000", "nrcvb_buy_amt": "1000000"}}
+        balance = {"rt_cd": "0", "output2": [{"dnca_tot_amt": "1000000"}]}
+        for evidence, failure in (
+            ([(capacity, ""), (balance, "")], "STOCK_CASH_KIS_OFFICIAL_EVIDENCE_INCOMPLETE"),
+            ([({"rt_cd": "1"}, "")], "STOCK_CASH_KIS_ACCOUNT_PERMISSION_UNVERIFIED"),
+            ([(capacity, ""), (balance, "M")], "STOCK_CASH_KIS_SETTLEMENT_UNVERIFIED"),
+        ):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def request(provider, method, path, *, query, headers):
+                    self.assertEqual(("kis", "GET"), (provider, method))
+                    self.assertEqual(("12345678", "01"), (query["CANO"], query["ACNT_PRDT_CD"]))
+                    self.assertEqual("Bearer fixture-token", headers["authorization"])
+                    if not calls:
+                        self.assertTrue(path.endswith("/inquire-psbl-order"))
+                        self.assertEqual("TTTC8908R", headers["tr_id"])
+                        self.assertEqual(("000660", "59", "00", "N", "N"), tuple(query[key] for key in
+                            ("PDNO", "ORD_UNPR", "ORD_DVSN", "CMA_EVLU_AMT_ICLD_YN", "OVRS_ICLD_YN")))
+                    else:
+                        self.assertTrue(path.endswith("/inquire-balance"))
+                        self.assertEqual("TTTC8434R", headers["tr_id"])
+                    payload, continuation = evidence[len(calls)]
+                    calls.append(path)
+                    return payload, {"tr_cont": continuation}
+
+                with (patch("live_trader.read_only_account.ReadOnlyTransport.request", side_effect=request),
+                      patch("live_trader.read_only_account.ReadOnlyBrokerReader._pace_kis"),
+                      self.assertRaisesRegex(brokers.OrderAuthorityNotSent, failure)):
+                    fixture.place()
+                self.assertEqual(len(evidence), len(calls))
+                self.assertEqual([], fixture.sent)
+                self.assertEqual([], self.coordinator.list_owned(owner_id=fixture.owner)["intents"])
+
     def test_expiry_after_reserving_blocks_kis_physical_wire_and_preserves_hold(self):
         def expire():
             self.now += 40
@@ -187,11 +255,12 @@ class LiveEquityCashReservationTests(unittest.TestCase):
                 settings=settings, read_only=read_only))
         operation.owner = owner
         operation.prepared = {"identity": identity}
+        operation.api = fixture.toss_client()
         request = {"side": "BUY", "symbol": "000660", "clientOrderId": "native-fixture", "quantity": "1",
                    "price": "59", "orderType": "LIMIT", "timeInForce": "DAY"}
         profile = normalize_stock_session_profile(None, market="KR", provider="toss")
         spec = SimpleNamespace(strategy_instance_id="native-fixture-sleeve")
-        with self.assertRaisesRegex(CoordinationError, "STOCK_CASH_EVIDENCE_REQUIRED"):
+        with self.assertRaisesRegex(CoordinationError, "STOCK_CASH_SETTLED_BALANCE_UNVERIFIED"):
             operation._submit_signal(spec, request, "KRW", profile, fixture.settings)
         self.assertEqual([], fixture.sent)
         operation._cash_proof_reader = fixture.read_cash_proof
@@ -235,12 +304,12 @@ class LiveEquityCashReservationTests(unittest.TestCase):
         spec = SimpleNamespace(strategy_instance_id="owned-sleeve", symbol="000660", broker_id="toss", artifact={}, parameters={})
         operation.prepared = {"identity": identity, "config": {}, "sourceHash": "same-source", "baseline": {"000660": "0"},
                               "specs": [spec], "settingsHash": native.settings_fingerprint(fixture.settings)}
-        operation.api = SimpleNamespace(accounts=lambda: [{"accountSeq": "7", "accountType": "BROKERAGE",
-            "accountNo": fixture.account_number}], sellable_quantity=lambda _symbol: {"sellableQuantity": "1"},
-            orderbook=lambda _symbol: {})
-        observed_position = {"unresolvedOrders": 0, "positions": {"owned-sleeve": "2"}, "cash": {"KRW": "0"}}
-        quote = {"executionModel": native.EXECUTION_MODEL, "symbol": "000660", "currency": "KRW", "bid": "59"}
-        with (patch.object(operation, "_guard"), patch.object(operation, "_sleeve_cash", return_value=Decimal(0)),
+        operation.api = fixture.toss_client()
+        observed_position = {"unresolvedOrders": 0, "positions": {"owned-sleeve": "2"}, "cash": {"KRW": "1000"}}
+        quote = {"executionModel": native.EXECUTION_MODEL, "symbol": "000660", "currency": "KRW", "bid": "59", "ask": "60"}
+        with (patch.object(operation, "_guard"), patch.object(operation, "_sleeve_cash", return_value=Decimal(1000)),
+              patch.object(operation.api, "sellable_quantity", return_value={"sellableQuantity": "1"}),
+              patch.object(operation.api, "orderbook", return_value={}),
               patch.object(operation.ledger, "project", return_value=observed_position),
               patch.object(native, "holdings", return_value={"000660": "2"}),
               patch.object(native, "profile_open", return_value=True), patch.object(native, "signal_current", return_value=True),
@@ -249,9 +318,11 @@ class LiveEquityCashReservationTests(unittest.TestCase):
               patch.object(native, "commission_rates", return_value={"KR": "0"}),
               patch.object(native, "source_sizing", return_value=("1", None)),
               patch.object(native, "receipt_time", return_value=self.now), patch.object(native, "normalize_orderbook", return_value=quote)):
-            self.assertTrue(operation.dispatch_signal(spec, SimpleNamespace(signal="BUY"), self.now))
+            buy = SimpleNamespace(signal="BUY", metadata={}, bar=SimpleNamespace(end_time=self.now))
+            self.assertTrue(operation.dispatch_signal(spec, buy, self.now))
             self.assertEqual([], fixture.sent)
             self.assertEqual("ORDER_BLOCKED", operation.view["activity"][0]["kind"])
+            self.assertEqual("STOCK_CASH_SETTLED_BALANCE_UNVERIFIED", operation.view["activity"][0]["detail"])
             sell = SimpleNamespace(signal="SELL", metadata={}, bar=SimpleNamespace(end_time=self.now))
             self.assertTrue(operation.dispatch_signal(spec, sell, self.now))
         self.assertFalse(operation.stop_event.is_set())

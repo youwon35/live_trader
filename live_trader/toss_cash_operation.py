@@ -27,7 +27,8 @@ from trading_runtime.market_calendar import market_session_state, load_exchange_
 from trading_runtime.market_data import parse_timestamp, timeframe_seconds
 from trading_runtime.provider_backfill_toss import _session
 from .signal_diagnostics import public_calculation_note
-from .settled_cash_dispatch import assert_toss_configuration, read_cash_buy_evidence, toss_buy_wire
+from .settled_cash_dispatch import (OFFICIAL_CASH_PROOF, CashEvidenceNotSent, assert_toss_configuration,
+                                   read_cash_buy_evidence, read_official_toss_cash_buy_evidence, toss_buy_wire)
 from .toss_cash_ledger import TossCashLedger
 from .toss_cash_sources import resolve_sources, source_catalog, source_sizing
 from .toss_adapter import exact_owned_order
@@ -192,7 +193,7 @@ def commission_rates(api, markets):
 class TossCashOperation:
     def __init__(self,state_dir,*,settings=None,client_factory=None,resolver=resolve_sources,
                  feed_factory=None,pool=None,coordinator=None,clock=time.time,monotonic=time.monotonic,
-                 boundary=None,cash_proof_reader=None):
+                 boundary=None,cash_proof_reader=OFFICIAL_CASH_PROOF):
         self.root=Path(state_dir); self.ledger=TossCashLedger(self.root/'owned-cash.sqlite3')
         self.settings=settings or (lambda:dict(os.environ))
         self.factory=client_factory or (lambda values,read_only:TossClient.from_settings(values,read_only=read_only))
@@ -433,7 +434,10 @@ class TossCashOperation:
         from .order_coordination import LiveOrderCoordination
 
         wire = toss_buy_wire(request, currency=currency, identity=self.prepared['identity'])
-        evidence = read_cash_buy_evidence(self._cash_proof_reader, wire)
+        reader = self._cash_proof_reader
+        if reader is OFFICIAL_CASH_PROOF:
+            reader = lambda order: read_official_toss_cash_buy_evidence(order, api=self.api, settings=mutation_settings)
+        evidence = read_cash_buy_evidence(reader, wire)
         return LiveOrderCoordination(self.coordinator).dispatch(
             owner_id=self.owner, route='toss', intent={**request, 'currency': currency}, submit=submit,
             cash_wire=wire, cash_evidence=evidence,
@@ -442,7 +446,7 @@ class TossCashOperation:
 
     def dispatch_signal(self,spec,decision,observed_at):
         if decision.signal not in {'BUY','SELL'} or self.stop_event.is_set(): return
-        if decision.signal == 'BUY' and not callable(self._cash_proof_reader):
+        if decision.signal == 'BUY' and self._cash_proof_reader is None:
             self._note('ORDER_BLOCKED', 'STOCK_CASH_EVIDENCE_REQUIRED')
             return True
         assert_toss_standard_exit_sizing(spec.artifact,spec.parameters,decision_metadata=decision.metadata)
@@ -500,7 +504,11 @@ class TossCashOperation:
             if profile['mode']=='EXTENDED':
                 execution_scope(self.api,profile,spec.symbol,stock,now=self.clock())
             self._assert_account_dispatch(spec.symbol)
-            self._submit_signal(spec, request, currency, profile, mutation_settings)
+            try:
+                self._submit_signal(spec, request, currency, profile, mutation_settings)
+            except CashEvidenceNotSent as exc:
+                self._note('ORDER_BLOCKED', exc.code)
+                return True
         self.view['ordersSubmitted']+=1; self._note('ORDER',spec.symbol+' '+decision.signal+' '+ticket['quantity'])
         return True
 

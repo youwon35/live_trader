@@ -67,6 +67,7 @@ from .upbit_order_authority import (
     ordinary_upbit_final_mutation_boundary,
 )
 from .portfolio_management import PRIVATE_BINDING_KEY, PRIVATE_KIS_WALLET_KEY, binance_account_observation
+from .settled_cash_dispatch import OFFICIAL_CASH_PROOF
 from .kis_order_authority import (
     KisOrderAuthorityError,
     kill_ordinary_kis_cancel_boundary,
@@ -3028,7 +3029,7 @@ class LiveBrokerRouter:
     def __init__(self, execution_stream_manager: Any | None = None, *,
                  coordination_owner_id: str | None = None, order_coordinator=None,
                  coordination_funds_reader=None, authority_check: Callable[[], None] | None = None,
-                 cash_proof_reader=None) -> None:
+                 cash_proof_reader=OFFICIAL_CASH_PROOF) -> None:
         self.execution_stream_manager = execution_stream_manager
         from .order_coordination import LiveOrderCoordination, read_dispatch_funds
         self.coordination_owner_id = coordination_owner_id
@@ -3219,7 +3220,8 @@ class LiveBrokerRouter:
         )
         from .short_live_order_authority import validate_short_live_native_payload, validate_short_live_normalized_payload, validate_short_live_prepared_request
         from .settled_cash_dispatch import (assert_toss_configuration, kis_buy_wire, kis_cash_wire_check,
-                                           read_cash_buy_evidence, toss_account_identity, toss_buy_wire)
+                                           read_cash_buy_evidence, read_official_toss_cash_buy_evidence,
+                                           toss_account_identity, toss_buy_wire)
         validate_short_live_native_payload(intent)
         if not real_orders_enabled() and not _reserved_short_order_authorized(
                 str(intent.get("broker_id") or intent.get("broker") or ""), "PLACE_ORDER"):
@@ -3245,11 +3247,15 @@ class LiveBrokerRouter:
                     raise InstrumentOrderNotSent(exc.code) from exc
             if normalized["side"] == "BUY":
                 try:
-                    if not callable(self._cash_proof_reader):
+                    if self._cash_proof_reader is None:
                         raise CoordinationError("STOCK_CASH_EVIDENCE_REQUIRED")
-                    identity = toss_account_identity(client(**client_options), checked_settings)
+                    api = client(**client_options)
+                    identity = toss_account_identity(api, checked_settings)
                     wire = toss_buy_wire(body, currency=normalized["currency"], identity=identity)
-                    evidence = read_cash_buy_evidence(self._cash_proof_reader, wire)
+                    reader = self._cash_proof_reader
+                    if reader is OFFICIAL_CASH_PROOF:
+                        reader = lambda order: read_official_toss_cash_buy_evidence(order, api=api, settings=checked_settings)
+                    evidence = read_cash_buy_evidence(reader, wire)
                     options.update(cash_wire=wire, cash_evidence=evidence,
                                    cash_settings_check=lambda: assert_toss_configuration(checked_settings, runtime_settings()))
                 except CoordinationError as exc:
@@ -3281,7 +3287,7 @@ class LiveBrokerRouter:
             # reservation below both precede the only writable client call.
             return self._coordinated_send(normalized, submit_toss, **options)
         if broker_id == "kis":
-            from .read_only_account import runtime_settings
+            from .read_only_account import ReadOnlyBrokerReader, runtime_settings
             try:
                 scoped = has_scoped_kis_dispatch_context()
                 authentication = (scoped_kis_authenticated_mutation_preflight(intent) if scoped
@@ -3301,10 +3307,15 @@ class LiveBrokerRouter:
                             raise InstrumentOrderNotSent(exc.code) from exc
                     if coordinated_intent["side"] == "BUY":
                         try:
-                            if not callable(self._cash_proof_reader):
+                            if self._cash_proof_reader is None:
                                 raise CoordinationError("STOCK_CASH_EVIDENCE_REQUIRED")
-                            wire = kis_buy_wire(prepared, coordinated_intent, runtime_settings())
-                            evidence = read_cash_buy_evidence(self._cash_proof_reader, wire)
+                            checked_settings = runtime_settings()
+                            wire = kis_buy_wire(prepared, coordinated_intent, checked_settings)
+                            reader = self._cash_proof_reader
+                            if reader is OFFICIAL_CASH_PROOF:
+                                account = ReadOnlyBrokerReader(checked_settings)
+                                reader = lambda order: account.read_kis_cash_buy_evidence(order, access_token=token)
+                            evidence = read_cash_buy_evidence(reader, wire)
 
                             def check_kis_cash_settings():
                                 if kis_buy_wire(prepared, coordinated_intent, runtime_settings()) != wire:
