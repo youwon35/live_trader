@@ -1975,6 +1975,10 @@ def _send_kis_http_json(
         retry_count = 0
         for attempt in range(retry_count + 1):
             _acquire_shared_kis_rest_slot(url)
+            if kind == "TRADING":
+                from .settled_cash_dispatch import recheck_kis_cash_wire
+
+                recheck_kis_cash_wire(url, frozen_body, frozen_headers)
             ticket = _install_kis_http_dispatch(
                 kind=kind,
                 method=method,

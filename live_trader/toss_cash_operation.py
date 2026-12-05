@@ -27,6 +27,7 @@ from trading_runtime.market_calendar import market_session_state, load_exchange_
 from trading_runtime.market_data import parse_timestamp, timeframe_seconds
 from trading_runtime.provider_backfill_toss import _session
 from .signal_diagnostics import public_calculation_note
+from .settled_cash_dispatch import assert_toss_configuration, read_cash_buy_evidence, toss_buy_wire
 from .toss_cash_ledger import TossCashLedger
 from .toss_cash_sources import resolve_sources, source_catalog, source_sizing
 from .toss_adapter import exact_owned_order
@@ -191,12 +192,13 @@ def commission_rates(api, markets):
 class TossCashOperation:
     def __init__(self,state_dir,*,settings=None,client_factory=None,resolver=resolve_sources,
                  feed_factory=None,pool=None,coordinator=None,clock=time.time,monotonic=time.monotonic,
-                 boundary=None):
+                 boundary=None,cash_proof_reader=None):
         self.root=Path(state_dir); self.ledger=TossCashLedger(self.root/'owned-cash.sqlite3')
         self.settings=settings or (lambda:dict(os.environ))
         self.factory=client_factory or (lambda values,read_only:TossClient.from_settings(values,read_only=read_only))
         self.resolve=resolver; self.feed_factory=feed_factory or (lambda specs,api:TossClosedBarFeed.from_specs(specs,client=api))
         self.pool=pool or TossBudgetPool(); self.coordinator=coordinator or OrderCoordinator()
+        self._cash_proof_reader = cash_proof_reader
         self.clock=clock; self.monotonic=monotonic
         if boundary is None:
             from .emergency_stop import emergency_stop_dispatch_boundary
@@ -413,8 +415,36 @@ class TossCashOperation:
         if cash<0: raise ValueError('TOSS_SLEEVE_OVERSPEND')
         return cash
 
+    def _submit_signal(self, spec, request, currency, profile, mutation_settings):
+        def submit(before_send=None):
+            client_order_id = request['clientOrderId']
+            self.ledger.register(self.owner,client_order_id,{**request,'currency':currency,'stockSessionProfile':profile,
+                'stockSessionProfileHash':profile_hash(profile)},spec.strategy_instance_id)
+            for claim in self.claims:
+                self.pool.mark_started(claim_id=claim['claimId'],owner_id=self.owner)
+            writer = self.factory(mutation_settings,False)
+            response = writer.place_order(request, before_send=before_send) if before_send is not None else writer.place_order(request)
+            self.ledger.acknowledge(self.owner,client_order_id,response)
+            return response
+
+        if request['side'] != 'BUY':
+            return submit()
+
+        from .order_coordination import LiveOrderCoordination
+
+        wire = toss_buy_wire(request, currency=currency, identity=self.prepared['identity'])
+        evidence = read_cash_buy_evidence(self._cash_proof_reader, wire)
+        return LiveOrderCoordination(self.coordinator).dispatch(
+            owner_id=self.owner, route='toss', intent={**request, 'currency': currency}, submit=submit,
+            cash_wire=wire, cash_evidence=evidence,
+            cash_settings_check=lambda: assert_toss_configuration(mutation_settings, self.settings()),
+        )
+
     def dispatch_signal(self,spec,decision,observed_at):
         if decision.signal not in {'BUY','SELL'} or self.stop_event.is_set(): return
+        if decision.signal == 'BUY' and not callable(self._cash_proof_reader):
+            self._note('ORDER_BLOCKED', 'STOCK_CASH_EVIDENCE_REQUIRED')
+            return True
         assert_toss_standard_exit_sizing(spec.artifact,spec.parameters,decision_metadata=decision.metadata)
         if not bar_matches_profile(spec,decision.bar): raise ValueError('TOSS_SIGNAL_PROFILE_MISMATCH')
         self._guard(); p=self.prepared; projection=self.ledger.project(self.owner)
@@ -470,10 +500,7 @@ class TossCashOperation:
             if profile['mode']=='EXTENDED':
                 execution_scope(self.api,profile,spec.symbol,stock,now=self.clock())
             self._assert_account_dispatch(spec.symbol)
-            self.ledger.register(self.owner,cid,{**request,'currency':currency,'stockSessionProfile':profile_for_spec(spec),'stockSessionProfileHash':profile_hash(profile_for_spec(spec))},spec.strategy_instance_id)
-            for claim in self.claims: self.pool.mark_started(claim_id=claim['claimId'],owner_id=self.owner)
-            response=self.factory(mutation_settings,False).place_order(request)
-            self.ledger.acknowledge(self.owner,cid,response)
+            self._submit_signal(spec, request, currency, profile, mutation_settings)
         self.view['ordersSubmitted']+=1; self._note('ORDER',spec.symbol+' '+decision.signal+' '+ticket['quantity'])
         return True
 

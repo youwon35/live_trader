@@ -251,10 +251,10 @@ def retirement_snapshot(symbols, api=None):
             "positions": [dict(row, quantity=str(row["broker_qty"])) for row in holdings if row["symbol"] in requested]}
 
 
-def owned_sell_quantity(helper, owner, symbol, api=None):
+def owned_sell_quantity(helper, owner, symbol, api=None, *, verified_identity=None):
     """Only original observed fills belong to this runtime, never old holdings."""
     api = api or client()
-    scope = helper._owned_scope(owner, "toss", symbol)
+    scope = helper._owned_scope(owner, "toss", symbol, verified_identity=verified_identity)
     quantity = Decimal(0)
     for intent in helper.coordinator.list_owned(owner_id=owner)["intents"]:
         if intent["scopeKey"] != scope["scopeKey"]:

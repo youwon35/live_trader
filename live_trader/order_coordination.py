@@ -12,7 +12,7 @@ import sqlite3
 import time
 
 from trading_runtime.order_coordination import (
-    CoordinationError, OrderCoordinator, SubmissionBlocked, canonical_request_hash,
+    CoordinationError, OrderCoordinator, SubmissionBlocked, account_identity_hash, canonical_request_hash,
     credential_account_identity, currency_units,
 )
 
@@ -101,8 +101,10 @@ class LiveOrderCoordination:
             account_product=settings.get("KIS_ACCOUNT_PRODUCT_CODE", ""))
         return broker, market, identity
 
-    def claim(self, owner_id, route, symbols, settings=None):
+    def claim(self, owner_id, route, symbols, settings=None, *, verified_identity=None):
         broker, market, identity = self._binding(route, settings)
+        if verified_identity is not None:
+            identity = verified_identity
         symbols = list(dict.fromkeys(symbols))
         if not symbols:
             raise CoordinationError("COORDINATION_SYMBOLS_REQUIRED")
@@ -140,12 +142,20 @@ class LiveOrderCoordination:
                 "reconciliationRequired": bool(scopes),
                 "reason": "OWNED_POSITION_AND_ORDER_RECONCILIATION_REQUIRED" if scopes else ""}
 
+    def has_verified_toss_scope(self, owner_id, symbol):
+        if not self.coordinator.path.exists():
+            return False
+        alias = account_identity_hash("toss", "broker-account-unverified:toss")
+        return any(row["broker"] == "toss" and row["market"] == "CASH" and row["symbol"] == symbol
+                   and row["status"] == "CLAIMED" and row["account_hash"] != alias
+                   for row in self.coordinator.list_owned(owner_id=owner_id)["scopes"])
+
     @contextmanager
     def dispatch_context(self, owner_id, *, budget_evidence=None):
         with live_order_coordination_context(owner_id, budget_evidence=budget_evidence):
             yield
 
-    def _owned_scope(self, owner_id, route, symbol):
+    def _owned_scope(self, owner_id, route, symbol, *, verified_identity=None):
         broker, market, identity = self._binding(route)
         # Looking up existing scopes never claims a foreign/current position.
         matches = [s for s in self.coordinator.list_owned(owner_id=owner_id)["scopes"]
@@ -153,6 +163,10 @@ class LiveOrderCoordination:
                    and s["namespace"] == "LIVE" and s["status"] == "CLAIMED"]
         if len(matches) != 1:
             raise CoordinationError("COORDINATION_REDUCE_SCOPE_NOT_OWNED")
+        if verified_identity is not None:
+            identity = verified_identity
+        if matches[0]["account_hash"] != account_identity_hash(broker, identity):
+            raise CoordinationError("COORDINATION_ACCOUNT_CHANGED")
         # Recheck identity binding, e.g. KIS account changed after this run started.
         expected = self.coordinator.claim_scope(owner_id=owner_id, broker=broker,
             account_identity=identity, market=market, symbol=symbol)
@@ -164,7 +178,8 @@ class LiveOrderCoordination:
     def dispatch(self, *, owner_id, route, intent, submit, budget_evidence=None,
                  funds_reader=None, reducing_only=False, capital_wire_credential_hash=None,
                  instrument_check=None, portfolio_risk_reader=None, portfolio_check=None,
-                 authority_check=None):
+                 authority_check=None, cash_wire=None, cash_evidence=None,
+                 cash_settings_check=None, verified_identity=None):
         from .portfolio_capital import is_operational_binance_buy, record_binance_dispatch_binding
         from trading_runtime.portfolio_observation import BinanceSpotBinding
 
@@ -175,21 +190,34 @@ class LiveOrderCoordination:
         self.coordinator.assert_new_orders_enabled()
         symbol = str(intent.get("symbol") or "").upper()
         capital_required = is_operational_binance_buy(owner_id, route, intent)
+        cash_buy = (ROUTES.get(route) in {("kis", "CASH"), ("toss", "CASH")}
+                    and str(intent.get("side") or "").strip().upper() == "BUY")
+        if cash_buy:
+            if reducing_only or cash_wire is None or cash_evidence is None or not callable(cash_settings_check):
+                raise SubmissionBlocked("STOCK_CASH_EVIDENCE_REQUIRED")
+            verified_identity = cash_wire.account_identity
         if capital_required and reducing_only:
             raise CoordinationError("CAPITAL_BINANCE_SPOT_BUY_CANNOT_REDUCE")
         prior_scopes = {s["scope_key"] for s in self.coordinator.list_owned(owner_id=owner_id)["scopes"]
                         if s["status"] == "CLAIMED"}
         if reducing_only:
-            scope = self._owned_scope(owner_id, route, symbol)
+            scope = self._owned_scope(owner_id, route, symbol, verified_identity=verified_identity)
         else:
-            scope = self.claim(owner_id, route, [symbol])[0]
+            scope = self.claim(owner_id, route, [symbol], verified_identity=verified_identity)[0]
         try:
             client_id = str(intent.get("identifier") or intent.get("client_order_id") or intent.get("clientOrderId")
                             or intent.get("client_algo_id") or "").strip()
             if not client_id:
                 raise CoordinationError("COORDINATION_CLIENT_ORDER_ID_REQUIRED")
             capital_options = {}
-            if reducing_only:
+            if cash_buy:
+                if cash_wire.symbol != symbol or cash_wire.client_order_id != client_id:
+                    raise SubmissionBlocked("CASH_RESERVATION_WIRE_MISMATCH")
+                capital_options["cash_reservation_evidence"] = cash_evidence
+                request_hash = cash_wire.request_hash
+                cash_funds = {"currency": cash_wire.currency, "amount_units": cash_evidence.order_cost_units,
+                              "available_units": cash_evidence.settled_cash_units, "observed_at": cash_evidence.observed_at}
+            elif reducing_only:
                 funds = {"currency": "USDT" if route in {"binance", "binance-futures", "BINANCE_SPOT", "BINANCE_USDM_FUTURES"} else "KRW",
                          "required": "0", "available": "0", "observedAt": 0, "unitScale": 8}
             else:
@@ -209,19 +237,23 @@ class LiveOrderCoordination:
             risk_options = {}
             if portfolio_risk_reader is not None:
                 risk_options["portfolio_risk"] = portfolio_risk_reader()
+            if not cash_buy:
+                request_hash = canonical_request_hash(dict(intent))
+                cash_funds = {"currency": funds.get("currency", ""),
+                              "amount_units": currency_units(funds.get("required"), unit_scale=8),
+                              "available_units": currency_units(funds.get("available"), unit_scale=8, reserve=False),
+                              "observed_at": funds.get("observedAt")}
             receipt = self.coordinator.reserve_intent(scope_key=scope["scopeKey"], owner_id=owner_id,
-                intent_key=client_id, request_hash=canonical_request_hash(dict(intent)),
-                currency=funds.get("currency", ""), amount_units=currency_units(funds.get("required"), unit_scale=8),
-                available_units=currency_units(funds.get("available"), unit_scale=8, reserve=False), unit_scale=8,
-                observed_at=funds.get("observedAt"), external_client_order_id=client_id, reducing_only=reducing_only,
-                **capital_options, **risk_options)
+                intent_key=client_id, request_hash=request_hash, unit_scale=8,
+                external_client_order_id=client_id, reducing_only=reducing_only,
+                **cash_funds, **capital_options, **risk_options)
         except BaseException as exc:
             if scope["scopeKey"] not in prior_scopes:
                 try:
                     self.coordinator.release_unsubmitted_scope(scope_key=scope["scopeKey"], owner_id=owner_id)
                 except CoordinationError:
                     pass  # A durable or ambiguous registration must survive.
-            if isinstance(exc, CoordinationError) and exc.code.startswith("PORTFOLIO_"):
+            if isinstance(exc, CoordinationError) and (cash_buy or exc.code.startswith("PORTFOLIO_")):
                 raise SubmissionBlocked(exc.code) from exc
             raise
         try:
@@ -256,8 +288,14 @@ class LiveOrderCoordination:
             yield
 
         try:
+            def recheck_cash_at_wire():
+                cash_settings_check()
+                self.coordinator.assert_cash_submission_fresh(intent_id=receipt["intentId"], owner_id=owner_id,
+                                                               request_hash=cash_wire.request_hash)
+
             response = self.coordinator.dispatch_submission(
-                intent_id=receipt["intentId"], owner_id=owner_id, submit=submit,
+                intent_id=receipt["intentId"], owner_id=owner_id,
+                submit=(lambda: submit(recheck_cash_at_wire)) if cash_buy else submit,
                 classify_result=self._result,
                 **({"admission": order_admission} if short_dispatch or any(
                     check is not None for check in (instrument_check, portfolio_check, authority_check)

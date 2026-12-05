@@ -3027,16 +3027,19 @@ class LiveBrokerRouter:
 
     def __init__(self, execution_stream_manager: Any | None = None, *,
                  coordination_owner_id: str | None = None, order_coordinator=None,
-                 coordination_funds_reader=None, authority_check: Callable[[], None] | None = None) -> None:
+                 coordination_funds_reader=None, authority_check: Callable[[], None] | None = None,
+                 cash_proof_reader=None) -> None:
         self.execution_stream_manager = execution_stream_manager
         from .order_coordination import LiveOrderCoordination, read_dispatch_funds
         self.coordination_owner_id = coordination_owner_id
         self._order_coordination = LiveOrderCoordination(order_coordinator)
         self._coordination_funds_reader = coordination_funds_reader or read_dispatch_funds
         self._order_authority_check = authority_check
+        self._cash_proof_reader = cash_proof_reader
 
     def _coordinated_send(self, intent, submit, *, protection=False, capital_wire_credential_hash=None,
-                          instrument_check=None, portfolio_risk_reader=None, portfolio_check=None):
+                          instrument_check=None, portfolio_risk_reader=None, portfolio_check=None,
+                          cash_wire=None, cash_evidence=None, cash_settings_check=None, verified_identity=None):
         from .order_coordination import current_coordination_context
         from trading_runtime.order_coordination import CoordinationError, SubmissionBlocked
         context = current_coordination_context()
@@ -3047,6 +3050,10 @@ class LiveBrokerRouter:
         eligibility_options = ({"instrument_check": instrument_check} if instrument_check is not None else {})
         risk_options = ({"portfolio_risk_reader": portfolio_risk_reader, "portfolio_check": portfolio_check}
                         if portfolio_risk_reader is not None else {})
+        cash_options = ({"cash_wire": cash_wire, "cash_evidence": cash_evidence, "cash_settings_check": cash_settings_check}
+                        if cash_wire is not None else {})
+        if verified_identity is not None:
+            cash_options["verified_identity"] = verified_identity
         authority_check = self._order_authority_check
         authority_options = {"authority_check": authority_check} if authority_check is not None else {}
         try:
@@ -3055,7 +3062,7 @@ class LiveBrokerRouter:
                 intent=intent, submit=submit, budget_evidence=context.get("budgetEvidence"),
                 funds_reader=self._coordination_funds_reader,
                 reducing_only=protection or intent.get("risk_reducing") is True,
-                **capital_options, **eligibility_options, **risk_options, **authority_options)
+                **capital_options, **eligibility_options, **risk_options, **authority_options, **cash_options)
         except CoordinationError as exc:
             if instrument_check is not None and isinstance(exc, SubmissionBlocked) and exc.code.startswith("INSTRUMENT_"):
                 raise InstrumentOrderNotSent(exc.code) from exc
@@ -3120,14 +3127,24 @@ class LiveBrokerRouter:
             raise BrokerNotReadyError("COORDINATION_EXACT_WIRE_IDENTITY_REQUIRED")
         return identity
 
-    def _assert_coordination_owner(self, route, symbol):
+    def _assert_coordination_owner(self, route, symbol, **binding):
         from .order_coordination import current_coordination_context
         from trading_runtime.order_coordination import CoordinationError
         owner = self.coordination_owner_id or current_coordination_context().get("ownerId")
         try:
-            self._order_coordination._owned_scope(owner, route, symbol)
+            return self._order_coordination._owned_scope(owner, route, symbol, **binding)
         except CoordinationError as exc:
             raise BrokerNotReadyError(exc.code) from exc
+
+    def _toss_exit_binding(self, owner, symbol, reader, settings):
+        from .settled_cash_dispatch import toss_account_identity
+        from trading_runtime.order_coordination import CoordinationError
+        if not self._order_coordination.has_verified_toss_scope(owner, symbol):
+            return {}
+        try:
+            return {"verified_identity": toss_account_identity(reader, settings)}
+        except CoordinationError as exc:
+            raise OrderAuthorityNotSent(exc.code) from exc
 
     def health_check(self, broker_id: str) -> dict[str, object]:
         return {"broker_id": broker_id, "diagnostics": broker_diagnostics(broker_id)}
@@ -3201,6 +3218,8 @@ class LiveBrokerRouter:
             checked_binance_sender, kis_submission_check, targeted_symbol, toss_submission_check,
         )
         from .short_live_order_authority import validate_short_live_native_payload, validate_short_live_normalized_payload, validate_short_live_prepared_request
+        from .settled_cash_dispatch import (assert_toss_configuration, kis_buy_wire, kis_cash_wire_check,
+                                           read_cash_buy_evidence, toss_account_identity, toss_buy_wire)
         validate_short_live_native_payload(intent)
         if not real_orders_enabled() and not _reserved_short_order_authorized(
                 str(intent.get("broker_id") or intent.get("broker") or ""), "PLACE_ORDER"):
@@ -3214,31 +3233,45 @@ class LiveBrokerRouter:
         if broker_id == "toss":
             from .toss_adapter import client, normalized_order, dispatch_funds, number, owned_sell_quantity
             from .order_coordination import current_coordination_context
+            from .read_only_account import runtime_settings
             normalized, body = normalized_order(intent)
             options = {}
-            client_options = {}
+            checked_settings = runtime_settings()
+            client_options = {"settings": checked_settings}
             if needs_eligibility:
-                from .instrument_order_preflight import runtime_settings
-
-                checked_settings = runtime_settings()
-                client_options["settings"] = checked_settings
                 try:
                     options["instrument_check"] = toss_submission_check(normalized, body, client(**client_options), checked_settings)
                 except InstrumentEligibilityError as exc:
                     raise InstrumentOrderNotSent(exc.code) from exc
-            if normalized["side"] == "SELL":
+            if normalized["side"] == "BUY":
+                try:
+                    if not callable(self._cash_proof_reader):
+                        raise CoordinationError("STOCK_CASH_EVIDENCE_REQUIRED")
+                    identity = toss_account_identity(client(**client_options), checked_settings)
+                    wire = toss_buy_wire(body, currency=normalized["currency"], identity=identity)
+                    evidence = read_cash_buy_evidence(self._cash_proof_reader, wire)
+                    options.update(cash_wire=wire, cash_evidence=evidence,
+                                   cash_settings_check=lambda: assert_toss_configuration(checked_settings, runtime_settings()))
+                except CoordinationError as exc:
+                    raise OrderAuthorityNotSent(exc.code) from exc
+                except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
+                    raise OrderAuthorityNotSent("STOCK_CASH_EVIDENCE_REQUIRED") from exc
+            else:
                 owner = self.coordination_owner_id or current_coordination_context().get("ownerId")
                 if not owner or not str(owner).startswith("live-runtime:"):
                     raise BrokerNotReadyError("TOSS_SELL_EXACT_RUNTIME_OWNER_REQUIRED")
                 reader = client(**client_options)
-                available_owned = owned_sell_quantity(self._order_coordination, owner, normalized["symbol"], reader)
+                exit_binding = self._toss_exit_binding(owner, normalized["symbol"], reader, checked_settings)
+                options.update(exit_binding)
+                available_owned = owned_sell_quantity(self._order_coordination, owner, normalized["symbol"], reader, **exit_binding)
                 if number(normalized["quantity"]) > available_owned:
                     raise BrokerNotReadyError("TOSS_SELL_EXCEEDS_OWNED_QUANTITY")
                 funds = dispatch_funds(normalized, reader)
                 if number(funds["required"]) > number(funds["available"]):
                     raise BrokerNotReadyError("TOSS_SELLABLE_QUANTITY_INSUFFICIENT")
-            def submit_toss():
-                result = client(read_only=False, **client_options).place_order(body)
+            def submit_toss(before_send=None):
+                writer = client(read_only=False, **client_options)
+                result = writer.place_order(body, before_send=before_send) if before_send is not None else writer.place_order(body)
                 if not isinstance(result, dict) or not result.get("orderId") or result.get("clientOrderId") != body["clientOrderId"]:
                     # The server may have accepted this POST. The coordinator
                     # persists UNKNOWN; neither a fallback nor another ID is safe.
@@ -3248,6 +3281,7 @@ class LiveBrokerRouter:
             # reservation below both precede the only writable client call.
             return self._coordinated_send(normalized, submit_toss, **options)
         if broker_id == "kis":
+            from .read_only_account import runtime_settings
             try:
                 scoped = has_scoped_kis_dispatch_context()
                 authentication = (scoped_kis_authenticated_mutation_preflight(intent) if scoped
@@ -3258,12 +3292,36 @@ class LiveBrokerRouter:
                         intent, access_token=token
                     )
                     validate_short_live_prepared_request(prepared)
+                    coordinated_intent = self._prepared_coordination_intent(intent, prepared)
                     options = {}
                     if needs_eligibility:
                         try:
                             options["instrument_check"] = kis_submission_check(intent, prepared)
                         except InstrumentEligibilityError as exc:
                             raise InstrumentOrderNotSent(exc.code) from exc
+                    if coordinated_intent["side"] == "BUY":
+                        try:
+                            if not callable(self._cash_proof_reader):
+                                raise CoordinationError("STOCK_CASH_EVIDENCE_REQUIRED")
+                            wire = kis_buy_wire(prepared, coordinated_intent, runtime_settings())
+                            evidence = read_cash_buy_evidence(self._cash_proof_reader, wire)
+
+                            def check_kis_cash_settings():
+                                if kis_buy_wire(prepared, coordinated_intent, runtime_settings()) != wire:
+                                    raise CoordinationError("CASH_RESERVATION_ACCOUNT_PERMISSION_CHANGED")
+
+                            options.update(cash_wire=wire, cash_evidence=evidence, cash_settings_check=check_kis_cash_settings)
+                        except CoordinationError as exc:
+                            raise OrderAuthorityNotSent(exc.code) from exc
+                        except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
+                            raise OrderAuthorityNotSent("STOCK_CASH_EVIDENCE_REQUIRED") from exc
+
+                    def submit_kis(before_send=None):
+                        if before_send is None:
+                            return send_prepared_request(prepared)
+                        with kis_cash_wire_check(wire, before_send):
+                            return send_prepared_request(prepared)
+
                     authority_intent = build_kis_mutation_authority_intent(
                         prepared,
                         operation="PLACE_ORDER",
@@ -3276,7 +3334,7 @@ class LiveBrokerRouter:
                     with final_boundary(
                         operation="PLACE_ORDER", intent=authority_intent, **final_options
                     ):
-                        response = self._coordinated_send(self._prepared_coordination_intent(intent, prepared), lambda: send_prepared_request(prepared), **options)
+                        response = self._coordinated_send(coordinated_intent, submit_kis, **options)
                     body = (
                         prepared.body
                         if isinstance(prepared.body, dict)
@@ -4109,15 +4167,21 @@ class LiveBrokerRouter:
         broker_id = broker_id.lower().strip()
         from .order_coordination import current_coordination_context
         if broker_id == "toss":
+            from .read_only_account import runtime_settings
             from .toss_adapter import client, exact_owned_order
             owner = self.coordination_owner_id or current_coordination_context().get("ownerId")
             symbol = str(context.get("symbol") or "").upper()
             if not owner or not symbol:
                 raise BrokerNotReadyError("TOSS_CANCEL_EXACT_OWNER_REQUIRED")
-            self._assert_coordination_owner("toss", symbol)
+            checked_settings = runtime_settings()
+            reader = client(settings=checked_settings)
+            binding = self._toss_exit_binding(owner, symbol, reader, checked_settings)
+            scope = self._assert_coordination_owner("toss", symbol, **binding)
             owned = self._order_coordination.coordinator.list_owned(owner_id=owner)
             matches = []
             for row in owned.get("intents", []):
+                if row["scopeKey"] != scope["scopeKey"]:
+                    continue
                 proof = self._order_coordination.retirement_journal.proof(owner, row["intentId"])
                 if str((proof.get("response") or {}).get("brokerOrderId") or "") == broker_order_id:
                     if proof.get("clientOrderId") != row["clientOrderId"]:
@@ -4125,10 +4189,10 @@ class LiveBrokerRouter:
                     matches.append(proof)
             if len(matches) != 1:
                 raise BrokerNotReadyError("TOSS_CANCEL_ORDER_NOT_OWNED")
-            observed = exact_owned_order(client().get_order(broker_order_id), matches[0])
+            observed = exact_owned_order(reader.get_order(broker_order_id), matches[0])
             if observed.get("symbol") != symbol or observed.get("state") not in {"new", "partially_filled"}:
                 raise BrokerNotReadyError("TOSS_CANCEL_ORDER_STATE_UNCONFIRMED")
-            result = client(read_only=False).cancel_order(broker_order_id)
+            result = client(read_only=False, settings=checked_settings).cancel_order(broker_order_id)
             if not isinstance(result, dict) or str(result.get("orderId") or "") != broker_order_id:
                 raise BrokerNotReadyError("TOSS_CANCEL_ACK_IDENTITY_UNKNOWN")
             return {"ok": True, "json": result}

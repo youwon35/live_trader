@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from live_trader import brokers, instrument_order_preflight as preflight
 from live_trader.account_profiles import direct_account_route_blocker
 from live_trader.short_live_brokers import OfficialBrokerTransport, ShortLiveBrokerBlocked
+from test_equity_cash_reservation import exact_synthetic_cash_evidence
 
 
 OPEN = datetime(2026, 12, 4, 15, tzinfo=timezone.utc)
@@ -20,6 +21,7 @@ SETTINGS = {
     "KIS_ENV": "real",
     "KIS_APP_KEY": "synthetic-kis-key",
     "KIS_APP_SECRET": "synthetic-kis-secret",
+    "KIS_OVERSEAS_FUNDING_MODE": "FOREIGN_CASH",
     "TOSS_ACCOUNT_SEQ": "7",
 }
 
@@ -347,6 +349,8 @@ class InstrumentOrderPreflightTests(unittest.TestCase):
               patch.object(brokers, "issue_kis_access_token", return_value="synthetic-token"),
               patch.object(brokers, "build_kis_mutation_authority_intent",
                            return_value={"accountFingerprint": "fake", "credentialConfigurationHash": "fake"}),
+              patch("live_trader.read_only_account.runtime_settings", return_value=dict(SETTINGS)),
+              patch.object(self.router, "_cash_proof_reader", side_effect=exact_synthetic_cash_evidence),
               patch.object(self.reader, "_get", side_effect=kis_get)):
             self.now = OPEN.replace(hour=22)
             self.assert_blocked("INSTRUMENT_MARKET_CLOSED", intent)
@@ -374,11 +378,12 @@ class InstrumentOrderPreflightTests(unittest.TestCase):
         intent = {"broker_id": "toss", "symbol": "SOXS", "side": "SELL", "quantity": "2",
                   "order_type": "LIMIT", "price": "8.50", "currency": "USD", "identifier": "pm02-toss"}
         with (patch("live_trader.toss_adapter.client") as client,
+              patch("live_trader.read_only_account.runtime_settings", return_value=dict(SETTINGS)),
               patch("live_trader.toss_adapter.owned_sell_quantity", return_value=Decimal(3)),
               patch("live_trader.toss_adapter.dispatch_funds", return_value={"required": "2", "available": "3"}),
               patch("trading_runtime.toss_session_scope.session_source") as sessions):
             api = client.return_value
-            api.accounts.return_value = [{"accountSeq": "7", "accountType": "BROKERAGE", "accountNo": "12345678"}]
+            api.accounts.return_value = [{"accountSeq": "7", "accountType": "BROKERAGE", "accountNo": "******78"}]
             api.stocks.return_value = [{"symbol": "SOXS", "market": "AMEX", "currency": "USD",
                                        "status": "ACTIVE", "securityType": "ETF"}]
             api.sellable_quantity.return_value = {"symbol": "SOXS", "sellableQuantity": "1"}
