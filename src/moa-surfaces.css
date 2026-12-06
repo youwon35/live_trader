@@ -20,6 +20,23 @@
   background-color: var(--moa-soft);
   border-color: var(--border);
 }
+/* The execution card contains ordinary controls as well as status text. Keep
+   both on the current theme's surfaces instead of inheriting pale badge ink. */
+:root[data-program="live-trader"] .automation-panel {
+  --live-runtime-text: var(--text);
+  --live-runtime-text-soft: var(--text-soft);
+  --live-runtime-text-muted: var(--text-muted);
+}
+:root[data-ui-theme][data-program="live-trader"] .automation-panel .ts-semantic-surface {
+  --status-surface-text: var(--live-runtime-text);
+  --status-surface-text-soft: var(--live-runtime-text-soft);
+  --status-surface-text-muted: var(--live-runtime-text-muted);
+  --status-card-neutral-background: var(--panel-raised);
+  --status-card-info-background: color-mix(in srgb, var(--panel) 92%, var(--moa-status-info));
+  --status-card-success-background: color-mix(in srgb, var(--panel) 92%, var(--moa-status-success));
+  --status-card-warning-background: color-mix(in srgb, var(--panel) 92%, var(--moa-status-warning));
+  --status-card-danger-background: color-mix(in srgb, var(--panel) 92%, var(--moa-status-danger));
+}
 :root[data-program="live-trader"] .live-environment-bar {
   background: var(--panel);
   border-color: var(--border);
