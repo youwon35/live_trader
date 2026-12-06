@@ -220,11 +220,15 @@ class LiveEquityCashReservationTests(unittest.TestCase):
     def test_kis_official_reader_binds_account_and_fails_closed_on_partial_evidence(self):
         fixture = make_live_fixture(self.coordinator, "kis")
         fixture.router = brokers.LiveBrokerRouter(order_coordinator=self.coordinator, coordination_owner_id=fixture.owner)
-        capacity = {"rt_cd": "0", "output": {"ord_psbl_cash": "1000000", "nrcvb_buy_amt": "1000000"}}
+        capacity = {"rt_cd": "0", "output": {
+            "ord_psbl_cash": "1000000", "nrcvb_buy_amt": "1000000", "ruse_psbl_amt": "0",
+        }}
+        reusable = {**capacity, "output": {**capacity["output"], "ruse_psbl_amt": "100"}}
         balance = {"rt_cd": "0", "output2": [{"dnca_tot_amt": "1000000"}]}
         for evidence, failure in (
             ([(capacity, ""), (balance, "")], "STOCK_CASH_KIS_OFFICIAL_EVIDENCE_INCOMPLETE"),
             ([({"rt_cd": "1"}, "")], "STOCK_CASH_KIS_ACCOUNT_PERMISSION_UNVERIFIED"),
+            ([(reusable, "")], "STOCK_CASH_KIS_SETTLEMENT_UNVERIFIED"),
             ([(capacity, ""), (balance, "M")], "STOCK_CASH_KIS_SETTLEMENT_UNVERIFIED"),
         ):
             with self.subTest(failure=failure):
