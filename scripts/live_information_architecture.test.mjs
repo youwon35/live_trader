@@ -87,12 +87,14 @@ test("default pages prioritize decisions and move technical evidence into disclo
   const settings = between(workspace, 'if (selectedNav === "settings")', "<OperationsOverviewPage");
 
   assert.doesNotMatch(automation, /DeploymentContextPanel/);
-  assert.match(automation, /RuntimeComponentStatusPanel/);
-  assert.match(automation, /WatchdogPanel/);
+  assert.match(automation, /title="실행 구성 요소·자동 상태 점검"[\s\S]*?<RuntimeComponentStatusPanel[\s\S]*?<WatchdogPanel[\s\S]*?<\/CompactDisclosure>/);
   assert.match(automation, /title="Binance 선물·자본 확대 도구"/);
+  assert.match(workspace, /hidden=\{selectedNav !== "automation-batch"\}[\s\S]*?<RuntimeBatchLauncher/);
+  assert.match(workspace, /selectedNav === "automation-toss" && <TossCashOperationPanel/);
 
   assert.doesNotMatch(gate, /DeploymentContextPanel|LivePromotionReadinessQueue|DataLineagePanel|PortfolioArtifactPanel/);
   assert.match(gate, /LivePreparationPanel/);
+  assert.match(gate, /<LivePreparationPanel[\s\S]*?<CompactDisclosure title="Backtester 전략 직접 연결">\s*<DirectStrategyPanel/);
   assert.match(gate, /title="운용 배포 상세 근거"/);
 
   assert.doesNotMatch(risk, /DeploymentContextPanel|WatchdogPanel/);

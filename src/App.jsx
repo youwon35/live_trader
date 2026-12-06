@@ -237,6 +237,8 @@ const pageProfiles = {
     title: "실거래 운용",
     summary: "실행 전 ‘한도·안전장치’에서 주문 차단과 위험 한도를 확인하세요. 전략과 연결된 계좌의 자산군이 같아야 실행할 수 있습니다.",
   },
+  "automation-batch": { title: "여러 거래소 함께 실행" },
+  "automation-toss": { title: "토스 현금 운용" },
   incidents: { title: "작업 기록" },
   audit: { title: "기술 로그" },
   settings: { title: "설정·진단" },
@@ -2571,7 +2573,8 @@ function App() {
               )}
 
               {!showingProgramDiagnostics && selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews} onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
-              {!showingProgramDiagnostics && selectedNav !== "progress" && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
+              {!showingProgramDiagnostics && !["progress", "automation-batch", "automation-toss"].includes(selectedNav)
+                && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
                 <label>시세 준비 방법 <select value={kisInitializationMethod} onChange={(event) => { void cancelAllKisStartPreparations(); setKisInitializationMethod(event.target.value); }}>
                   <option value="REVIEWED_REST">기존 분봉 자료로 준비</option><option value="PUBLIC_H0STCNT0">장중 체결 자료를 직접 모으기</option>
                 </select></label>
@@ -2834,8 +2837,8 @@ function WorkspaceContent({
         </React.Suspense>
       </div>}
       {!monitoringPage && content}
-      <div hidden={selectedNav !== "automation"}><RuntimeBatchLauncher options={batchOptions} onStartMember={onRuntimeStart} onOpenMonitor={() => onNavigate("monitor")} /></div>
-      {selectedNav === "automation" && <TossCashOperationPanel />}
+      <div hidden={selectedNav !== "automation-batch"}><RuntimeBatchLauncher options={batchOptions} onStartMember={onRuntimeStart} onOpenMonitor={() => onNavigate("monitor")} /></div>
+      {selectedNav === "automation-toss" && <TossCashOperationPanel />}
     </PageView>
   );
 
@@ -2844,8 +2847,9 @@ function WorkspaceContent({
   }
 
   if (selectedNav === "automation") {
+    const watchdog = snapshot.watchdog ?? fallbackSnapshot.watchdog;
     return renderPage(
-      <section className="ts-panel-grid ts-panel-grid--two automation-page-layout">
+      <section key="single-automation" className="ts-layout-stack automation-page-layout">
         <AutomationLauncherPanel
           className="live-grid-full"
           reviewSnapshot={snapshot}
@@ -2866,8 +2870,15 @@ function WorkspaceContent({
           runtime={snapshot.continuous_runtime}
           soakReport={snapshot.soakReport || snapshot.soak_report}
         />
-        <RuntimeComponentStatusPanel snapshot={snapshot} />
-        <WatchdogPanel watchdog={snapshot.watchdog} onWatchdog={onWatchdog} />
+        <CompactDisclosure
+          title="실행 구성 요소·자동 상태 점검"
+          badge={<StatusPill tone={statusTone(watchdog.status)}>{watchdog.status_label ?? watchdog.status ?? "미확인"}</StatusPill>}
+        >
+          <section className="ts-panel-grid ts-panel-grid--two live-secondary-panel-grid">
+            <RuntimeComponentStatusPanel snapshot={snapshot} />
+            <WatchdogPanel watchdog={watchdog} onWatchdog={onWatchdog} />
+          </section>
+        </CompactDisclosure>
         <CompactDisclosure
           className="live-grid-full"
           title="Binance 선물·자본 확대 도구"
@@ -2886,16 +2897,13 @@ function WorkspaceContent({
     );
   }
 
+  if (["automation-batch", "automation-toss"].includes(selectedNav)) return renderPage(null);
+
   if (monitoringPage) return renderPage(null);
 
   if (selectedNav === "gate") {
     return renderPage(
-      <section className="deployment-promotion-layout ts-layout-stack">
-        <section className="panel">
-          <PanelHeader title="Backtester 전략 직접 연결" />
-          <DirectStrategyPanel onConnected={onDirectStrategyConnected} />
-        </section>
-        <DeploymentChanges snapshot={snapshot} scope={deploymentContext.id} />
+      <section key="strategy-promotion" className="deployment-promotion-layout ts-layout-stack">
         <LivePreparationPanel
           snapshot={snapshot}
           deploymentOnly
@@ -2917,6 +2925,10 @@ function WorkspaceContent({
           onStrategyLifecycle={onStrategyLifecycle}
           onOpenPreflight={() => onNavigate("overview")}
         />
+        <CompactDisclosure title="Backtester 전략 직접 연결">
+          <DirectStrategyPanel onConnected={onDirectStrategyConnected} />
+        </CompactDisclosure>
+        <DeploymentChanges snapshot={snapshot} scope={deploymentContext.id} />
         <CompactDisclosure
           title="운용 배포 상세 근거"
         >
@@ -5797,8 +5809,6 @@ function AutomationLauncherPanel({
           ))}
         </div>
       )}
-      <NoOrderExplanation snapshot={reviewSnapshot} context={deploymentContext || {}} />
-      <StopEffects />
       {activeProfile.id === "stock" && (
         <div {...semanticSurfaceProps("info", "runtime-deployment-binding")}>
           <span>계좌별 KIS 실행 중지는 이 실행이 접수한 미체결 잔량의 취소를 요청합니다. 최종 대조가 끝나기 전에는 재시작을 차단하며, 보유 포지션은 유지합니다.</span>
@@ -5901,26 +5911,6 @@ function AutomationLauncherPanel({
           <span>{runtimeBindingDetail}</span>
 
         </div>
-        <div className="automation-metrics">
-          <div>
-            <span>연결 브로커</span>
-            <strong>{activeProfile.broker_ids.join(", ")}</strong>
-          </div>
-          <div>
-            <span>전략</span>
-            <strong>{activeProfile.strategy_count}개</strong>
-          </div>
-          <div>
-            <span>LIVE 허용</span>
-            <strong>{activeProfile.live_strategy_count}개</strong>
-          </div>
-        </div>
-        <div className="automation-strategies">
-          {routeStrategies.slice(0, 4).map((strategy) => (
-            <span key={strategy.strategy_id}>{strategy.name} · {strategy.symbol}</span>
-          ))}
-          {!routeStrategies.length && <span>연결 가능한 전략 저장본가 없습니다.</span>}
-        </div>
         <div className="automation-actions">
           <span>{runtimeRunning ? `${liveRuntimeModeLabel(profileRuntime.mode)} · 확정 봉 ${profileRuntime.engine?.barCount ?? 0} · 판단 ${profileRuntime.engine?.decisionCount ?? 0} · ${profileRuntime.engine?.lastCycleAt || "새 봉 대기"}` : runnerText}</span>
           <button
@@ -5944,6 +5934,26 @@ function AutomationLauncherPanel({
             <span>실행 중지</span>
           </button>
         </div>
+        <div className="automation-metrics">
+          <div>
+            <span>연결 브로커</span>
+            <strong>{activeProfile.broker_ids.join(", ")}</strong>
+          </div>
+          <div>
+            <span>전략</span>
+            <strong>{activeProfile.strategy_count}개</strong>
+          </div>
+          <div>
+            <span>LIVE 허용</span>
+            <strong>{activeProfile.live_strategy_count}개</strong>
+          </div>
+        </div>
+        <div className="automation-strategies">
+          {routeStrategies.slice(0, 4).map((strategy) => (
+            <span key={strategy.strategy_id}>{strategy.name} · {strategy.symbol}</span>
+          ))}
+          {!routeStrategies.length && <span>연결 가능한 전략 저장본이 없습니다.</span>}
+        </div>
         <LiveClosedBarCountdown schedules={routeSchedules} />
         <div {...semanticSurfaceProps(runtimeTone, "continuous-runtime-status")}>
           <StatusPill tone={runtimeTone}>
@@ -5953,7 +5963,11 @@ function AutomationLauncherPanel({
           {profileRuntime?.lastError && <small data-ts-semantic-preserve="true">{kisSessionStatusMessage(profileRuntime.lastError) || profileRuntime.lastError}</small>}
         </div>
       </div>
-      <UnattendedSoakReportCard report={soakReport} />
+      <NoOrderExplanation snapshot={reviewSnapshot} context={deploymentContext || {}} />
+      <StopEffects />
+      <CompactDisclosure title="무인 모니터 장시간 점검" badge={soakReport?.verdict || soakReport?.status || "미실행"}>
+        <UnattendedSoakReportCard report={soakReport} />
+      </CompactDisclosure>
       <CompactDisclosure
         title="전략 연결 진단 (주문 없음)"
         description="전략 연결 문제를 분석할 때만 사용합니다. 모의 검증이나 제한 실거래 완료를 대신하지 않습니다."

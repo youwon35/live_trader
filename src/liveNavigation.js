@@ -4,11 +4,11 @@ export const LIVE_STARTUP_ROUTE = "settings-diagnostics";
 
 export const LIVE_WORKSPACE_ROUTE_IDS = Object.freeze([
   "overview", "gate", "functional-test", "monitor", "risk", "automation", "accounts",
-  "orders", "progress", "incidents", "audit", "settings", LIVE_STARTUP_ROUTE,
+  "automation-batch", "automation-toss", "orders", "progress", "incidents", "audit", "settings", LIVE_STARTUP_ROUTE,
 ]);
 
 export function liveNavigationRoot(route) {
-  if (route === "risk" || route === "functional-test") return "automation";
+  if (EXECUTION_TABS.some((tab) => tab.id === route)) return "automation";
   if (route === "audit") return "incidents";
   if (route === LIVE_STARTUP_ROUTE) return "settings";
   return LIVE_WORKSPACE_ROUTE_IDS.includes(route) ? route : "overview";
@@ -20,6 +20,8 @@ export function liveNavigationRoute(route) {
 
 const EXECUTION_TABS = Object.freeze([
   Object.freeze({ id: "automation", label: "실행·중지" }),
+  Object.freeze({ id: "automation-batch", label: "여러 거래소 함께 실행" }),
+  Object.freeze({ id: "automation-toss", label: "토스 현금 운용" }),
   Object.freeze({ id: "risk", label: "한도·안전장치" }),
   Object.freeze({ id: "functional-test", label: "주문 연결 시험" }),
 ]);

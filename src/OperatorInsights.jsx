@@ -53,7 +53,14 @@ export function PreflightChanges({ snapshot, scope }) {
 }
 export function NoOrderExplanation({ snapshot, context }) {
   const reasons = noOrderReasons(snapshot, context);
-  return <InlineDisclosure className="operator-insights" open><summary>새 주문이 없는 이유 · {context.symbol || '선택 배포'}</summary><ul>{reasons.map((row,index) => <li key={index}><strong>{row.category}</strong> · {row.detail}</li>)}</ul><small>확인된 제한과 최근 평가를 나눠 보여줍니다. 이미 접수된 주문 상태는 주문 화면에서 확인하세요.</small></InlineDisclosure>;
+  const primary = reasons.find((row) => row.category === '위험 제한') ?? reasons[0];
+  return <section className="operator-insights">
+    {primary && <p><strong>{primary.category}</strong> · {primary.detail}</p>}
+    <InlineDisclosure><summary>새 주문이 없는 이유 · {context.symbol || '선택 배포'}</summary>
+      <ul>{reasons.map((row,index) => <li key={index}><strong>{row.category}</strong> · {row.detail}</li>)}</ul>
+      <small>확인된 제한과 최근 평가를 나눠 보여줍니다. 이미 접수된 주문 상태는 주문 화면에서 확인하세요.</small>
+    </InlineDisclosure>
+  </section>;
 }
 export function StopEffects() {
   return <InlineDisclosure className="operator-insights"><summary>중지 방법별 영향 비교</summary><div className="operator-table-scroll"><table><thead><tr>{['동작','새 주문','미체결','보유 자산'].map(value => <th key={value}>{value}</th>)}</tr></thead><tbody>{stopEffects.map(row => <tr key={row[0]}>{row.map((value,index) => <td key={index}>{value}</td>)}</tr>)}</tbody></table></div><small>취소 요청은 취소 완료와 다릅니다. 기능 검사 세션은 전용 안전 종료 절차를 사용합니다.</small></InlineDisclosure>;

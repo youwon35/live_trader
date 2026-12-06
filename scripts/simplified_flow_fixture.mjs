@@ -441,7 +441,7 @@ try {
       }
       if (settingsReview && label === '운용 전략') {
         const fromRequest = report.apiRequests.length;
-        await page.getByRole('heading', { name: 'Backtester 전략 직접 연결', exact: true }).waitFor();
+        await page.getByRole('button', { name: /Backtester 전략 직접 연결/ }).click();
         await page.getByText(/Paper Trader 모의운용은 선택 사항/).waitFor();
         const selector = page.locator('.live-strategy-selector-panel');
         await selector.getByRole('button', { name: /^기존 배포 검증 기록/ }).click();

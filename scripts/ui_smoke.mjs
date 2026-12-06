@@ -11,7 +11,7 @@ const viewports = [
 const tabs = [
   { label: "실거래 점검", requiredHeadings: ["실거래 Doctor", "실거래 승인 패키지"] },
   { label: "운용 전략", requiredHeadings: ["선택한 배포 전략"], forbiddenHeadings: ["승급 준비 큐", "데이터·전략 계보", "포트폴리오 Artifact"] },
-  { label: "실거래 운용", requiredHeadings: ["브로커별 자동화", "Runtime 구성 요소", "Live Watchdog"] },
+  { label: "실거래 운용", requiredHeadings: ["계좌별 포트폴리오 자동화"] },
   { label: "한도·안전장치", parent: "실거래 운용", requiredHeadings: ["현재 리스크 사용량", "운영 차단 설정"] },
   { label: "계좌·잔고", requiredHeadings: ["계좌·포지션 3자 대조", "내 계좌·보유 포지션"] },
   { label: "주문·체결", requiredHeadings: ["주문 상태 원장", "실행 품질"] },
@@ -225,6 +225,12 @@ try {
       }
       if (tab.label === "실거래 운용") {
         await page.getByRole("tab", { name: "주식/ETF", exact: true }).waitFor({ state: "visible", timeout: 5000 });
+        const diagnostics = page.getByRole("button", { name: /실행 구성 요소·자동 상태 점검/ });
+        await diagnostics.click();
+        for (const name of ["실행 구성 요소", "자동 상태 점검"]) {
+          if (!await page.getByRole("heading", { name, exact: true }).isVisible()) issues.push(`${viewport.name}/${tab.label}: missing expanded ${name}`);
+        }
+        await diagnostics.click();
         if (!await page.locator(".runtime-deployment-binding").count()) {
           issues.push(`${viewport.name}/${tab.label}: Deployment/runtime binding status is missing`);
         }
