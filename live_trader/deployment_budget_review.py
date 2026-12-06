@@ -98,13 +98,15 @@ def _published_scope(deployment_id, roots, *, with_entry=False):
     # blocked by the existing read-only reader; this route never recovers it.
     if _matching_entries(deployment_id, roots) != matches:
         raise ReviewBlocked("LIVE_DEPLOYMENT_CHANGED_DURING_REVIEW")
+    initial_percent = format(percent.normalize(), "f")
     scope = {"deploymentId": deployment_id, "deploymentRevision": entry["revision"],
-             "definitionHash": entry["definitionHash"], "capitalBasis": BASIS, "observedPercent": format(percent.normalize(), "f"),
+             "definitionHash": entry["definitionHash"], "capitalBasis": BASIS,
+             "initialAllocationPercent": initial_percent, "observedPercent": initial_percent,
              "grantTransferSupported": entry.get("route") == "binance"}
     return (scope, entry) if with_entry else scope
 
 
-def _review(proposal, scope, now):
+def _proposal_details(proposal, scope, now):
     if (not isinstance(proposal, dict) or set(proposal) != _FIELDS or proposal["schemaVersion"] != SCHEMA
             or not _revision(proposal["planVersion"]) or not _revision(proposal["deploymentRevision"])
             or any(not _match(proposal[key], _ID) for key in ("decisionId", "planId", "deploymentId"))
@@ -125,12 +127,38 @@ def _review(proposal, scope, now):
     if proposal["deploymentRevision"] != scope["deploymentRevision"] or proposal["definitionHash"] != scope["definitionHash"]:
         raise ReviewBlocked("LIVE_DEPLOYMENT_CHANGED")
     current, target = _percent(proposal["observedPercent"]), _percent(proposal["targetPercent"])
-    if proposal["capitalBasis"] != scope["capitalBasis"] or current != Decimal(scope["observedPercent"]):
+    if proposal["capitalBasis"] != scope["capitalBasis"]:
         raise ReviewBlocked("LIVE_CAPITAL_POLICY_CHANGED")
     return {"decisionId": proposal["decisionId"], "planId": proposal["planId"], "planVersion": proposal["planVersion"],
             "proposalHash": stable_sha256(proposal), "expiresAt": expires.astimezone(timezone.utc).isoformat(),
+            "observedPercent": format(current.normalize(), "f"),
             "targetPercent": format(target.normalize(), "f"), "deltaPercentagePoints": format((target - current).normalize(), "f"),
             "direction": "INCREASE" if target > current else "RECALL" if target < current else "KEEP"}
+
+
+def _read_current_binance_allocation(entry, observed_percent):
+    from trading_runtime.capital_review import capital_allocation_matches_quote
+    from trading_runtime.order_coordination import CoordinationError
+    from .portfolio_capital import live_capital_adjustment_request
+
+    result = live_capital_adjustment_request("list", {}, expected_account_binding=entry["accountId"])
+    if not result["ok"]:
+        raise ReviewBlocked(result["reasonCode"])
+    mandate = f"live-deployment:{entry['deploymentId']}"
+    matches = [grant for grant in result["grants"] if grant["mandateId"] == mandate]
+    if len(matches) != 1:
+        raise ReviewBlocked("CAPITAL_PROPOSAL_GRANTS_NOT_OWNED")
+    try:
+        matches_quote = capital_allocation_matches_quote(
+            matches[0]["activeQuote"], result["availableQuote"], Decimal(observed_percent),
+        )
+    except CoordinationError as exc:
+        raise ReviewBlocked(exc.code) from exc
+    if not matches_quote:
+        raise ReviewBlocked("CAPITAL_PROPOSAL_BASELINE_CHANGED")
+    return {
+        **matches[0], "quoteBasis": result["availableQuote"], "quoteBasisObservedAt": result["availableQuoteObservedAt"],
+    }
 
 
 def deployment_budget_review(payload, *, roots=None, now=None):
@@ -139,10 +167,18 @@ def deployment_budget_review(payload, *, roots=None, now=None):
     try:
         if not isinstance(payload, dict) or set(payload) not in ({"deploymentId"}, {"deploymentId", "proposal"}) or not _match(payload["deploymentId"], _ID):
             raise ReviewBlocked("LIVE_DEPLOYMENT_EXACT_REQUEST_REQUIRED")
-        scope = _published_scope(payload["deploymentId"], list(configured_artifact_roots() if roots is None else roots))
+        roots = list(configured_artifact_roots() if roots is None else roots)
+        scope, entry = _published_scope(payload["deploymentId"], roots, with_entry=True)
         if "proposal" not in payload:
             return {**result, "ok": True, "status": "SCOPE_ONLY", "scope": scope}
-        review = _review(payload["proposal"], scope, now or datetime.now(timezone.utc))
+        review = _proposal_details(payload["proposal"], scope, now or datetime.now(timezone.utc))
+        if scope["grantTransferSupported"]:
+            scope["currentAllocation"] = _read_current_binance_allocation(entry, review["observedPercent"])
+            _, current_entry = _published_scope(payload["deploymentId"], roots, with_entry=True)
+            if current_entry != entry:
+                raise ReviewBlocked("LIVE_DEPLOYMENT_CHANGED_DURING_REVIEW")
+        elif review["observedPercent"] != scope["initialAllocationPercent"]:
+            raise ReviewBlocked("LIVE_CAPITAL_POLICY_CHANGED")
         return {**result, "ok": True, "status": "BOUND_REVIEW_ONLY", "scope": scope, "review": review}
     except ReviewBlocked as exc:
         return {**result, "ok": False, "status": "REJECTED", "reasonCode": str(exc)}
@@ -166,9 +202,12 @@ def current_binance_capital_proposal(proposal, *, account_binding_id):
         scope, entry = _published_scope(deployment_id, roots, with_entry=True)
         if entry.get("route") != "binance" or entry.get("accountId") != account_binding_id:
             raise ReviewBlocked("CAPITAL_PROPOSAL_SCOPE_INVALID")
-        review = _review(proposal, scope, datetime.now(timezone.utc))
+        review = _proposal_details(proposal, scope, datetime.now(timezone.utc))
+        # This object does not authorize any grant change. The only consumer
+        # passes it into the shared ledger, which checks the signed cash basis
+        # against the current grant and binds both revisions under its lock.
         yield DeploymentCapitalProposal(
             deployment_id=deployment_id, plan_id=review["planId"], decision_id=review["decisionId"],
             proposal_hash=review["proposalHash"], expires_at=datetime.fromisoformat(review["expiresAt"]).timestamp(),
-            observed_percent=Decimal(scope["observedPercent"]), target_percent=Decimal(review["targetPercent"]),
+            observed_percent=Decimal(review["observedPercent"]), target_percent=Decimal(review["targetPercent"]),
         )

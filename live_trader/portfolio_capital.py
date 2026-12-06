@@ -98,7 +98,7 @@ _CAPITAL_EVENTS = {"INCREASE", "RECALL", "CLOSE", "TRANSFER"}
 _PENDING_CAPITAL_REVIEW = None
 
 
-def live_capital_adjustment_request(action, payload):
+def live_capital_adjustment_request(action, payload, *, expected_account_binding=None):
     """Serve the native account panel using fresh, private signed reads."""
     from trading_runtime.capital_review import BinanceSpotCapitalReview
     from . import state
@@ -128,6 +128,10 @@ def live_capital_adjustment_request(action, payload):
                 raise CoordinationError("CAPITAL_BINANCE_SPOT_CREDENTIALS_REQUIRED")
             if settings["BINANCE_BASE_URL"].rstrip("/") not in {"", BINANCE_SPOT_ORIGIN}:
                 raise CoordinationError("CAPITAL_BINANCE_SPOT_READ_UNVERIFIED")
+            if expected_account_binding is not None:
+                accounts = [row for row in saved_account_profiles(settings) if row["brokerId"] == "binance"]
+                if len(accounts) != 1 or accounts[0]["accountBindingId"] != expected_account_binding:
+                    raise CoordinationError("CAPITAL_PROPOSAL_SCOPE_INVALID")
             credential_hash = binance_credential_hash(settings["BINANCE_API_KEY"])
             expected_review = (payload.get("reviewId"), config_revision, credential_hash)
             if applying and _PENDING_CAPITAL_REVIEW != expected_review:

@@ -1,21 +1,27 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from trading_runtime import DeploymentStore, seal_strategy_artifact
 from trading_runtime.order_coordination import OrderCoordinator
 from trading_runtime.portfolio_observation import approve_binance_spot_capital, binance_spot_binding
 
 from live_trader import brokers, state
+from live_trader.account_profiles import saved_account_profiles
+from live_trader.deployment_budget_review import BASIS, PATH, SCHEMA
 from live_trader.live_adapters import build_binance_spot_open_orders_request
 from live_trader.portfolio_capital import live_capital_adjustment_request
 from live_trader.portfolio_management import BINANCE_SPOT_BINDING_SLOT
+from live_trader.read_only_account import runtime_settings
 from live_trader.server import LiveTraderHandler
 
 
@@ -145,6 +151,95 @@ class LiveCapitalReviewTests(TestCase):
         blocked = live_capital_adjustment_request("apply", {"reviewId": prepared["reviewId"]})
         self.assertEqual(blocked["reasonCode"], "CAPITAL_BINANCE_FUNCTIONAL_AUTHORITY_OPEN")
         self.assertEqual("60.00000000", live_capital_adjustment_request("list", {})["grants"][0]["activeQuote"])
+
+    def test_saved_live_deployment_reallocates_twice_from_current_capital_through_native_routes(self):
+        root = self.coordinator.path.parent / "strategy-core"
+        deployment_id = "central:btc-offline"
+        account = saved_account_profiles(runtime_settings())[0]["accountBindingId"]
+        store = DeploymentStore(root)
+        store.create_definition(deployment_id=deployment_id,
+            strategy_artifact=seal_strategy_artifact({"id": "sealed-btc", "strategy_id": "sealed-btc"}),
+            portfolio_artifact=None, account_id=account, environment="LIVE", symbol="BTCUSDT", route="binance",
+            permissions={"liveReviewBindingHash": "a" * 64, "liveCapitalPolicy": {"basis": BASIS, "percent": 30}})
+        entry = store.transition(deployment_id, lifecycle="before-live-small", mode="MONITOR",
+                                 actor="fixture", reason="native offline approval")
+        observation = binance_spot_binding(self.account, credential_id=self.key, binding_slot=BINANCE_SPOT_BINDING_SLOT,
+                                           observed_at=datetime.now(timezone.utc), live=True)
+        target = approve_binance_spot_capital(observation, self.coordinator, owner_id="live-runtime:central-offline",
+            mandate_id=f"live-deployment:{deployment_id}", approved_quote="30")["grantId"]
+        companion = self.grant["grantId"]
+        recall = self.preview("RECALL", "40")
+        self.assertTrue(live_capital_adjustment_request("apply", {"reviewId": recall["reviewId"]})["applied"])
+
+        def proposal(decision, observed, target_percent):
+            return {"schemaVersion": SCHEMA, "decisionId": decision, "planId": "offline-plan", "planVersion": 1,
+                    "deploymentId": deployment_id, "deploymentRevision": entry["revision"],
+                    "definitionHash": entry["definitionHash"], "capitalBasis": BASIS, "observedPercent": observed,
+                    "targetPercent": target_percent, "expiresAt": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}
+
+        def post(path, payload):
+            handler = object.__new__(LiveTraderHandler)
+            handler.path = path
+            handler._authorize_functional_http = Mock(return_value=True)
+            handler.read_json = Mock(return_value=payload)
+            handler.send_json = Mock()
+            handler.do_POST()
+            handler._authorize_functional_http.assert_called_once_with(require_origin=True)
+            response = handler.send_json.call_args.args[0]
+            self.assertFalse(response["orderAuthorityGranted"])
+            return response
+
+        def compare(value):
+            return post(PATH, {"deploymentId": deployment_id, "proposal": value})
+
+        def preview(value):
+            return post("/api/portfolio-capital/proposal-preview", {"proposal": value, "companionGrantId": companion})
+
+        def confirm(value, receipt):
+            return post("/api/portfolio-capital/proposal-apply", {"proposal": value, "reviewId": receipt["reviewId"]})
+
+        with patch("live_trader.deployment_budget_review.configured_artifact_roots", return_value=[root]):
+            first = proposal("adjust-first", "30", "25")
+            first_review = compare(first)
+            self.assertTrue(first_review["ok"], first_review)
+            self.assertEqual("30.00000000", first_review["scope"]["currentAllocation"]["activeQuote"])
+            first_preview = preview(first)
+            self.assertEqual("100.00000000", first_preview["quoteBasis"])
+            self.assertIsNotNone(first_preview["quoteBasisObservedAt"])
+            self.account["balances"][0]["free"] = "99"
+            self.assertEqual("CAPITAL_PROPOSAL_BASELINE_CHANGED", confirm(first, first_preview)["reasonCode"])
+            self.account["balances"][0]["free"] = "100"
+            self.assertTrue(confirm(first, first_preview)["applied"])
+            self.assertTrue(confirm(first, first_preview)["replayed"])
+
+            stale = proposal("adjust-with-old-baseline", "30", "28")
+            self.assertEqual("CAPITAL_PROPOSAL_BASELINE_CHANGED", compare(stale)["reasonCode"])
+            self.assertEqual("CAPITAL_PROPOSAL_BASELINE_CHANGED", preview(stale)["reasonCode"])
+            above_ceiling = proposal("adjust-over-limit", "25", "31")
+            self.assertEqual("CAPITAL_PROPOSAL_OPERATING_LIMIT_EXCEEDED", preview(above_ceiling)["reasonCode"])
+
+            second = proposal("adjust-second", "25", "28")
+            current = compare(second)["scope"]
+            self.assertEqual("30", current["initialAllocationPercent"])
+            self.assertEqual(("25.00000000", 2, "30.00000000"), tuple(current["currentAllocation"][key] for key in (
+                "activeQuote", "revision", "operatingMaxQuote",
+            )))
+            second_preview = preview(second)
+            self.orders = [{"symbol": "BTCUSDT", "orderId": 2}]
+            self.assertEqual("CAPITAL_REVIEW_OPEN_ORDERS_UNVERIFIED", confirm(second, second_preview)["reasonCode"])
+            self.orders = []
+            self.assertTrue(confirm(second, second_preview)["applied"])
+            self.assertTrue(confirm(second, second_preview)["replayed"])
+            self.assertEqual(entry["definitionHash"], compare(proposal("read-final", "28", "28"))["scope"]["definitionHash"])
+        rows = {row["grantId"]: row for row in live_capital_adjustment_request("list", {})["grants"]}
+        self.assertEqual(("28.00000000", 3, "30.00000000"), tuple(rows[target][key] for key in (
+            "activeQuote", "revision", "operatingMaxQuote",
+        )))
+        self.assertEqual("42.00000000", rows[companion]["activeQuote"])
+        self.assertCountEqual({"/api/v3/account", "/api/v3/openOrders"}, set(self.requests))
+        with closing(sqlite3.connect(self.coordinator.path)) as db:
+            self.assertEqual(3, db.execute("SELECT COUNT(*) FROM capital_grant_changes").fetchone()[0])
+            self.assertEqual(0, db.execute("SELECT COUNT(*) FROM intents").fetchone()[0])
 
 
 class LiveCapitalNativeRouteTests(TestCase):

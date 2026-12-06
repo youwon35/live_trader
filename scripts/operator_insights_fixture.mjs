@@ -75,14 +75,18 @@ const review={ok:true,scope:'fixture-deployment',comparisonBasis:'현재 저장 
 const budgetPath = '/api/portfolio-manager/deployment-budget-review';
 const budgetScope = {deploymentId:'fixture-deployment',deploymentRevision:7,definitionHash:'e'.repeat(64),capitalBasis:'ACCOUNT_AVAILABLE_CASH',observedPercent:'20.5'};
 const budgetProposal = {...budgetScope,schemaVersion:'live-deployment-budget-proposal-v1',decisionId:'fixture-decision',planId:'fixture-plan',planVersion:3,targetPercent:'12.75',expiresAt:'2026-12-04T10:00:00Z'};
+const nextBudgetProposal = {...budgetProposal,decisionId:'fixture-next-decision',observedPercent:'12.75',targetPercent:'18'};
 const budgetResponse = {schemaVersion:'live-deployment-budget-review-v1',deploymentChanged:false,capitalChanged:false,orderAuthorityGranted:false,ordersSubmitted:0};
-const proposalHash='a'.repeat(64), companionGrantId='b'.repeat(64), destinationGrantId='c'.repeat(64), transferId='e'.repeat(32);
-const grants = [
- {grantId:destinationGrantId,mandateId:'live-deployment:fixture-deployment',activeQuote:'20.5'},
- {grantId:companionGrantId,mandateId:'live-deployment:fixture-companion',activeQuote:'10'},
+const cashBasisTime='2026-12-04T09:00:00Z';
+const companionGrantId='b'.repeat(64), destinationGrantId='c'.repeat(64);
+const transfers = [
+ {proposal:budgetProposal, hash:'a'.repeat(64), id:'e'.repeat(32), after:['12.75','17.75'], delta:'-7.75'},
+ {proposal:nextBudgetProposal, hash:'f'.repeat(64), id:'d'.repeat(32), after:['18','12.5'], delta:'5.25'},
 ];
-const transferReceipt={ok:true,orderAuthorityGranted:false,reviewId:transferId,event:'TRANSFER',deploymentProposalHash:proposalHash,
- quoteBasis:'100',expiresAt:budgetProposal.expiresAt,changes:grants.map((row,index)=>({...row,beforeQuote:row.activeQuote,afterQuote:index ? '17.75' : '12.75'}))};
+const grants = [
+ {grantId:destinationGrantId,mandateId:'live-deployment:fixture-deployment',activeQuote:'20.5',activePercent:'20.5',operatingMaxQuote:'20.5',revision:1},
+ {grantId:companionGrantId,mandateId:'live-deployment:fixture-companion',activeQuote:'10',activePercent:'10',operatingMaxQuote:'20',revision:2},
+];
 const server=createServer(async(req,res)=>{try{const url=new URL(req.url,'http://127.0.0.1');if(req.method!=='GET'||url.pathname.startsWith('/api/')){res.writeHead(403);res.end('offline-only');return;}const file=resolve(dist,url.pathname==='/'?'index.html':url.pathname.slice(1));if(!file.startsWith(dist+sep)){res.writeHead(403);res.end();return;}const bytes=await readFile(file);res.writeHead(200,{'Content-Type':{'.html':'text/html','.js':'application/javascript','.css':'text/css','.svg':'image/svg+xml'}[extname(file)]||'application/octet-stream'});res.end(bytes);}catch{res.writeHead(404);res.end();}});
 await new Promise(done=>server.listen(0,'127.0.0.1',done));const origin=`http://127.0.0.1:${server.address().port}`;
 await mkdir(output,{recursive:true});
@@ -93,6 +97,7 @@ try{
 for(const width of [1024,1920])for(const theme of ['light','dark']){
  const context=await browser.newContext({viewport:{width,height:1100},serviceWorkers:'block'});
  let note={record_key:reviewKey,text:'',revision:0,updated_at:'',history:[]};
+ let currentGrants=grants;
  await context.addInitScript(()=>{
   localStorage.setItem('live_trader.deploymentContext.v1',JSON.stringify('fixture-deployment'));
   window.pywebview={api:{functional_http_session:async()=>({ok:true,available:true,csrfHeader:'X-LiveTrader-CSRF',csrfToken:'fixture-csrf-'.repeat(4)})}};
@@ -105,22 +110,34 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
    assert.equal(req.method(),'POST');
    assert.equal(req.headers()['x-livetrader-csrf'],'fixture-csrf-'.repeat(4));
    const payload=req.postDataJSON();assert.equal(payload.deploymentId,budgetScope.deploymentId);
-   const scope={...budgetScope,grantTransferSupported:budgetTransfer};
+   const scope={...budgetScope,initialAllocationPercent:'20.5',grantTransferSupported:budgetTransfer};
    if (!payload.proposal) body={...budgetResponse,ok:true,status:'SCOPE_ONLY',scope};
    else if (payload.proposal.deploymentRevision===budgetScope.deploymentRevision) {
-    assert.deepEqual(payload.proposal,budgetProposal);
-    body={...budgetResponse,ok:true,status:'BOUND_REVIEW_ONLY',scope,review:{planId:budgetProposal.planId,planVersion:3,targetPercent:'12.75',deltaPercentagePoints:'-7.75',expiresAt:budgetProposal.expiresAt,proposalHash}};
+    const transfer=transfers.find(item=>item.proposal.decisionId===payload.proposal.decisionId);
+    assert.deepEqual(payload.proposal,transfer.proposal);
+    assert.equal(payload.proposal.observedPercent,currentGrants[0].activePercent);
+    if (budgetTransfer) scope.currentAllocation={...currentGrants[0],quoteBasis:'100',quoteBasisObservedAt:cashBasisTime};
+    body={...budgetResponse,ok:true,status:'BOUND_REVIEW_ONLY',scope,
+      review:{planId:transfer.proposal.planId,planVersion:3,targetPercent:transfer.proposal.targetPercent,
+        deltaPercentagePoints:transfer.delta,expiresAt:transfer.proposal.expiresAt,proposalHash:transfer.hash}};
    } else body={...budgetResponse,ok:false,status:'REJECTED',reasonCode:'LIVE_DEPLOYMENT_CHANGED'};
    report.budgetReads.push(body.status);
   } else if(budgetTransfer&&url.pathname.startsWith('/api/portfolio-capital/')){
    assert.equal(req.method(),'POST');assert.equal(req.headers()['x-livetrader-csrf'],'fixture-csrf-'.repeat(4));
    const action=url.pathname.split('/').at(-1);report.transferRequests.push(action);
-   if(action==='list'){assert.deepEqual(req.postDataJSON(),{});body={ok:true,orderAuthorityGranted:false,grants};}
-   else if(action==='proposal-preview'){
-    assert.deepEqual(req.postDataJSON(),{proposal:budgetProposal,companionGrantId});body=transferReceipt;
-   } else{
-    assert.equal(action,'proposal-apply');assert.deepEqual(req.postDataJSON(),{proposal:budgetProposal,reviewId:transferId});
-    body={...transferReceipt,applied:true};
+   const payload=req.postDataJSON();
+   if(action==='list'){
+    assert.deepEqual(payload,{});
+    body={ok:true,orderAuthorityGranted:false,grants:currentGrants,availableQuote:'100',availableQuoteObservedAt:cashBasisTime};
+   } else {
+    const transfer=transfers.find(item=>item.proposal.decisionId===payload.proposal.decisionId);
+    const applied=action==='proposal-apply';
+    assert.equal(applied || action==='proposal-preview',true);
+    assert.deepEqual(payload,{proposal:transfer.proposal,...(applied?{reviewId:transfer.id}:{companionGrantId})});
+    body={ok:true,orderAuthorityGranted:false,reviewId:transfer.id,event:'TRANSFER',deploymentProposalHash:transfer.hash,
+      quoteBasis:'100',quoteBasisObservedAt:cashBasisTime,expiresAt:transfer.proposal.expiresAt,applied,
+      changes:currentGrants.map((row,index)=>({...row,grantRevision:row.revision,beforeQuote:row.activeQuote,afterQuote:transfer.after[index]}))};
+    if (applied) currentGrants=currentGrants.map((row,index)=>({...row,activeQuote:transfer.after[index],activePercent:transfer.after[index],revision:row.revision+1}));
    }
   } else if(req.method()!=='GET' && ['/api/execution-events','/api/reconcile'].includes(url.pathname)){ report.writes.push(url.pathname);body={ok:true,snapshot}; } else if(req.method()!=='GET'){
    report.writes.push(url.pathname);assert.equal(url.pathname,'/api/operator-note','only explicit local memo save may POST');
@@ -161,10 +178,20 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
   await page.getByLabel('함께 조정할 Live 배포',{exact:true}).selectOption(companionGrantId);
   await page.getByRole('button',{name:'자본 재배정 미리보기',exact:true}).click();
   const approve=page.getByRole('button',{name:'표시된 두 운용 한도 재배정 확정',exact:true});
-  await approve.waitFor();await page.getByText('live-deployment:fixture-companion · 10 → 17.75 USDT',{exact:true}).waitFor();
+  await approve.waitFor();await page.getByText(/live-deployment:fixture-companion · 10 → 17\.75 USDT · 배정 리비전 2/).waitFor();
   assert.deepEqual(report.transferRequests.slice(start),['list','proposal-preview']);await capture('deployment-budget-transfer');
   await approve.click();await page.getByText('공용 운용 한도 재배정 완료',{exact:true}).waitFor();
   assert.deepEqual(report.transferRequests.slice(start),['list','proposal-preview','proposal-apply']);
+  await proposalInput.fill(JSON.stringify(nextBudgetProposal));await page.getByRole('button',{name:'제안 비교',exact:true}).click();
+  await page.getByText(/저장된 초기 자본 배정 20\.5%/).waitFor();
+  await page.getByText(/현재 공용 배정 12\.75 USDT \(12\.75%\) · 배정 리비전 2 · 승인 한도 20\.5 USDT · 가용 현금 기준 100 USDT/).waitFor();
+  await page.getByRole('button',{name:'같은 계좌의 공용 배정 조회',exact:true}).click();
+  await page.getByLabel('함께 조정할 Live 배포',{exact:true}).selectOption(companionGrantId);
+  await page.getByRole('button',{name:'자본 재배정 미리보기',exact:true}).click();
+  await page.getByText(/live-deployment:fixture-deployment · 12\.75 → 18 USDT · 배정 리비전 2/).waitFor();
+  await capture('deployment-budget-repeat');
+  await approve.click();await page.getByText('공용 운용 한도 재배정 완료',{exact:true}).waitFor();
+  assert.deepEqual(report.transferRequests.slice(start),['list','proposal-preview','proposal-apply','list','proposal-preview','proposal-apply']);
  }
  await proposalInput.fill(JSON.stringify({...budgetProposal,deploymentRevision:6}));await page.getByRole('button',{name:'제안 비교',exact:true}).click();
  await page.getByText(/배포 리비전이나 고정 정의가 바뀌었습니다/).waitFor();assert.equal(await page.getByText(/제안 12\.75%/).count(),0);
@@ -181,7 +208,7 @@ for(const width of [1024,1920])for(const theme of ['light','dark']){
  assert.equal(report.errors.length,0);await context.close();
 }
 assert.equal(report.external.length,0);
-if(budgetReviewOnly){assert.ok(report.writes.every(path=>['/api/execution-events','/api/reconcile'].includes(path)));assert.deepEqual(report.budgetReads,Array.from({length:4},()=>['SCOPE_ONLY','BOUND_REVIEW_ONLY','REJECTED']).flat());}
+if(budgetReviewOnly){assert.ok(report.writes.every(path=>['/api/execution-events','/api/reconcile'].includes(path)));assert.deepEqual(report.budgetReads,Array.from({length:4},()=>['SCOPE_ONLY','BOUND_REVIEW_ONLY',...(budgetTransfer?['BOUND_REVIEW_ONLY']:[]),'REJECTED']).flat());}
 report.ok=true;
 }finally{await writeFile(resolve(output,'report.json'),JSON.stringify(report,null,2));await browser.close();await new Promise(done=>server.close(done));}
 console.log(JSON.stringify(report));
