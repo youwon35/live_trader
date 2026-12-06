@@ -134,19 +134,21 @@ def live_capital_adjustment_request(action, payload, *, expected_account_binding
                     raise CoordinationError("CAPITAL_PROPOSAL_SCOPE_INVALID")
             credential_hash = binance_credential_hash(settings["BINANCE_API_KEY"])
             expected_review = (payload.get("reviewId"), config_revision, credential_hash)
-            if applying and _PENDING_CAPITAL_REVIEW != expected_review:
+            receipt_only = action == "proposal-apply" and _PENDING_CAPITAL_REVIEW != expected_review
+            if action == "apply" and _PENDING_CAPITAL_REVIEW != expected_review:
                 raise CoordinationError("CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED")
 
         _, observation = read_binance_spot_capital_account(expected_credential_hash=credential_hash)
         open_orders = (_read_binance_spot_open_orders(credential_hash)
-                       if applying or action == "proposal-preview"
+                       if (applying and not receipt_only) or action == "proposal-preview"
                        or (action == "preview" and payload["event"] != "INCREASE") else None)
 
         with binance_route_authority_serialization():
             if (observation.credential_hash != credential_hash or settings != runtime_settings()
                     or config_revision != state.STATE.get("config_revision")):
                 raise CoordinationError("CAPITAL_BINDING_CREDENTIAL_CHANGED")
-            if applying and _PENDING_CAPITAL_REVIEW != expected_review:
+            receipt_only |= action == "proposal-apply" and _PENDING_CAPITAL_REVIEW != expected_review
+            if action == "apply" and _PENDING_CAPITAL_REVIEW != expected_review:
                 raise CoordinationError("CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED")
             if action != "list" and binance_functional_authority_open_fail_closed():
                 raise CoordinationError("CAPITAL_BINANCE_FUNCTIONAL_AUTHORITY_OPEN")
@@ -165,6 +167,8 @@ def live_capital_adjustment_request(action, payload, *, expected_account_binding
                         result = service.preview_deployment_transfer(observation, proposal=proposal,
                             companion_grant_id=payload["companionGrantId"], open_orders=open_orders)
                         _PENDING_CAPITAL_REVIEW = (result["reviewId"], config_revision, credential_hash)
+                    elif receipt_only:
+                        result = service.applied_deployment_receipt(observation, review_id=payload["reviewId"], proposal=proposal)
                     else:
                         result = service.apply(observation, review_id=payload["reviewId"], open_orders=open_orders,
                                                deployment_proposal_hash=proposal.proposal_hash)

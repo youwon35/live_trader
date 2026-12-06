@@ -206,11 +206,28 @@ class LiveCapitalReviewTests(TestCase):
             first_preview = preview(first)
             self.assertEqual("100.00000000", first_preview["quoteBasis"])
             self.assertIsNotNone(first_preview["quoteBasisObservedAt"])
+            with patch("live_trader.portfolio_capital._PENDING_CAPITAL_REVIEW", None):
+                blocked = confirm(first, first_preview)
+                self.assertEqual("CAPITAL_REVIEW_LOCAL_CONFIG_CHANGED", blocked["reasonCode"])
+                self.assertEqual("30.00000000", compare(first)["scope"]["currentAllocation"]["activeQuote"])
             self.account["balances"][0]["free"] = "99"
             self.assertEqual("CAPITAL_PROPOSAL_BASELINE_CHANGED", confirm(first, first_preview)["reasonCode"])
             self.account["balances"][0]["free"] = "100"
-            self.assertTrue(confirm(first, first_preview)["applied"])
+            original_receipt = confirm(first, first_preview)
+            self.assertTrue(original_receipt["applied"])
             self.assertTrue(confirm(first, first_preview)["replayed"])
+            with patch("live_trader.portfolio_capital._PENDING_CAPITAL_REVIEW", None):
+                before_reads = len(self.requests)
+                with closing(sqlite3.connect(self.coordinator.path)) as db:
+                    before_revisions = db.execute("SELECT COUNT(*) FROM capital_binding_revisions").fetchone()[0]
+                replay = confirm(first, first_preview)
+                self.assertEqual({**original_receipt, "replayed": True}, replay)
+                self.assertEqual(["/api/v3/account"], self.requests[before_reads:])
+                with closing(sqlite3.connect(self.coordinator.path)) as db:
+                    self.assertEqual(before_revisions, db.execute("SELECT COUNT(*) FROM capital_binding_revisions").fetchone()[0])
+                self.assertEqual("CAPITAL_PROPOSAL_SCOPE_INVALID", confirm({**first, "targetPercent": "24"}, first_preview)["reasonCode"])
+                with patch.dict(self.account, {"uid": self.account["uid"] + 1}):
+                    self.assertEqual("CAPITAL_REVIEW_SCOPE_INVALID", confirm(first, first_preview)["reasonCode"])
 
             stale = proposal("adjust-with-old-baseline", "30", "28")
             self.assertEqual("CAPITAL_PROPOSAL_BASELINE_CHANGED", compare(stale)["reasonCode"])
@@ -253,7 +270,7 @@ class LiveCapitalNativeRouteTests(TestCase):
 
     def test_all_native_mutation_route_paths_require_origin_before_dispatch(self):
         with patch("live_trader.portfolio_capital.live_capital_adjustment_request") as action:
-            for name in ("list", "preview", "apply"):
+            for name in ("list", "preview", "apply", "proposal-preview", "proposal-apply"):
                 rejected = self.handler(f"/api/portfolio-capital/{name}", authorized=False)
                 rejected.do_POST()
                 rejected._authorize_functional_http.assert_called_once_with(require_origin=True)
