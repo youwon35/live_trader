@@ -26,7 +26,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: youwon35/trading-system
-          ref: develop
+          ref: 10e1170b2587fffdf1bbb2ebdc10ca477aa3fbef
           path: trading-system
           ssh-key: ${{ secrets.TRADING_SYSTEM_DEPLOY_KEY }}
           persist-credentials: false
@@ -37,11 +37,11 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.14.4'
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24.15.0'
           cache: npm
           cache-dependency-path: trading-system/apps/live_trader/package-lock.json
       - name: Install dependencies
@@ -51,7 +51,15 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install -r requirements-desktop.txt
           npm ci
       - name: Run tests
-        run: .\.venv\Scripts\python.exe -m unittest discover -s tests
+        run: |
+          $testRoot = Join-Path $env:RUNNER_TEMP "live-tests-$([guid]::NewGuid())"
+          $temp = New-Item -ItemType Directory -Path (Join-Path $testRoot 'temp') -Force
+          $profile = New-Item -ItemType Directory -Path (Join-Path $testRoot 'profile') -Force
+          $env:TEMP = $temp.FullName
+          $env:TMP = $temp.FullName
+          $env:LOCALAPPDATA = $profile.FullName
+          $env:PYTHONPATH = (Resolve-Path '..\..\packages\trading_runtime').Path
+          .\.venv\Scripts\python.exe -m unittest discover -s tests
       - name: Build EXE
         run: .\build_exe.ps1
       - name: Smoke packaged EXE without enabling broker orders

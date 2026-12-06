@@ -58,6 +58,7 @@ from live_trader.kis_domestic_functional_get_client import (
 )
 from live_trader.order_management import OrderIntent
 from trading_runtime.order_coordination import OrderCoordinator
+from test_equity_cash_reservation import exact_synthetic_cash_evidence
 
 
 class _SuccessfulKisResponse:
@@ -118,6 +119,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
                 "KIS_ACCOUNT_PRODUCT_CODE": "01",
                 "KIS_BASE_URL": "https://openapi.koreainvestment.com:9443",
                 "KIS_ENV": "real",
+                "KIS_OVERSEAS_FUNDING_MODE": "FOREIGN_CASH",
                 "LIVE_TRADER_EMERGENCY_STOP_PATH": str(
                     Path(self.temp.name) / "emergency.json"
                 ),
@@ -204,6 +206,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             coordination_owner_id="synthetic-kis-route-owner",
             order_coordinator=OrderCoordinator(Path(self.temp.name) / "coordinator.sqlite3"),
             coordination_funds_reader=fake_funds,
+            cash_proof_reader=exact_synthetic_cash_evidence,
         )
 
     @staticmethod
@@ -1622,7 +1625,7 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
         socket.assert_not_called()
 
     def test_router_rejects_prepared_account_or_credential_mismatch(self) -> None:
-        router = LiveBrokerRouter()
+        router = self.coordinated_router()
         with patch("live_trader.brokers.real_orders_enabled", return_value=True), patch(
             "live_trader.brokers.issue_kis_access_token",
             return_value="token-exact",

@@ -37,6 +37,9 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             "BINANCE_API_SECRET": "configured",
             "UPBIT_ACCESS_KEY": "configured",
             "UPBIT_SECRET_KEY": "configured",
+            "TOSS_CLIENT_ID": "configured",
+            "TOSS_CLIENT_SECRET": "configured",
+            "TOSS_ACCOUNT_SEQ": "1",
         }
         with patch.dict(os.environ, environment, clear=False), patch.object(
             state, "_REAL_ORDERS_PROCESS_ARMED", False,
@@ -54,7 +57,8 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             readiness = brokers.broker_readiness()
             diagnostics = brokers.broker_diagnostics()
 
-            self.assertEqual(4, len(readiness))
+            self.assertEqual({"kis", "binance", "binance-futures", "upbit", "toss"},
+                             {item.broker_id for item in readiness})
             self.assertTrue(all(item.status == "connected" for item in readiness))
             self.assertTrue(all(item.live_order_adapter_ready for item in readiness))
             # This is adapter/configuration readiness, not an admitted session.
@@ -81,7 +85,7 @@ class DoctorDiagnosticsTests(unittest.TestCase):
 
     def test_machine_verifiable_checklist_items_survive_restart_semantics(self) -> None:
         observed_at = datetime.now().isoformat(sep=" ")
-        broker_ids = ["kis", "binance", "binance-futures", "upbit"]
+        broker_ids = ["kis", "binance", "binance-futures", "upbit", "toss"]
         state.STATE["checklist"] = {
             str(item["key"]): False
             for item in state.CHECKLIST_ITEMS
@@ -92,18 +96,8 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             "account_observations": {bid: {"observedAt": observed_at} for bid in broker_ids},
             "positions": [],
             "errors": [],
-            "successful_account_brokers": [
-                "kis",
-                "binance",
-                "binance-futures",
-                "upbit",
-            ],
-            "successful_position_brokers": [
-                "kis",
-                "binance",
-                "binance-futures",
-                "upbit",
-            ],
+            "successful_account_brokers": broker_ids,
+            "successful_position_brokers": broker_ids,
         }
         readiness = []
         for bid in broker_ids:

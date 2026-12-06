@@ -5,9 +5,12 @@ from live_trader.status_observation import completed_broker_poll_observations
 from copy import deepcopy
 import json
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -25,22 +28,9 @@ if str(COMMON_TESTS) not in sys.path:
 if str(PAPER_APP) not in sys.path:
     sys.path.insert(0, str(PAPER_APP))
 
-from desktop.forward_evidence import (  # noqa: E402
-    FORWARD_EVIDENCE_SOURCE,
-    ForwardEvidenceRecord,
-    build_forward_boundary_coverage,
-)
-from desktop.paper_governance import (  # noqa: E402
-    EvidenceBundle,
-    EvidenceGateState,
-    FinalPositionReconciliation,
-    RuntimeIdentity,
-    build_live_candidate_publication_v2,
-    build_paper_forward_scope,
-    build_paper_live_evidence_envelope,
-)
 from test_paper_live_contract import golden_paper_live_evidence  # noqa: E402
 from trading_runtime import (  # noqa: E402
+    DeploymentStore,
     EvidenceStore,
     artifact_reference,
     build_paper_portfolio_evidence,
@@ -51,14 +41,22 @@ from trading_runtime import (  # noqa: E402
 from trading_runtime.paper_live_contract import (  # noqa: E402
     PAPER_PROMOTION_QUALIFICATION_SCHEMA_VERSION,
     PaperLiveContractError,
+    _parse_boundary_coverage,
     paper_qualification_epoch_hash,
 )
-from live_trader import state  # noqa: E402
+from live_trader import account_currency_limits, state  # noqa: E402
 from live_trader.contracts import load_pinned_paper_live_qualification  # noqa: E402
 from live_trader.operational_governance import (  # noqa: E402
     OperationalGovernanceStore,
 )
 from live_trader.order_management import OrderIntent  # noqa: E402
+from live_trader.account_profiles import saved_account_profiles  # noqa: E402
+from live_trader import portfolio_capital  # noqa: E402
+from live_trader.runtime_scope import scope_from_mapping  # noqa: E402
+from trading_runtime.market_clock_integrity import StickyMarketClockIntegrity  # noqa: E402
+from trading_runtime.market_source_integrity import StickyMarketSourceIntegrity  # noqa: E402
+from trading_runtime.order_coordination import OrderCoordinator  # noqa: E402
+from trading_runtime.portfolio_observation import binance_spot_binding  # noqa: E402
 
 
 def _hash(label: str) -> str:
@@ -70,6 +68,13 @@ def production_paper_v2_evidence(
     sparse_forged_coverage: bool = False,
 ) -> tuple[dict, dict]:
     """Produce evidence through Paper Trader's real v2 publication path."""
+    from desktop.forward_evidence import (
+        FORWARD_EVIDENCE_SOURCE, ForwardEvidenceRecord, build_forward_boundary_coverage,
+    )
+    from desktop.paper_governance import (
+        EvidenceBundle, EvidenceGateState, FinalPositionReconciliation, RuntimeIdentity,
+        build_live_candidate_publication_v2, build_paper_forward_scope, build_paper_live_evidence_envelope,
+    )
 
     strategy_artifact = seal_strategy_artifact(
         {
@@ -298,6 +303,11 @@ def production_paper_v2_evidence(
         metrics=metrics,
     )
     return evidence, strategy_artifact
+
+
+def paper_writer_fixture():
+    fixture = json.loads(Path(__file__).with_name("paper_writer_v2_fixture.json").read_text(encoding="utf-8"))
+    return fixture["evidence"], fixture["artifact"]
 
 
 def exact_evidence_for_artifact(
@@ -607,8 +617,8 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
         self.assertEqual("live-deployment-distinct-from-paper", self._deployment(evidence)["deploymentId"])
         self.assertEqual("paper-deployment-golden", result["paperGovernanceDeploymentId"])
 
-    def test_actual_paper_v2_producer_is_the_exact_pinned_source(self) -> None:
-        evidence, _artifact = production_paper_v2_evidence()
+    def test_paper_writer_v2_fixture_is_the_exact_pinned_source(self) -> None:
+        evidence, _artifact = paper_writer_fixture()
         qualification = parse_paper_live_evidence(evidence)
         deployment = self._deployment(evidence)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -642,12 +652,17 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
             result["bindingHash"],
         )
 
-    def test_actual_producer_rejects_resealed_sparse_thirty_day_coverage(self) -> None:
-        with self.assertRaises(PaperLiveContractError):
-            production_paper_v2_evidence(sparse_forged_coverage=True)
+    def test_reader_rejects_resealed_sparse_thirty_day_coverage(self) -> None:
+        evidence, _artifact = paper_writer_fixture()
+        coverage = evidence["metrics"]["boundaryCoverage"]
+        coverage.update(expectedClosedBoundaryCount=2, observedPromotionEligibleBoundaryCount=2)
+        coverage.pop("contentHash")
+        coverage["contentHash"] = stable_sha256(coverage)
+        with self.assertRaisesRegex(PaperLiveContractError, "expected-count-mismatch"):
+            _parse_boundary_coverage(coverage)
 
     def test_v1_publication_is_not_implicitly_upgraded(self) -> None:
-        evidence, _artifact = production_paper_v2_evidence()
+        evidence, _artifact = paper_writer_fixture()
         deployment = self._deployment(evidence)
         changed = deepcopy(evidence)
         publication = changed["details"]["paperQualification"]["publication"]
@@ -672,7 +687,7 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
         )
 
     def test_actual_paper_v2_reaches_manifest_session_and_final_edge(self) -> None:
-        evidence, _artifact = production_paper_v2_evidence()
+        evidence, artifact = paper_writer_fixture()
         live_deployment = self._deployment(evidence)
         live_deployment["deploymentId"] = "live-production-v2"
         strategy_id = str(evidence["strategyArtifact"]["artifactId"])
@@ -683,6 +698,26 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
             EvidenceStore(root).save_paper(evidence)
             paper_gate = self._load(root, evidence, live_deployment)
             self.assertTrue(paper_gate["ready"], paper_gate["issues"])
+            settings = {"BINANCE_API_KEY": "synthetic-key", "BINANCE_API_SECRET": "synthetic-secret"}
+            account, = saved_account_profiles(settings)
+            source = root / "strategy.json"
+            source.write_text(json.dumps(artifact), encoding="utf-8")
+            deployments = DeploymentStore(root)
+            deployments.create_definition(
+                deployment_id=live_deployment["deploymentId"], strategy_artifact=artifact,
+                portfolio_artifact=None, account_id=account["accountBindingId"],
+                environment="LIVE", symbol="BTCUSDT", route="binance",
+                permissions={**live_deployment["permissions"],
+                             "liveAccountProfileId": account["profileId"],
+                             "liveAccountFingerprint": account["accountFingerprint"],
+                             "liveAccountCredentialConfigurationHash": account["credentialConfigurationHash"],
+                             "liveReviewBindingHash": _hash("reviewed-paper-production-v2-capital"),
+                             "liveCapitalPolicy": {"basis": "ACCOUNT_AVAILABLE_CASH", "percent": 60}},
+            )
+            deployments.transition(
+                live_deployment["deploymentId"], lifecycle="before-live-small",
+                mode="SMALL_LIVE", actor="fixture", reason="synthetic exact deployment review",
+            )
             strategy = {
                 "deployment_id": live_deployment["deploymentId"],
                 "strategy_id": strategy_id,
@@ -697,29 +732,11 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
                 "lifecycle_status": "before-live-small",
                 "portfolio_gate": {},
                 "artifact_reference": dict(evidence["strategyArtifact"]),
+                "artifact_source_path": str(source),
+                "deployment_source": "deployment-registry",
                 "strategy_instance_id": strategy_instance_id,
                 "paper_live_qualification": paper_gate,
             }
-            deployment_binding = {
-                "source": "deployment-store",
-                "deploymentId": live_deployment["deploymentId"],
-                "revision": 2,
-                "lifecycle": "before-live-small",
-                "environment": "LIVE",
-                "mode": "SMALL_LIVE",
-                "executionPermissionDigest": _hash(
-                    "live-production-v2-permission"
-                ),
-                "strategyArtifact": dict(evidence["strategyArtifact"]),
-                "portfolioArtifact": {
-                    "artifactId": "",
-                    "artifactHash": "",
-                    "contentHash": "",
-                },
-            }
-            deployment_binding["bindingHash"] = state.governance_sha256(
-                deployment_binding
-            )
             brokers = [
                 {
                     "broker_id": "binance",
@@ -798,16 +815,24 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
             router_factory = Mock(
                 side_effect=AssertionError("broker router must not be called")
             )
+            coordinator = OrderCoordinator(root / "shared-capital.sqlite3")
+            observation = binance_spot_binding(
+                {"accountType": "SPOT", "uid": 8765432101,
+                 "balances": [{"asset": "USDT", "free": "100", "locked": "0"}]},
+                credential_id=settings["BINANCE_API_KEY"], binding_slot="live-trader-binance-spot",
+                observed_at=datetime.now(timezone.utc), live=True,
+            )
+            controller_manager = SimpleNamespace(runtimes={})
             with (
                 patch.object(state, "OPERATIONAL_GOVERNANCE", governance),
+                patch.object(state, "runtime_settings", return_value=settings),
+                patch.object(state, "APP_DATA_ROOT", root),
+                patch.object(portfolio_capital, "runtime_settings", return_value=settings),
+                patch.object(portfolio_capital, "OrderCoordinator", return_value=coordinator),
+                patch.object(portfolio_capital, "read_binance_spot_capital_account", return_value=({}, observation)),
                 patch.object(state, "snapshot", return_value=snapshot),
                 patch.object(state, "portfolio_rows", return_value=[]),
                 patch.object(state, "strategy_rows", return_value=[strategy]),
-                patch.object(
-                    state,
-                    "_current_live_deployment_binding",
-                    return_value=deployment_binding,
-                ),
                 patch.object(state, "checklist_rows", return_value=[]),
                 patch.object(
                     state,
@@ -839,6 +864,8 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
                 ),
                 patch.object(state, "append_audit"),
                 patch.object(state, "LiveBrokerRouter", router_factory),
+                patch.object(state, "LIVE_CONTINUOUS_CONTROLLER", controller_manager),
+                patch.object(account_currency_limits, "_CACHE", {}),
             ):
                 preflight = state.run_final_preflight(
                     live_deployment["deploymentId"],
@@ -852,11 +879,32 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
                     live_deployment["deploymentId"],
                     strategy_id,
                 )
+                self.assertEqual(60 * 10**8, session.metadata["capitalApproval"]["principalUnits"])
                 state._finish_operational_runtime_start(
                     session,
                     True,
                     "runtime started",
                 )
+                scope = scope_from_mapping(session.metadata)
+                controller_manager.runtimes[scope.runtime_id] = SimpleNamespace(
+                    runtime_scope=scope, profile_id=scope.profile_id, mode=session.mode,
+                    deployment_id=scope.deployment_id,
+                    supervisor=SimpleNamespace(
+                        running=True, phase="RUNNING", _stop=threading.Event(),
+                        market_source_integrity_snapshot=StickyMarketSourceIntegrity().snapshot,
+                        market_clock_integrity_snapshot=StickyMarketClockIntegrity().snapshot,
+                    ),
+                )
+                time_observed = datetime.now(timezone.utc)
+                fx_reader = Mock()
+                fx_reader._get.return_value = ([{
+                    "market": "KRW-USDT", "timestamp": int(time_observed.timestamp() * 1000),
+                    "level": 0, "total_ask_size": "10", "total_bid_size": "20",
+                    "orderbook_units": [{"ask_price": "1401", "ask_size": "1", "bid_price": "1400", "bid_size": "2"}],
+                }], {"date": format_datetime(time_observed.replace(microsecond=0), usegmt=True)})
+                self.assertIsNotNone(account_currency_limits.refresh_conversion_observation(
+                    fx_reader, native_currency="USDT", broker_id="binance", now=time_observed,
+                ))
                 intent = OrderIntent(
                     strategy_id=strategy_id,
                     asset="CRYPTO",
@@ -868,6 +916,8 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
                     reason="actual Paper v2 final-edge authorization",
                     metadata={
                         "broker_id": "binance",
+                        "deployment_id": scope.deployment_id,
+                        "runtime_scope_id": scope.runtime_id,
                         "strategy_instance_id": strategy_instance_id,
                         "confirmed_bar_end": (
                             datetime.now().astimezone().isoformat()
@@ -1112,7 +1162,7 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
         self.assertFalse(result["portfolioRequired"])
 
     def test_live_capable_resume_revalidates_only_the_pinned_binding(self) -> None:
-        evidence, raw_artifact = production_paper_v2_evidence()
+        evidence, raw_artifact = paper_writer_fixture()
         evidence["details"]["lifecyclePolicy"] = {
             "action": "PROMOTE",
             "targetStage": "before-live-small",
@@ -1172,4 +1222,11 @@ class ExactPaperLiveBindingTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--verify-paper-writer"]:
+        case = unittest.TestCase()
+        case.assertEqual(paper_writer_fixture(), production_paper_v2_evidence())
+        with case.assertRaises(PaperLiveContractError):
+            production_paper_v2_evidence(sparse_forged_coverage=True)
+        print("Paper writer matches the portable fixture and rejects resealed sparse coverage.")
+    else:
+        unittest.main()

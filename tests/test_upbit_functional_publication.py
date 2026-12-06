@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from tests.crypto_publication_fixture import write_crypto_publication
 
 from live_trader.upbit_continuous_functional import UpbitFunctionalBlocked
 from live_trader.upbit_functional_publication import (
@@ -12,20 +13,13 @@ from live_trader.upbit_functional_publication import (
 
 
 ACCOUNT = "c" * 64
-ROOT = Path(__file__).resolve().parents[3]
-PROOF = (
-    ROOT
-    / "apps"
-    / "backtester"
-    / "tmp"
-    / "crypto-dual-5m-publication-proof-v1.json"
-)
-
-
 class UpbitFunctionalPublicationTest(unittest.TestCase):
-    def test_actual_saved_krw_btc_strategy_and_instance_reverify(self) -> None:
+    def setUp(self):
+        self.proof = write_crypto_publication(Path(self.enterContext(tempfile.TemporaryDirectory())))
+
+    def test_saved_krw_btc_strategy_and_instance_reverify(self) -> None:
         selection = load_upbit_functional_selection(
-            PROOF, account_fingerprint=ACCOUNT
+            self.proof, account_fingerprint=ACCOUNT
         )
         self.assertEqual("KRW-BTC", selection["symbol"])
         self.assertEqual(
@@ -44,7 +38,7 @@ class UpbitFunctionalPublicationTest(unittest.TestCase):
     def test_tampered_proof_cannot_select_an_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "proof.json"
-            payload = json.loads(PROOF.read_text(encoding="utf-8"))
+            payload = json.loads(self.proof.read_text(encoding="utf-8"))
             payload["naturalSignalsOnly"] = False
             path.write_text(json.dumps(payload), encoding="utf-8")
             with self.assertRaisesRegex(

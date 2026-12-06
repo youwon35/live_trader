@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from live_trader.upbit_order_authority import (
     register_upbit_order_authority_reader,
     upbit_route_authority_serialization,
 )
+from trading_runtime.order_coordination import OrderCoordinator
 
 
 class UpbitOrderAuthorityTest(unittest.TestCase):
@@ -42,6 +44,26 @@ class UpbitOrderAuthorityTest(unittest.TestCase):
         }
         self.reader = lambda: dict(self.snapshot)
         register_upbit_order_authority_reader(self.reader)
+        self.enterContext(patch.dict(os.environ, {
+            "UPBIT_ACCESS_KEY": "synthetic-upbit-access-key",
+            "UPBIT_SECRET_KEY": "synthetic-upbit-secret-key",
+            "UPBIT_BASE_URL": "https://api.upbit.com",
+        }))
+
+    def _coordinated_order_fixture(self):
+        coordinator = OrderCoordinator(Path(self.temporary.name) / "coordination.sqlite3")
+        router = LiveBrokerRouter(
+            order_coordinator=coordinator,
+            coordination_owner_id="live-runtime:upbit-authority-test",
+            coordination_funds_reader=lambda _: {
+                "currency": "KRW", "required": "6000", "available": "12000",
+                "observedAt": time.time(), "unitScale": 8,
+            },
+        )
+        return router, {
+            "broker_id": "upbit", "symbol": "KRW-BTC", "side": "BUY",
+            "order_type": "price", "price": "6000", "identifier": "authority-test-order",
+        }
 
     def tearDown(self) -> None:
         _reset_upbit_order_authority_reader_for_tests()
@@ -134,32 +156,30 @@ class UpbitOrderAuthorityTest(unittest.TestCase):
         _reset_upbit_order_authority_reader_for_tests()
         register_upbit_order_authority_reader(reader)
         sent: list[object] = []
+        acknowledgement = {"ok": True, "json": {"uuid": "test-upbit-order", "state": "wait"}}
 
         def send(prepared: object) -> dict[str, object]:
             self.assertTrue(
                 UPBIT_ROUTE_AUTHORITY_LOCK.owned_by_current_thread()
             )
-            sent.append(prepared)
-            return {"ok": True}
+            sent.append(prepared.body)
+            return acknowledgement
 
-        prepared = object()
+        router, intent = self._coordinated_order_fixture()
         with (
             patch("live_trader.brokers.real_orders_enabled", return_value=True),
-            patch(
-                "live_trader.brokers.build_upbit_order_request",
-                return_value=prepared,
-            ),
             patch(
                 "live_trader.brokers.send_prepared_request",
                 side_effect=send,
             ),
         ):
             with state._ordinary_upbit_final_mutation_boundary("upbit"):
-                result = LiveBrokerRouter().place_order(
-                    {"broker_id": "upbit"}
-                )
-        self.assertEqual({"ok": True}, result)
-        self.assertEqual([prepared], sent)
+                result = router.place_order(intent)
+        self.assertEqual(acknowledgement, result)
+        self.assertEqual([{
+            "market": "KRW-BTC", "side": "bid", "ord_type": "price",
+            "price": "6000", "identifier": "authority-test-order",
+        }], sent)
         # Outer pre/final reads plus the inherited router-edge final read.
         self.assertEqual(3, reads)
 
@@ -230,17 +250,18 @@ class UpbitOrderAuthorityTest(unittest.TestCase):
         activation_finished = threading.Event()
         events: list[str] = []
         failures: list[BaseException] = []
+        router, intent = self._coordinated_order_fixture()
 
         def send(_prepared: object) -> dict[str, object]:
             sender_entered.set()
             if not release_sender.wait(2):
                 raise AssertionError("test sender release timed out")
             events.append("send")
-            return {"ok": True}
+            return {"ok": True, "json": {"uuid": "test-upbit-order", "state": "wait"}}
 
         def place() -> None:
             try:
-                LiveBrokerRouter().place_order({"broker_id": "upbit"})
+                router.place_order(intent)
             except BaseException as exc:  # pragma: no cover - diagnostic
                 failures.append(exc)
 
@@ -257,10 +278,6 @@ class UpbitOrderAuthorityTest(unittest.TestCase):
         with (
             patch("live_trader.brokers.real_orders_enabled", return_value=True),
             patch(
-                "live_trader.brokers.build_upbit_order_request",
-                return_value=object(),
-            ),
-            patch(
                 "live_trader.brokers.send_prepared_request",
                 side_effect=send,
             ) as physical_send,
@@ -268,7 +285,7 @@ class UpbitOrderAuthorityTest(unittest.TestCase):
             place_thread = threading.Thread(target=place)
             activation_thread = threading.Thread(target=activate)
             place_thread.start()
-            self.assertTrue(sender_entered.wait(1))
+            self.assertTrue(sender_entered.wait(1), failures)
             activation_thread.start()
             self.assertFalse(activation_finished.wait(0.05))
             release_sender.set()
@@ -280,7 +297,7 @@ class UpbitOrderAuthorityTest(unittest.TestCase):
             self.assertEqual(["send", "activate"], events)
 
             with self.assertRaises(BrokerNotReadyError):
-                LiveBrokerRouter().place_order({"broker_id": "upbit"})
+                router.place_order(intent)
         self.assertEqual(1, physical_send.call_count)
 
     def test_durable_emergency_blocks_place_and_cancel_with_socket_zero(

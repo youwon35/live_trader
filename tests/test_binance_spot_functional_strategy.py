@@ -20,8 +20,8 @@ from live_trader.binance_spot_functional_lifecycle import (
     BinanceSpotLifecycleError,
     LifecycleHandle,
 )
-from live_trader.binance_spot_publication import verify_binance_spot_publication
-from tests.test_binance_spot_publication import PROOF, actual_binding
+from live_trader.binance_spot_publication import load_binance_spot_publication_binding, verify_binance_spot_publication
+from tests.crypto_publication_fixture import write_crypto_publication
 
 
 class FakeClock:
@@ -166,7 +166,8 @@ class BinanceSpotFunctionalStrategyTest(unittest.TestCase):
             ),
             clock=FakeClock(now_ms / 1000),
         ).read_window()
-        binding = actual_binding()
+        proof = write_crypto_publication(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        binding = load_binance_spot_publication_binding(proof_path=proof, account_fingerprint="c" * 64)
         binding_payload = {
             "strategyArtifactId": binding.strategy_artifact_id,
             "strategyArtifactHash": binding.strategy_artifact_hash,
@@ -190,7 +191,7 @@ class BinanceSpotFunctionalStrategyTest(unittest.TestCase):
         evaluator = SealedBinanceSpotMovingAverageEvaluator(
             binding_reader=lambda: binding_payload,
             publication_verifier=lambda exact: verify_binance_spot_publication(
-                exact, proof_path=PROOF
+                exact, proof_path=proof
             ),
         )
         evaluated = evaluator.evaluate(raw)

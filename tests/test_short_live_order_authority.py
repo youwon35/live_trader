@@ -1,6 +1,7 @@
 """Only in-memory boundary tests: no live package startup, files or I/O."""
 from contextlib import contextmanager
 import ast
+from decimal import Decimal, InvalidOperation
 import importlib
 from pathlib import Path
 import sys
@@ -195,9 +196,11 @@ class AuthorityTests(unittest.TestCase):
 
     def test_actual_spot_builder_preserves_exact_client_id(self):
         tree = ast.parse((ROOT / "live_adapters.py").read_text(encoding="utf-8"))
-        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-                 and n.name in {"_binance_exact_spot_quote", "build_binance_spot_order_request"}]
+        helpers = {"_decimal_or_zero", "_binance_limit_price_text", "_binance_exact_spot_quote",
+                   "build_binance_spot_order_request"}
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in helpers]
         namespace = {"PreparedRequest": lambda **kwargs: types.SimpleNamespace(**kwargs),
+                     "Decimal": Decimal, "InvalidOperation": InvalidOperation,
                      "missing_env": lambda *_: [], "env_value": lambda key: "" if key == "BINANCE_BASE_URL" else "unit-test-placeholder",
                      "BINANCE_BASE_URL": "https://api.binance.com", "BINANCE_ORDER_ENDPOINT": "/api/v3/order",
                      "BINANCE_TEST_ORDER_ENDPOINT": "/api/v3/order/test", "normalize_side": lambda s: s.upper(),

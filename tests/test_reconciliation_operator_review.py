@@ -5,11 +5,13 @@ from contextlib import closing
 from datetime import datetime, timezone
 from email.message import Message
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import RLock
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +23,8 @@ from live_trader.operator_review import OperatorReviewStore
 from live_trader.reconciliation_review import acknowledge_review, configured_review_scopes, review_candidates, review_document
 from live_trader.functional_http_session import FunctionalHttpSessionAuthority, FunctionalHttpSessionError, APP_SESSION_COOKIE, CSRF_HEADER
 from live_trader.status_observation import broker_account_observation, completed_broker_poll_observations, broker_execution_read_coverage
+from trading_runtime.http_mutation import MutationRequestError, read_mutation_object
+from test_runtime_batch_glue import http_sets
 
 ROOT=Path(__file__).resolve().parents[1]
 SCOPES={'upbit':'a'*64,'binance':'b'*64}
@@ -169,12 +173,13 @@ class ReconciliationReviewTests(unittest.TestCase):
         self.assertEqual(review_candidates(self.data,SCOPES),[])
 
     def test_normal_account_read_binds_pre_read_identity_without_additional_reads(self):
-        env={'UPBIT_ACCESS_KEY':'before-key'};state={};calls=[]
+        env={'UPBIT_ACCESS_KEY':'before-key'};state={'account_configuration_revision':1};calls=[]
         expected=configured_review_scopes(env)
-        def synthetic_read(router, brokers):
+        def synthetic_read(router, brokers, **kwargs):
             calls.append(tuple(brokers));env['UPBIT_ACCESS_KEY']='after-key'
             return {'upbit':{'accounts':[{'broker_id':'upbit'}],'positions':[]}}
-        fn=state_fn('refresh_broker_reconciliation',{'STATE':state,'os':SimpleNamespace(environ=env),
+        fn=state_fn('refresh_broker_reconciliation',{'STATE':state,'os':SimpleNamespace(environ=env,getenv=env.get),
+            'ACCOUNT_OBSERVATION_LOCK':RLock(),
             'datetime':datetime,'LiveBrokerRouter':lambda:object(),'fetch_broker_snapshots':synthetic_read,
             'refresh_account_risk_budget':lambda rows:None})
         result=fn();self.assertEqual(result['account_review_scopes'],expected)
@@ -184,8 +189,9 @@ class ReconciliationReviewTests(unittest.TestCase):
         for changed_in_flight in (False,True):
             with self.subTest(changed=changed_in_flight),patch.dict(os.environ,{'UPBIT_ACCESS_KEY':'fixture-key'},clear=True):
                 expected=configured_review_scopes(os.environ)
-                state={'program_ledger':{},'new_entries_blocked':True}
+                state={'program_ledger':{},'new_entries_blocked':True,'account_configuration_revision':1}
                 ns={'datetime':datetime,'timezone':timezone,'time':time,'hashlib':hashlib,'json':json,
+                    'ACCOUNT_OBSERVATION_LOCK':RLock(),'os':os,
                     'completed_broker_poll_observations':completed_broker_poll_observations,'broker_execution_read_coverage':broker_execution_read_coverage,
                     'STATE':state,'LiveBrokerRouter':Mock(),'LIVE_EXECUTION_STREAMS':Mock(),'PROGRAM_LEDGER':Mock()}
                 ns['LIVE_EXECUTION_STREAMS'].drain.return_value=[]
@@ -201,7 +207,7 @@ class ReconciliationReviewTests(unittest.TestCase):
                 merge=state_fn('merge_broker_reconciliation_cache',{'STATE':state,'datetime':datetime,'timezone':timezone,'refresh_account_risk_budget':Mock()})
                 ns['merge_broker_reconciliation_cache']=merge
                 account={'broker_id':'upbit','account':'fixture-account','currency':'KRW','broker_cash':120}
-                def fetch(router,brokers):
+                def fetch(router,brokers,**kwargs):
                     if changed_in_flight:os.environ['UPBIT_ACCESS_KEY']='changed-key'
                     return {'upbit':{'events':[],'accounts':[account],'positions':[],'source':'upbit_accounts_poll'}}
                 ns['fetch_broker_snapshots']=Mock(side_effect=fetch);ns['deduplicate_execution_events']=lambda events:events
@@ -267,7 +273,8 @@ class ReconciliationReviewTests(unittest.TestCase):
         cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='LiveTraderHandler')
         node=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=='do_POST')
         calls=[];replies=[]
-        scope={'urlparse':urlparse,'sqlite3':sqlite3,'_FUNCTIONAL_STATUS_PATHS':frozenset(),'_FUNCTIONAL_MUTATION_PATHS':frozenset({'/api/reconciliation/review'}),
+        scope={**http_sets(),'urlparse':urlparse,'sqlite3':sqlite3,
+            'MutationRequestError':MutationRequestError,
             'state':SimpleNamespace(review_reconciliation_difference=lambda p:(calls.append(p) or {'ok':True}))}
         exec(compile(ast.Module(body=[node],type_ignores=[]),'review-handler-test','exec'),scope)
         authority=FunctionalHttpSessionAuthority.mint(host='127.0.0.1',port=18795)
@@ -278,8 +285,11 @@ class ReconciliationReviewTests(unittest.TestCase):
             except FunctionalHttpSessionError:
                 replies.append({'ok':False});return False
             return True
+        body = json.dumps(request_for(self.data)).encode("utf-8")
+        headers["Content-Length"] = str(len(body))
         request=SimpleNamespace(path='/api/reconciliation/review',headers=headers,_authorize_functional_http=authorize,
-            send_json=replies.append,read_json=lambda:request_for(self.data))
+            send_json=lambda data, **kwargs: replies.append(data),
+            read_json=lambda: read_mutation_object(headers, BytesIO(body)))
         scope['do_POST'](request);self.assertFalse(replies[-1]['ok']);self.assertEqual(calls,[])
         headers['Cookie']=f'{APP_SESSION_COOKIE}={authority.app_session_token}';headers[CSRF_HEADER]='wrong'
         scope['do_POST'](request);self.assertFalse(replies[-1]['ok']);self.assertEqual(calls,[])
@@ -290,11 +300,8 @@ class ReconciliationReviewTests(unittest.TestCase):
         scope['do_POST'](request);self.assertFalse(replies[-1]['ok']);self.assertEqual(len(calls),1)
 
     def test_native_review_route_registered_on_client_and_server(self):
-        tree=ast.parse((ROOT/'live_trader/server.py').read_text(encoding='utf-8'))
-        assignment=next(n for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='_FUNCTIONAL_MUTATION_PATHS' for t in n.targets))
-        self.assertIn('/api/reconciliation/review',ast.literal_eval(assignment.value.args[0]))
-        source=(ROOT/'src/api.js').read_text(encoding='utf-8')
-        block=source.split('const FUNCTIONAL_HTTP_MUTATION_PATHS = new Set([',1)[1].split(']);',1)[0]
-        self.assertIn('"/api/reconciliation/review"',block)
+        self.assertIn('/api/reconciliation/review',http_sets()["_FUNCTIONAL_MUTATION_PATHS"])
+        source=(ROOT/'src/reconciliationReviewApi.js').read_text(encoding='utf-8')
+        self.assertRegex(source,r"""request\(['"]/api/reconciliation/review['"],\s*\{method:\s*['"]POST['"]""")
 
 if __name__=='__main__':unittest.main()

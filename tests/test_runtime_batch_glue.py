@@ -19,10 +19,15 @@ def load_function(path, name, namespace, class_name=None):
 
 def http_sets():
     tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
-    return {node.targets[0].id: ast.literal_eval(node.value.args[0])
-            for node in tree.body if isinstance(node, ast.Assign)
-            and isinstance(node.targets[0], ast.Name) and node.targets[0].id in {
-                "_FUNCTIONAL_STATUS_PATHS", "_FUNCTIONAL_MUTATION_PATHS"}}
+    names = {"_FUNCTIONAL_STATUS_PATHS", "_FUNCTIONAL_MUTATION_PATHS", "_PORTFOLIO_CAPITAL_PATHS"}
+    definitions = [node for node in tree.body if isinstance(node, ast.Assign)
+                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names]
+    namespace = {"__builtins__": {"frozenset": frozenset}}
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(ROOT / "server.py"), "exec"), namespace)
+    budget_tree = ast.parse((ROOT / "deployment_budget_review.py").read_text(encoding="utf-8"))
+    budget_path = next(node.value for node in budget_tree.body if isinstance(node, ast.Assign)
+                       and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "PATH")
+    return {**{name: namespace[name] for name in names}, "DEPLOYMENT_BUDGET_REVIEW_PATH": ast.literal_eval(budget_path)}
 
 
 class Handler:

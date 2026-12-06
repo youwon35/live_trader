@@ -165,24 +165,40 @@ class RuntimeStartConsentTests(unittest.TestCase):
         self.session.lifecycle='RUNNING'
         state._arm_real_orders_for_runtime_start(self.session)
         self.session.lifecycle='STOPPING'
+        self.session.to_dict=lambda: {'profile':'crypto','deploymentId':'dep-one','metadata':self.session.metadata}
+        state.STATE['active_runtime_session_ids']={'runtime-one':'session-one'}
+        state.STATE['new_entries_blocked']=False
         self.governance.get_runtime_session.return_value=self.session
-        if governance_error: self.governance.get_runtime_session.side_effect=ValueError('offline journal unavailable')
+        self.governance.get_runtime_session.side_effect=(
+            [self.session, ValueError('offline journal unavailable')] if governance_error else None
+        )
         self.controller.snapshot.return_value={'runtimes':{'runtime-one':{'profileId':'crypto','running':True,'mode':'SMALL_LIVE','deploymentId':'dep-one'}}}
         self.controller.stop.return_value={'ok':False,'reason':'worker drain not acknowledged'}
         state._CONTINUOUS_STOP_SCOPE.plan={'cleanupKeys':{'runtime-one'} if cleanup else set()}
         try:
-            with patch('live_trader.account_runtime_governance.select_session_bindings',return_value=[('runtime-one',self.session)]):
-                return inspect.unwrap(state.stop_continuous_runtime)(runtime_id='runtime-one')
+            return inspect.unwrap(state.stop_continuous_runtime)(runtime_id='runtime-one')
         finally:
             del state._CONTINUOUS_STOP_SCOPE.plan
 
     def test_failed_stop_revokes_only_failed_session_even_if_journal_unavailable(self):
         for governance_error in (False,True):
-            with self.subTest(governance_error=governance_error):
-                self.assertFalse(self.stop_fixture(governance_error=governance_error)['ok'])
+            with self.subTest(governance_error=governance_error), patch('live_trader.order_coordination.LiveOrderCoordination') as lease:
+                lease.return_value.retirement_status.return_value={}
+                result=self.stop_fixture(governance_error=governance_error)
+                self.assertFalse(result['ok'])
                 self.assertEqual(state._REAL_ORDER_RUNTIME_AUTHORITIES,{'other-account'})
                 self.assertTrue(state.real_orders_enabled())
-        self.governance.transition_runtime_session.assert_called_with('session-one','FAILED',actor='live_trader.desktop',event_type='RUNTIME_STOP_FAILED',payload={'runtimeId':'runtime-one','detail':'worker drain not acknowledged'})
+                self.assertEqual(state.STATE['active_runtime_session_ids'],{'runtime-one':'session-one'})
+                self.governance.transition_runtime_session.assert_not_called()
+                lease.return_value.reconcile_stopped.assert_not_called()
+                if governance_error:
+                    lease.assert_not_called()
+                    self.assertTrue(state.STATE['new_entries_blocked'])
+                else:
+                    lease.return_value.retirement_status.assert_called_once_with('live-runtime:session-one')
+                    self.assertEqual(result['orderCoordination']['runtime-one'],{
+                        'stopVerified':False,'reason':'COORDINATION_EXACT_WORKER_STOP_UNVERIFIED',
+                    })
 
     def test_exact_cleanup_pending_preserves_authority_until_cleanup_retirement(self):
         self.assertFalse(self.stop_fixture(cleanup=True)['ok'])

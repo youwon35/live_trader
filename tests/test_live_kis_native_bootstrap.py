@@ -15,7 +15,8 @@ if not _SHARED_TESTS.is_dir():
     raise RuntimeError('Native Live tests require the matching monorepo shared test fixtures')
 if str(_SHARED_TESTS) not in sys.path:
     sys.path.insert(0,str(_SHARED_TESTS))
-from test_native_rest_initialization import rest_fixture
+import test_native_forward_bootstrap as shared_graph_fixture
+from test_native_rest_initialization import rest_fixture as shared_rest_fixture
 from trading_runtime.artifact_governance import stable_sha256,seal_strategy_artifact,seal_strategy_instance,seal_portfolio_artifact,assert_verified_portfolio_artifact
 from trading_runtime.continuous_runtime import ClosedBar,DurableRuntimeState,ContinuousRuntimeSupervisor
 from trading_runtime.market_clock_integrity import StickyMarketClockIntegrity
@@ -30,6 +31,17 @@ from live_trader.kis_native_public_preparation import PublicKisInitializationTra
 import live_trader.kis_native_public_preparation as public_preparation
 from live_trader.account_profiles import saved_account_profiles
 from live_trader.read_only_account import ReadOnlyBrokerReader
+
+
+def rest_fixture():
+    def seal_live_source(payload):
+        if payload.get('symbol') == '069500':
+            # Record the published ETF's test route before sealing its graph.
+            payload = {**payload, 'marketType': 'etf', 'brokerId': 'kis', 'sourceExchange': 'KRX'}
+        return seal_strategy_artifact(payload)
+
+    with patch.object(shared_graph_fixture, 'seal_strategy_artifact', side_effect=seal_live_source):
+        return shared_rest_fixture()
 
 
 class Clock:

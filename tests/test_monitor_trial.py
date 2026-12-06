@@ -1,7 +1,6 @@
 from __future__ import annotations
 from copy import deepcopy
 import importlib.util
-import ast
 import types
 from urllib.parse import urlparse
 from unittest.mock import Mock
@@ -12,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import test_paper_candidate_inbox as base
+from test_runtime_batch_glue import http_sets, load_function
 from trading_runtime.artifact_governance import seal_strategy_artifact, seal_strategy_instance, seal_portfolio_artifact, artifact_reference, assert_verified_strategy_instance, DeploymentStore, EvidenceStore, stable_sha256
 from trading_runtime.paper_live_contract import validate_paper_live_evidence
 
@@ -93,16 +93,13 @@ class MonitorTrialTests(unittest.TestCase):
   inbox=base.service.list_paper_candidates(roots=[self.root]);self.assertEqual("BLOCKED",inbox["candidates"][0]["status"]);self.assertFalse(inbox["canImport"])
 
  def test_trial_post_requires_native_authorization_before_body_and_no_snapshot_hook(self):
-  tree=ast.parse((base.APP_ROOT/"live_trader/server.py").read_text(encoding="utf-8-sig"))
-  method=next(node for cls in tree.body if isinstance(cls,ast.ClassDef) for node in cls.body if isinstance(node,ast.FunctionDef) and node.name=="do_POST")
-  paths_node=next(node.value for node in tree.body if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=="_FUNCTIONAL_MUTATION_PATHS" for target in node.targets))
-  paths=eval(compile(ast.Expression(paths_node),"<paths>","eval"),{"frozenset":frozenset})
-  run=Mock(return_value={"ok":True,"authorizationGranted":False});namespace={"urlparse":urlparse,"_FUNCTIONAL_STATUS_PATHS":set(),"_FUNCTIONAL_MUTATION_PATHS":paths,"state":types.SimpleNamespace(run_local_monitor_trial=run)}
-  cls=ast.ClassDef(name="Handler",bases=[],keywords=[],body=[method],decorator_list=[]);ast.fix_missing_locations(cls)
-  exec(compile(ast.Module(body=[cls],type_ignores=[]),"<isolated-http>","exec"),namespace)
-  handler=namespace["Handler"]();handler.path="/api/monitor-trial/run";handler.read_json=Mock(return_value={"fixture":True});handler.send_json=Mock();handler._authorize_functional_http=Mock(return_value=False)
-  handler.do_POST();handler._authorize_functional_http.assert_called_once_with(require_origin=True);handler.read_json.assert_not_called();run.assert_not_called()
-  handler._authorize_functional_http.return_value=True;handler.do_POST();run.assert_called_once_with({"fixture":True});handler.send_json.assert_called_once_with({"ok":True,"authorizationGranted":False})
+  run=Mock(return_value={"ok":True,"authorizationGranted":False})
+  namespace={**http_sets(),"urlparse":urlparse,"state":types.SimpleNamespace(run_local_monitor_trial=run)}
+  post=load_function(base.APP_ROOT/"live_trader/server.py","do_POST",namespace,"LiveTraderHandler")
+  handler=types.SimpleNamespace(path="/api/monitor-trial/run",read_json=Mock(return_value={"fixture":True}),
+   send_json=Mock(),_authorize_functional_http=Mock(return_value=False))
+  post(handler);handler._authorize_functional_http.assert_called_once_with(require_origin=True);handler.read_json.assert_not_called();run.assert_not_called()
+  handler._authorize_functional_http.return_value=True;post(handler);run.assert_called_once_with({"fixture":True});handler.send_json.assert_called_once_with({"ok":True,"authorizationGranted":False})
  def test_duplicate_streams_are_not_silently_replaced_by_first_samples(self):
   path=self.root/"portfolios/portfolio.json";payload=json.loads(path.read_text());payload["strategyInstances"].append(deepcopy(payload["strategyInstances"][0]));base.write(path,seal_portfolio_artifact(payload))
   self.assertFalse(self.row()["canRun"])

@@ -1,0 +1,239 @@
+{
+  "evidence": {
+    "schemaVersion": "trading-evidence-v1",
+    "evidenceType": "paper-portfolio",
+    "evidenceId": "paper-production-v2",
+    "strategyArtifact": {
+      "artifactId": "strategy-paper-production-v2",
+      "artifactHash": "167e49e1182fb01cca416ee3d04af436bcea97f5a04d015d70eb932c90f0327e",
+      "contentHash": "25890759215d2033afb1827a17e7e262edd14890b838b4d59ab3f8d1151d3401"
+    },
+    "portfolioRequired": false,
+    "portfolioArtifact": null,
+    "deploymentId": "paper-governance-production-v2",
+    "runtimeVersion": "paper-trader-governance-v2",
+    "startedAt": "2026-06-01T00:00:00.000000+00:00",
+    "endedAt": "2026-07-01T00:00:00.000000Z",
+    "status": "submitted",
+    "result": "PASS",
+    "orderCount": 5,
+    "filledCount": 5,
+    "rejectedCount": 0,
+    "targetWeight": 1.0,
+    "metrics": {
+      "returnPct": 1.25,
+      "maxDrawdownPct": -0.75,
+      "paperOrderCount": 5,
+      "forwardTickCount": 30,
+      "forwardObservedDays": 30,
+      "forwardElapsedSeconds": 2592000,
+      "forwardRegimeCount": 2,
+      "recoveryVerified": true,
+      "reconciliationMismatches": 0,
+      "dataQualityFailures": 0,
+      "implementationMismatch": false,
+      "boundaryCoverage": {
+        "schemaVersion": "paper-forward-boundary-coverage-v2",
+        "provider": "binance",
+        "venue": "CONTINUOUS_24X7",
+        "calendarId": "24X7",
+        "instrumentId": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "timeframe": "1d",
+        "qualificationEpochStartedAt": "2026-06-01T00:00:00.000000+00:00",
+        "qualificationEpochHash": "5d4f90aeed2e46e2efb986ff92f2764877a4b683c094c6e2ac33a0c5c31eb347",
+        "windowStart": "2026-06-01T00:00:00.000000+00:00",
+        "windowEnd": "2026-07-01T00:00:00.000000Z",
+        "expectedClosedBoundaryCount": 30,
+        "observedPromotionEligibleBoundaryCount": 30,
+        "coverageRatio": 1.0,
+        "minimumCoverageRatio": 0.98,
+        "maximumConsecutiveMissedBoundaries": 0,
+        "maximumAllowedConsecutiveMissedBoundaries": 2,
+        "excludedRecoveryOrIneligibleCount": 0,
+        "contentHash": "5a95b552be9547cac1c8b74794cf2b6f31146f5391a5acbcc8ef8646c3b6e459"
+      }
+    },
+    "details": {
+      "paperQualification": {
+        "schemaVersion": "paper-live-qualification-v1",
+        "evidence": {
+          "schemaVersion": "paper-evidence-bundle-v1",
+          "evidenceId": "paper-production-v2",
+          "version": 1,
+          "sessionId": "paper-session-production-v2",
+          "deploymentId": "paper-governance-production-v2",
+          "deploymentManifestHash": "d759c3e57bfb0605a4743637909647bd8c877fd82a7271e1a68f5de81fa8497b",
+          "strategyArtifactHash": "167e49e1182fb01cca416ee3d04af436bcea97f5a04d015d70eb932c90f0327e",
+          "portfolioArtifactHash": "",
+          "financeGate": "PASS",
+          "operationsGate": "PASS",
+          "overallGate": "PASS",
+          "runtimeIdentity": {
+            "simulatorProfile": "LOCAL_PAPER_NEXT_OPEN_V3",
+            "simulatorVersion": "3",
+            "riskProfile": "paper-risk-v1",
+            "riskVersion": "1",
+            "dataProfile": "closed-bar-open-boundary-v1",
+            "dataVersion": "1",
+            "randomSeed": 7
+          },
+          "createdAt": "2026-07-01T00:00:00.000000+00:00",
+          "finance": {
+            "returnPct": 1.25
+          },
+          "operations": {
+            "recoveryVerified": true,
+            "promotionQualification": {
+              "schemaVersion": "paper-live-promotion-qualification-v1",
+              "paperOrderCount": 5,
+              "filledCount": 5,
+              "rejectedCount": 0,
+              "forwardTickCount": 30,
+              "forwardObservedDays": 30,
+              "forwardElapsedSeconds": 2592000,
+              "forwardRegimeCount": 2,
+              "recoveryVerified": true,
+              "reconciliationMismatches": 0,
+              "dataQualityFailures": 0,
+              "implementationMismatch": false,
+              "boundaryCoverageHash": "5a95b552be9547cac1c8b74794cf2b6f31146f5391a5acbcc8ef8646c3b6e459"
+            }
+          },
+          "diagnostics": [],
+          "previousContentHash": "",
+          "contentHash": "85af844fd747ab37e53ce9ec29c0f2780261f8cebba58a0dc7ac63dbb2da8a0b"
+        },
+        "publication": {
+          "schemaVersion": "paper-live-candidate-publication-v2",
+          "publicationId": "live-candidate-85af844fd747ab37e53ce9ec-v2",
+          "evidenceId": "paper-production-v2",
+          "evidenceVersion": 1,
+          "evidenceContentHash": "85af844fd747ab37e53ce9ec29c0f2780261f8cebba58a0dc7ac63dbb2da8a0b",
+          "sessionId": "paper-session-production-v2",
+          "paperGovernanceDeploymentId": "paper-governance-production-v2",
+          "deploymentManifestHash": "d759c3e57bfb0605a4743637909647bd8c877fd82a7271e1a68f5de81fa8497b",
+          "strategyArtifactId": "strategy-paper-production-v2",
+          "strategyArtifactHash": "167e49e1182fb01cca416ee3d04af436bcea97f5a04d015d70eb932c90f0327e",
+          "strategyInstanceId": "standalone:strategy-paper-production-v2",
+          "portfolioRequired": false,
+          "portfolioArtifactId": "",
+          "portfolioArtifactHash": "",
+          "portfolioInstanceId": "",
+          "finalReconciliationSealId": "paper-final-reconciliation-26c078347554b76f88cb10f2586fe1de",
+          "finalReconciliationContentHash": "26c078347554b76f88cb10f2586fe1de8530225f18e8b23038ff9d7c91d48c3f",
+          "sourceSelectionHash": "1832eb1a5a7d90ead5dca1beb2c74e2e523a8255bf67a57779c37ef4124c6406",
+          "forwardScopeHash": "68eb437afe551c0327491879dcf648c1e79bb51ea08b4d610f81148ad0dd1db5",
+          "publishedAt": "2026-07-01T00:00:00.000000+00:00",
+          "status": "LIVE_CANDIDATE_EVIDENCE_ONLY",
+          "tradingEnabled": false,
+          "authorizationGranted": false,
+          "publicationHash": "939a25554708824056f6e9fc122691a1152855dfef82b943acee82176b0014ea"
+        },
+        "finalReconciliation": {
+          "schemaVersion": "paper-final-position-reconciliation-v2",
+          "sessionId": "paper-session-production-v2",
+          "deploymentId": "paper-governance-production-v2",
+          "deploymentManifestHash": "d759c3e57bfb0605a4743637909647bd8c877fd82a7271e1a68f5de81fa8497b",
+          "ledgerGeneration": 1,
+          "runtimeStatus": {
+            "runtimeKey": "d9908fd95d50a399af9f66cd",
+            "contentHash": "233a8728597665f5a8db44b7bfb2018aec7a51b755996300a66d63347ec0d653",
+            "phase": "STOPPED",
+            "running": false,
+            "pendingBarCount": 0,
+            "pendingOpenBoundaryCount": 0,
+            "pendingEventCount": 0,
+            "sessionId": "paper-session-production-v2",
+            "deploymentManifestHash": "d759c3e57bfb0605a4743637909647bd8c877fd82a7271e1a68f5de81fa8497b",
+            "ledgerGeneration": 1
+          },
+          "ledger": {
+            "sessionLedgerHash": "2baeada518ba65a4d8d86c3cdb422605a757fa6cd48b77aa1fe75e8afcc83f12",
+            "headHash": "0c4d1e286e84fa3df1ceef45346c43e1f97b9059016c8d6a7810a97fd2d8fdcc",
+            "workingOrderCount": 0
+          },
+          "intent": {
+            "source": "PENDING_INTENT_V3",
+            "headHash": "5f96b36ad30d9957bc5dcedaf6680ea827bdab586452710241f996f2f9ac1b18",
+            "terminalResolutionHash": "ffd48b4a3dbac4d62f658eda64d1fb91d052f62561c5a726a3fdc37055425247",
+            "nonTerminalCount": 0,
+            "ambiguousCount": 0
+          },
+          "reconciliation": {
+            "internalSnapshotHash": "56733c5273f6ce98a816e73ae354253eecc9aa7c30f925eea243f06327a4daba",
+            "brokerSnapshotHash": "6a12b4049fc0122917ff54d7e502d2ec9e077fde4507e89dcbe3e63e84187df6",
+            "linesHash": "4afb8451a79d461abbb0d785c15472e655a992f7ab100f18b5a7c0c475562fab",
+            "matched": true,
+            "mismatchCount": 0,
+            "positionFlat": true,
+            "internalPositionCount": 0,
+            "brokerPositionCount": 0,
+            "internalNetPosition": 0.0,
+            "brokerNetPosition": 0.0
+          },
+          "trace": {
+            "lastEventHash": "a1db080070c651d44e34f45a42fa9241e161bdc66a96a25884e2b409604a1524",
+            "sourceSelectionHash": "1832eb1a5a7d90ead5dca1beb2c74e2e523a8255bf67a57779c37ef4124c6406"
+          },
+          "finalizedAt": "2026-07-01T00:00:00.000000+00:00",
+          "sealId": "paper-final-reconciliation-26c078347554b76f88cb10f2586fe1de",
+          "contentHash": "26c078347554b76f88cb10f2586fe1de8530225f18e8b23038ff9d7c91d48c3f"
+        },
+        "forwardScope": {
+          "schemaVersion": "paper-forward-scope-v2",
+          "paperGovernanceDeploymentId": "paper-governance-production-v2",
+          "sessionId": "paper-session-production-v2",
+          "deploymentManifestHash": "d759c3e57bfb0605a4743637909647bd8c877fd82a7271e1a68f5de81fa8497b",
+          "ledgerGeneration": 1,
+          "strategyArtifactId": "strategy-paper-production-v2",
+          "strategyArtifactHash": "167e49e1182fb01cca416ee3d04af436bcea97f5a04d015d70eb932c90f0327e",
+          "strategyInstanceId": "standalone:strategy-paper-production-v2",
+          "portfolioRequired": false,
+          "portfolioArtifactId": "",
+          "portfolioArtifactHash": "",
+          "portfolioInstanceId": "",
+          "forwardEvidencePortfolioHash": "0f80ba73682022284eda82e1996a1a66695cd98e59e93b8f8b99b81304511d63",
+          "qualificationEpochStartedAt": "2026-06-01T00:00:00.000000+00:00",
+          "qualificationEpochHash": "5d4f90aeed2e46e2efb986ff92f2764877a4b683c094c6e2ac33a0c5c31eb347",
+          "sessionLedgerHash": "2baeada518ba65a4d8d86c3cdb422605a757fa6cd48b77aa1fe75e8afcc83f12",
+          "sourceSelectionHash": "1832eb1a5a7d90ead5dca1beb2c74e2e523a8255bf67a57779c37ef4124c6406",
+          "executionPolicy": "continuous-live-forward-next-open-v3",
+          "contentHash": "68eb437afe551c0327491879dcf648c1e79bb51ea08b4d610f81148ad0dd1db5"
+        },
+        "bindingHash": "0afdb9e01f5b8aa37f364129a66b1b2ae8d8757f58839b85086943ee223d6dfd"
+      },
+      "evidencePolicy": {
+        "promotionSource": "continuous-live-forward-next-open-v3"
+      }
+    },
+    "createdAt": "2026-07-01T00:00:00.000000+00:00",
+    "integrity": {
+      "schemaVersion": "evidence-lock-v1",
+      "algorithm": "sha256",
+      "contentHash": "4dc461ab077991cf4fdbc4ff2ca4e153efbccfbeabd67da5df2c27adca019d81"
+    }
+  },
+  "artifact": {
+    "id": "strategy-paper-production-v2",
+    "artifactType": "strategy",
+    "schemaVersion": "strategy-artifact-v1",
+    "name": "Paper production v2 integration",
+    "plugin": "moving_average_cross",
+    "symbol": "BTCUSDT",
+    "timeframe": "1d",
+    "parameters": {
+      "shortMa": 3,
+      "longMa": 5
+    },
+    "artifactLock": {
+      "schemaVersion": "strategy-artifact-lock-v2",
+      "artifactType": "strategy",
+      "hashAlgorithm": "sha256",
+      "canonicalization": "trading-runtime-canonical-json-v1",
+      "payloadSchemaVersion": "execution-artifact-payload-v1",
+      "artifactHash": "167e49e1182fb01cca416ee3d04af436bcea97f5a04d015d70eb932c90f0327e",
+      "lockId": "strategy-lock-167e49e1182fb01cca416ee3"
+    }
+  }
+}

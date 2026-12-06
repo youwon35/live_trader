@@ -4017,6 +4017,8 @@ class OrderGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             self.use_temp_program_ledger(temp_dir)
             try:
+                clock = Mock(wraps=state.time)
+                clock.monotonic.return_value = 100.0
                 with patch("live_trader.state.LiveBrokerRouter", return_value=fake_router), patch.object(
                     state.LIVE_EXECUTION_STREAMS,
                     "drain",
@@ -4029,16 +4031,14 @@ class OrderGateTest(unittest.TestCase):
                     state.LIVE_CONTINUOUS_CONTROLLER,
                     "snapshot",
                     return_value={"running": False, "profiles": {}},
-                ), patch(
-                    "live_trader.state.time.monotonic",
-                    side_effect=[100.0, 110.0],
-                ), patch(
+                ), patch.object(state, "time", clock), patch(
                     "live_trader.state.append_audit",
                 ), patch(
                     "live_trader.state.snapshot",
                     return_value={},
                 ):
                     first = state.poll_execution_events("all", force_snapshot=False)
+                    clock.monotonic.return_value = 110.0
                     second = state.poll_execution_events("all", force_snapshot=False)
             finally:
                 self.restore_temp_program_ledger()

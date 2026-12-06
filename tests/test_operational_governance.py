@@ -170,6 +170,24 @@ class OperationalGovernanceStoreTests(unittest.TestCase):
         self.assertEqual(manifest.account_fingerprint, digest("caller-derived-account-fingerprint"))
         self.assertNotIn(b"12345678", self.database_path.read_bytes())
 
+    def test_only_opaque_deployment_store_account_binding_is_persisted(self) -> None:
+        fingerprint = digest("synthetic-kis-binding")
+        binding = {"source": "deployment-store", "accountId": f"live-account:kis:{fingerprint}"}
+        manifest = self.create_manifest(metadata={"deploymentBinding": binding})
+        persisted = self.store.get_deployment_manifest_by_hash(manifest.manifest_hash)
+        self.assertEqual(persisted.metadata["deploymentBinding"], binding)
+
+        rejected_metadata = (
+            {"credentials": binding},
+            {"deploymentBinding": {**binding, "source": "normalized-context"}},
+            {"deploymentBinding": {**binding, "accountId": "12345678-01"}},
+            {"deploymentBinding": {**binding, "accountId": f"live-account:unknown:{fingerprint}"}},
+            {"deploymentBinding": {**binding, "accountId": f"live-account:kis:{fingerprint[:-1]}"}},
+        )
+        for metadata in rejected_metadata:
+            with self.subTest(metadata=metadata), self.assertRaisesRegex(ValueError, "raw account identifier"):
+                self.create_manifest(metadata=metadata)
+
     def test_preflight_status_and_expiry_are_fail_closed(self) -> None:
         manifest = self.create_manifest()
         snapshot = self.create_pass_preflight(manifest, ttl_seconds=60)

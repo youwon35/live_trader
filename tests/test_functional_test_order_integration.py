@@ -673,6 +673,11 @@ class FunctionalTestOrderIntegrationTest(unittest.TestCase):
                 "functional_test_runtime_dispatch_allowed",
                 return_value=(True, "functional-test-runtime-authorized", {}),
             ),
+            # This mock only supplies the upstream market-data decision; the
+            # bound Source/clock readers have their own integration suite.
+            patch.object(
+                state, "runtime_market_integrity_dispatch_allowed", return_value=(True, ""),
+            ),
             patch.object(
                 state,
                 "current_live_canary_scope",

@@ -66,6 +66,7 @@ INCIDENT_SCOPE_TYPES = frozenset(
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DEPLOYMENT_ACCOUNT_BINDING_RE = re.compile(r"live-account:(?:binance|kis|toss|upbit):[0-9a-f]{64}")
 _FORBIDDEN_ACCOUNT_KEYS = frozenset(
     {
         "account",
@@ -153,13 +154,21 @@ def _assert_no_raw_account_material(value: Any, path: str = "payload") -> None:
     if isinstance(value, Mapping):
         for key, item in value.items():
             normalized = _normalized_key(key)
-            if (
+            raw_account_key = (
                 normalized in _FORBIDDEN_ACCOUNT_KEYS
                 or (
                     normalized.endswith(("accountid", "accountno", "accountnumber"))
                     and "fingerprint" not in normalized
                 )
-            ):
+            )
+            opaque_deployment_binding = (
+                path == "metadata.deploymentBinding"
+                and key == "accountId"
+                and value.get("source") == "deployment-store"
+                and isinstance(item, str)
+                and _DEPLOYMENT_ACCOUNT_BINDING_RE.fullmatch(item) is not None
+            )
+            if raw_account_key and not opaque_deployment_binding:
                 raise ValueError(
                     f"{path}.{key} may not contain a raw account identifier; "
                     "pass accountFingerprint instead"

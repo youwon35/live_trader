@@ -403,6 +403,13 @@ class LiveCoordinationTests(unittest.TestCase):
         original = {**self.intent, "symbol": "sol-usdt", "side": "SELL", "quantity": "1.234567"}
         normalized = {**original, "symbol": "SOLUSDT", "quantity": "1.234", "qty": "1.234"}
         before = dict(original)
+        reads = FakePortfolioRiskReads("synthetic-key", "synthetic-secret", lambda: {})
+        exchange_info = reads.spot_market_rules("SOLUSDT")
+        for market_filter in exchange_info["symbols"][0]["filters"]:
+            if market_filter["filterType"] in {"LOT_SIZE", "MARKET_LOT_SIZE"}:
+                market_filter.update(minQty="0.001", stepSize="0.001")
+        reads.responses["/api/v3/exchangeInfo"] = exchange_info
+        reads.attach(self.enterContext(ExitStack()))
         wires = []
         def send(builder, **_):
             wires.append(builder().query)
@@ -416,6 +423,7 @@ class LiveCoordinationTests(unittest.TestCase):
              patch("live_trader.short_live_order_authority.validate_short_live_native_payload"), \
              patch("live_trader.short_live_order_authority.validate_short_live_normalized_payload"):
             router.place_order(original)
+        self.assertIn(("binance", "/api/v3/exchangeInfo"), reads.paths)
         receipt = self.c.list_owned(owner_id=owner)["intents"][0]
         proof = router._order_coordination.retirement_journal.proof(owner, receipt["intentId"])
         self.assertEqual(wires[0]["symbol"], proof["symbol"])

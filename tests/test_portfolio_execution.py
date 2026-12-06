@@ -596,6 +596,8 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
                 ),
                 patch.object(state, "snapshot", return_value={}),
                 patch.object(state, "append_audit"),
+                patch.object(state, "runtime_market_integrity_dispatch_allowed", return_value=(True, "")),
+                patch.object(state, "refresh_kis_scoped_runtime_preflight", return_value={"ok": True}) as refresh,
                 patch.object(
                     state,
                     "submit_order_intent",
@@ -618,8 +620,9 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
             state.STATE.clear()
             state.STATE.update(original_state)
 
-        submit.assert_called_once()
+        self.assertEqual(1, submit.call_count, result)
         intent = submit.call_args.args[1]
+        refresh.assert_called_once_with(intent)
         self.assertEqual("BUY", intent.side)
         self.assertEqual(2.0, intent.quantity)
         self.assertTrue(intent.metadata["multi_strategy"])
@@ -695,6 +698,8 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
                 ),
                 patch.object(state, "snapshot", return_value={}),
                 patch.object(state, "append_audit"),
+                patch.object(state, "runtime_market_integrity_dispatch_allowed", return_value=(True, "")),
+                patch.object(state, "refresh_kis_scoped_runtime_preflight", return_value={"ok": True}) as refresh,
                 patch.object(
                     state,
                     "submit_order_intent",
@@ -710,14 +715,15 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
                     },
                 ) as submit,
             ):
-                controller._handle_cycle(
+                result = controller._handle_cycle(
                     SimpleNamespace(decisions=(buy, sell))
                 )
         finally:
             state.STATE.clear()
             state.STATE.update(original_state)
 
-        submit.assert_called_once()
+        self.assertEqual(1, submit.call_count, result)
+        refresh.assert_called_once_with(submit.call_args.args[1])
         intent = submit.call_args.args[1]
         self.assertEqual("BUY", intent.side)
         self.assertEqual(2.0, intent.quantity)

@@ -25,6 +25,9 @@ from trading_runtime.artifact_governance import (
     compute_strategy_artifact_hash, compute_strategy_instance_hash,
 )
 from trading_runtime.continuous_runtime import ClosedBar, OpenBoundary
+from trading_runtime.cash_reservations import CashReservationEvidence, cash_order_cost_units
+from trading_runtime.order_coordination import OrderCoordinator, currency_units
+from trading_runtime.portfolio_risk import configure_binance_risk_limits
 
 ROOT=Path(__file__).resolve().parents[1] / "live_trader"
 PKG="_short_live_composition_tests"
@@ -141,11 +144,15 @@ class CompositionFixture:
         self.selections=[{key:row[key] for key in ("selectionKey","artifactFileSha256","instanceFileSha256")} for row in rows]
         if not rows or any(row["blockers"] for row in rows): raise AssertionError(rows)
         self.budget=adapter_module.SharedExchangeBudget()
-        from trading_runtime.order_coordination import OrderCoordinator
         self.coordinator=OrderCoordinator(root/"order-coordination.sqlite3",clock=lambda:self.now.timestamp())
+        if route.startswith("BINANCE"):
+            configure_binance_risk_limits(self.coordinator, spot_account=self.spot_account(),
+                credential_id=os.environ["BINANCE_API_KEY"], gross_limit="100000000", margin_limit="200000",
+                expected_revision=0)
         def broker_factory(selected):
             if selected!=route: raise AssertionError(selected)
-            router=router_module.LiveBrokerRouter(order_coordinator=self.coordinator)
+            cash_settings = {"cash_proof_reader": self.kis_cash_proof} if route == "KIS_KR_CASH" else {}
+            router=router_module.LiveBrokerRouter(order_coordinator=self.coordinator, **cash_settings)
             transport=adapter_module.OfficialBrokerTransport(router,enabled_reader=lambda:True,order_reader=self.read_order)
             protection_transport=protection_module.FuturesProtectionTransport(router,clock=lambda:self.now.timestamp())
             original_submit=transport.submit_authorized
@@ -171,6 +178,31 @@ class CompositionFixture:
             lambda manifest:native_module.NativeFeed(manifest,{}),root/"session-store",clock=lambda:self.now,
             monotonic=lambda:self.mono,clock_guard=lambda _:{"ready":True,"blockers":[]},
             owner_is_alive=lambda:self.alive,background=False)
+
+    def kis_cash_proof(self, wire):
+        if (wire.broker, wire.currency, wire.symbol) != ("kis", "KRW", self.symbol):
+            raise AssertionError("Unexpected synthetic KIS cash scope")
+        fee_ceiling = wire.quantity * wire.limit_price * Decimal("0.001")
+        return CashReservationEvidence(wire.broker, wire.account_identity, wire.currency, 8, wire.request_hash,
+            self.coordinator.clock(), currency_units("200000", unit_scale=8), 0, "a" * 64, "b" * 64,
+            cash_order_cost_units(wire.quantity, wire.limit_price, fee_ceiling, unit_scale=8))
+
+    def spot_account(self):
+        assets = {"USDT": self.quote_balance, **self.external_assets}
+        if self.route == "BINANCE_SPOT":
+            assets["BTC"] = self.position
+        return {"accountType": "SPOT", "uid": 64738201, "permissions": ["SPOT"], "canTrade": True,
+                "balances": [{"asset": asset, "free": str(amount), "locked": "0"} for asset, amount in assets.items()]}
+
+    def binance_exchange_info(self, futures):
+        lot = {"minQty": "1", "maxQty": "1000000", "stepSize": "1"}
+        notional = {"notional": "1"} if futures else {"minNotional": "1", "applyToMarket": False, "avgPriceMins": 0}
+        return {"symbols": [{"symbol": "BTCUSDT", "baseAsset": "BTC", "quoteAsset": "USDT", "status": "TRADING",
+                             "contractType": "PERPETUAL", "orderTypes": ["LIMIT", "MARKET"],
+                             "isSpotTradingAllowed": True, "permissionSets": [["SPOT"]],
+                             "filters": [{"filterType": "PRICE_FILTER", "minPrice": "0", "maxPrice": "1000000", "tickSize": "0.01"},
+                                         {"filterType": "LOT_SIZE", **lot}, {"filterType": "MARKET_LOT_SIZE", **lot},
+                                         {"filterType": "MIN_NOTIONAL", **notional}]}]}
 
     def snapshot(self,route,symbols):
         if route!=self.route or list(symbols)!=[self.symbol]: raise AssertionError((route,symbols))
@@ -233,7 +265,13 @@ class CompositionFixture:
         self.calls.append((method,parsed.path))
         if method=="GET":
             if parsed.path.endswith("/exchangeInfo"):
-                payload={"symbols":[{"symbol":"BTCUSDT","filters":[{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"1000000"},{"filterType":"MARKET_LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"1000000"},{"filterType":"MIN_NOTIONAL","minNotional":"1"}]}]}
+                payload=self.binance_exchange_info(parsed.path.startswith("/fapi/"))
+            elif parsed.path=="/api/v3/account": payload=self.spot_account()
+            elif parsed.path=="/sapi/v1/account/apiRestrictions": payload={"enableSpotAndMarginTrading":True,"enableFutures":True}
+            elif parsed.path=="/fapi/v1/accountConfig": payload={"canTrade":True,"multiAssetsMargin":False}
+            elif parsed.path in {"/api/v3/openOrders", "/fapi/v1/openOrders"}: payload=[]
+            elif parsed.path=="/fapi/v1/openAlgoOrders": payload=[deepcopy(row) for row in self.algos.values() if row["algoStatus"]=="NEW"]
+            elif parsed.path=="/api/v3/ticker/price": payload=[{"symbol": symbol, "price":"1000"} for symbol in ("BTCUSDT","ETHUSDT")]
             elif parsed.path.endswith("/positionSide/dual"): payload={"dualSidePosition":self.position_mode=="HEDGE"}
             elif parsed.path.endswith("/symbolConfig"): payload=[{"symbol":"BTCUSDT","marginType":"ISOLATED","leverage":self.futures_policy["leverage"]}]
             elif parsed.path.endswith("/premiumIndex"): payload={"symbol":"BTCUSDT","markPrice":"1000","indexPrice":"1000",
@@ -241,8 +279,12 @@ class CompositionFixture:
             elif parsed.path.endswith("/leverageBracket"): payload=[{"symbol":"BTCUSDT","brackets":[{
                 "notionalFloor":"0","notionalCap":"100000000","initialLeverage":150,"maintMarginRatio":"0.001","cum":"0"}]}]
             elif parsed.path.endswith("/commissionRate"): payload={"symbol":"BTCUSDT","makerCommissionRate":"0.0001" if self.synthetic_high_leverage else "0.001","takerCommissionRate":"0.0001" if self.synthetic_high_leverage else "0.001"}
-            elif parsed.path.endswith("/positionRisk"): payload=[{"symbol":"BTCUSDT","positionSide":self.direction.upper() if self.position_mode=="HEDGE" else "BOTH",
-                "positionAmt":str(self.position),"notional":str(self.position*1000),"markPrice":"1000"}]
+            elif parsed.path.endswith("/positionRisk"):
+                size=self.position if self.route=="BINANCE_USDM_FUTURES" else Decimal(0)
+                margin=str(abs(size)*1000/self.futures_policy["leverage"])
+                payload=[{"symbol":"BTCUSDT","positionSide":self.direction.upper() if self.position_mode=="HEDGE" else "BOTH",
+                    "positionAmt":str(size),"notional":str(size*1000),"markPrice":"1000", "marginAsset":"USDT",
+                    "positionInitialMargin":margin,"isolatedWallet":margin,"openOrderInitialMargin":"0"}]
             elif parsed.path=="/fapi/v1/algoOrder":
                 if self.unknown_protection_read: raise TimeoutError("SYNTHETIC PROTECTION READ UNKNOWN")
                 matches=[row for row in self.algos.values() if
@@ -333,8 +375,10 @@ class ShortLiveCompositionTests(unittest.TestCase):
         self.enter(patch.object(router_module,"datetime",FixtureDateTime))
         self.environ={"KIS_APP_KEY":"SYNTHETIC-ONLY-KEY","KIS_APP_SECRET":"SYNTHETIC-ONLY-SECRET",
             "KIS_ACCOUNT_NO":"12345678","KIS_ACCOUNT_PRODUCT_CODE":"01","KIS_ENV":"real","LIVE_TRADER_ENABLE_REAL_ORDERS":"true",
+            "KIS_OVERSEAS_FUNDING_MODE":"FOREIGN_CASH",
             "BINANCE_API_KEY":"SYNTHETIC-ONLY-KEY","BINANCE_API_SECRET":"SYNTHETIC-ONLY-SECRET",
-            "UPBIT_ACCESS_KEY":"SYNTHETIC-ONLY-KEY","UPBIT_SECRET_KEY":"SYNTHETIC-ONLY-SECRET"}
+            "UPBIT_ACCESS_KEY":"SYNTHETIC-ONLY-KEY","UPBIT_SECRET_KEY":"SYNTHETIC-ONLY-SECRET",
+            "USERPROFILE":str(self.root),"LOCALAPPDATA":str(self.root / "local"),"APPDATA":str(self.root / "roaming")}
         self.enter(patch.dict(os.environ,self.environ,clear=True))
         self.enter(patch.object(emergency,"emergency_stop_status",return_value={"active":False,"durable":True,"revision":"fixture-revision"}))
         authority._reset_for_tests(); self.addCleanup(authority._reset_for_tests)
@@ -392,13 +436,27 @@ class ShortLiveCompositionTests(unittest.TestCase):
                         self.assertGreater(row["notionalExposureKrw"],row["committedCapitalKrw"])
                         self.assertEqual("NEW",row["protections"][0]["status"])
                         self.assertTrue(row["protections"][0]["verified"])
+                    if route == "KIS_KR_CASH":
+                        owner = f.adapters[-1]._coordination_owner
+                        intent_key = f.mutations[0]["order"]["clientOrderId"]
+                        reserved = f.coordinator.find_intent(owner_id=owner, intent_key=intent_key)
+                        self.assertGreater(reserved["reservationUnits"], 0)
                     terminal=f.service.stop({"reason":"SYNTHETIC TEST COMPLETE"})["runtime"]
-                    self.assertTrue(terminal["terminalVerified"],terminal)
+                    if route == "KIS_KR_CASH":
+                        self.assertFalse(terminal["terminalVerified"], terminal)
+                        self.assertIn("KIS_KR_CASH:RECONCILIATION_UNKNOWN", terminal["blockers"])
+                        self.assertIn("CLEANUP_ORDER_OBSERVED", [row["kind"] for row in terminal["recentActivity"]])
+                        current = f.coordinator.find_intent(owner_id=owner, intent_key=intent_key)
+                        self.assertFalse(current["reconciled"])
+                        self.assertEqual(reserved["reservationUnits"], current["reservationUnits"])
+                        f.service.tick(); f.service.stop({})
+                    else:
+                        self.assertTrue(terminal["terminalVerified"],terminal)
+                        self.assertTrue(f.sockets[-1].disconnected)
                     self.assertEqual(Decimal(0),f.position)
                     self.assertEqual(2,len(f.mutations))
                     self.assertFalse(f.mutations[0]["order"]["riskReducing"])
                     self.assertTrue(f.mutations[-1]["order"]["riskReducing"])
-                    self.assertTrue(f.sockets[-1].disconnected)
                     if route=="BINANCE_USDM_FUTURES":
                         self.assertEqual(["POST","DELETE"],[row["method"] for row in f.protection_mutations])
                         self.assertTrue(all(row["algoStatus"]=="CANCELED" for row in f.algos.values()))
@@ -407,6 +465,18 @@ class ShortLiveCompositionTests(unittest.TestCase):
                         self.assertTrue(f.service._session["sleeves"])
                         self.assertTrue(all(row["quantity"]==0 for row in f.service._session["sleeves"].values()),
                                         "Actual cleanup fills were not attributed back to every futures sleeve")
+
+    def test_default_kis_funding_blocks_the_cash_wire_before_exercising_synthetic_proof(self):
+        with patch.dict(os.environ, {"KIS_OVERSEAS_FUNDING_MODE": ""}):
+            f = self.fixture_for("KIS_KR_CASH")
+            with patch.object(f, "kis_cash_proof") as proof:
+                f.start()
+                view = f.forward()["runtime"]
+                proof.assert_not_called()
+        self.assertEqual([], f.mutations)
+        self.assertEqual(0, view["fillCount"])
+        self.assertTrue(view["newEntriesBlocked"])
+        self.assertEqual(["ShortLiveInstrumentOrderNotSent:CASH_RESERVATION_BOUNDED_WIRE_REQUIRED"], f.wire_errors)
 
     def test_actual_accepted_observation_is_not_inferred_as_fill_or_reposted(self):
         f=self.fixture_for("BINANCE_SPOT"); f.accept_only=True; f.start()

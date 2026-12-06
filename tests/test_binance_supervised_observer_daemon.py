@@ -144,6 +144,7 @@ class ObserverDaemonJournalTest(unittest.TestCase):
         )
         with (
             patch.dict(sys.modules, {"websocket": websocket}),
+            patch("live_trader.execution_streams.refresh_binance_time_offset") as sync_clock,
             patch(
                 "scripts.binance_supervised_observer_daemon.binance_api_key_fingerprint",
                 return_value=self.config["credentialFingerprint"],
@@ -169,6 +170,7 @@ class ObserverDaemonJournalTest(unittest.TestCase):
             ),
         ):
             result = observer.run()
+        sync_clock.assert_called_once_with()
         self.assertEqual(3, result)
         self.assertEqual("userDataStream.subscribe.signature", sent[0]["method"])
         self.assertEqual("time", sent[1]["method"])

@@ -5,8 +5,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+from threading import RLock
 import time
 from types import SimpleNamespace
 import unittest
@@ -14,6 +16,7 @@ from unittest.mock import Mock
 from urllib.parse import urlparse
 
 from live_trader.status_observation import completed_broker_poll_observations, broker_execution_read_coverage
+from test_runtime_batch_glue import http_sets
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,7 +104,8 @@ class DisplayOnlyRefreshTests(unittest.TestCase):
     def test_poll_records_observation_without_promoting_even_with_new_fill(self):
         ns = {"datetime": datetime, "timezone": timezone, "time": time, "hashlib": hashlib, "json": json,
               "completed_broker_poll_observations": completed_broker_poll_observations, "broker_execution_read_coverage": broker_execution_read_coverage,
-              "STATE": {"program_ledger": {}}, "LiveBrokerRouter": Mock(),
+              "STATE": {"program_ledger": {}, "account_configuration_revision": 1}, "LiveBrokerRouter": Mock(),
+              "ACCOUNT_OBSERVATION_LOCK": RLock(), "os": os,
               "LIVE_EXECUTION_STREAMS": Mock(), "PROGRAM_LEDGER": Mock()}
         ns["LIVE_EXECUTION_STREAMS"].drain.return_value = []
         ns["PROGRAM_LEDGER"].existing_execution_event_ids.return_value = set()
@@ -136,10 +140,12 @@ class DisplayOnlyRefreshTests(unittest.TestCase):
             for value in [True, False, "true", 1, None]:
                 with self.subTest(route=route, value=value):
                     state = Mock()
-                    ns = {"state": state, "urlparse": urlparse, "_FUNCTIONAL_MUTATION_PATHS": set(), "_FUNCTIONAL_STATUS_PATHS": set()}
+                    ns = {**http_sets(), "state": state, "urlparse": urlparse}
                     post = isolated_function("live_trader/server.py", "do_POST", ns, owner="LiveTraderHandler")
-                    handler = SimpleNamespace(path=route, read_json=Mock(return_value={"display_only": value}), send_json=Mock())
+                    handler = SimpleNamespace(path=route, read_json=Mock(return_value={"display_only": value}),
+                                              send_json=Mock(), _authorize_functional_http=Mock(return_value=True))
                     post(handler)
+                    handler._authorize_functional_http.assert_called_once_with(require_origin=True)
                     self.assertIs(getattr(state, target).call_args.kwargs["display_only"], value is True)
 
 

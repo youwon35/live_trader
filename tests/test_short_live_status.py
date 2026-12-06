@@ -122,7 +122,7 @@ class ShortLiveStatusTests(unittest.TestCase):
 
     def test_explicit_safety_reductions_stop_short_lane_without_service_lock(self):
         state = {"operator_confirmed": False}
-        namespace = {"STATE": state, "snapshot": lambda: {}, "append_audit": lambda *_: None}
+        namespace = {"STATE": state, "snapshot": lambda: {}, "append_audit": Mock()}
         set_flag = state_function("set_flag", namespace)
         with patch.object(runtime, "get_service", side_effect=AssertionError("must not acquire service")):
             self.assertTrue(set_flag("operator_confirmed", True)["ok"])

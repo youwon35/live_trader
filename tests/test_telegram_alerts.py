@@ -271,6 +271,7 @@ class LiveTelegramAuditAlertTests(unittest.TestCase):
                     "positions": [],
                 }
 
+        state.STATE["audit"] = []
         state.STATE["broker_snapshot_poll"] = {
             "brokers": {},
             "last_summary_audit_monotonic": 0.0,

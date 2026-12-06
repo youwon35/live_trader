@@ -20,6 +20,7 @@ from trading_runtime.functional_test import (
 )
 from live_trader import upbit_continuous_functional as subject
 from live_trader.upbit_continuous_functional import _stable_hash
+from tests.crypto_publication_fixture import write_crypto_publication
 
 
 NOW = datetime(2026, 8, 13, 1, 0, tzinfo=timezone.utc)
@@ -997,9 +998,8 @@ class UpbitContinuousFunctionalTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "two-hours"):
             permit(hours=3)
 
-    def test_actual_published_krw_btc_proof_keeps_declared_and_file_hashes_distinct(self) -> None:
-        root = Path(__file__).resolve().parents[3]
-        proof_path = root / "apps" / "backtester" / "tmp" / "crypto-dual-5m-publication-proof-v1.json"
+    def test_saved_krw_btc_proof_keeps_declared_and_file_hashes_distinct(self) -> None:
+        proof_path = write_crypto_publication(Path(self.enterContext(tempfile.TemporaryDirectory())))
         proof_bytes = proof_path.read_bytes()
         proof = json.loads(proof_bytes)
         publication = next(

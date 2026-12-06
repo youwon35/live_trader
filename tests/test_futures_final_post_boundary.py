@@ -28,6 +28,19 @@ preflight.checked_binance_sender = lambda builder: (builder, lambda: None)
 preflight.kis_submission_check = None
 preflight.toss_submission_check = None
 sys.modules[preflight.__name__] = preflight
+settled_cash = types.ModuleType(package.__name__ + ".settled_cash_dispatch")
+
+
+def unexpected_cash_dispatch(*args, **kwargs):
+    raise AssertionError("A futures order must not enter the settled-cash dispatch path")
+
+
+for helper in (
+    "assert_toss_configuration", "kis_buy_wire", "kis_cash_wire_check", "read_cash_buy_evidence",
+    "read_official_toss_cash_buy_evidence", "toss_account_identity", "toss_buy_wire",
+):
+    setattr(settled_cash, helper, unexpected_cash_dispatch)
+sys.modules[settled_cash.__name__] = settled_cash
 tree=ast.parse((ROOT/"brokers.py").read_text(encoding="utf-8-sig"))
 router=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="LiveBrokerRouter")
 functions=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in
@@ -37,7 +50,10 @@ selected=[n for n in router.body if isinstance(n,ast.FunctionDef) and n.name in
      "_binance_coordination_intent"}]
 wrapper=ast.ClassDef(name="ActualRouter",bases=[],keywords=[],decorator_list=[],body=selected)
 wire_tree=ast.parse((ROOT/"live_adapters.py").read_text(encoding="utf-8-sig"))
-wire=next(n for n in wire_tree.body if isinstance(n,ast.FunctionDef) and n.name=="build_binance_futures_order_request")
+wire_functions = [
+    node for node in wire_tree.body if isinstance(node, ast.FunctionDef)
+    and node.name in {"_decimal_or_zero", "_binance_limit_price_text", "build_binance_futures_order_request"}
+]
 ns={"__package__":package.__name__,"math":math,"re":re,"BrokerNotReadyError":BoundaryError,
     "BinanceOrderAuthorityError":BoundaryError,"MAX_SAFE_LEVERAGE_INTEGER":9007199254740991,
     "PreparedRequest":dict,"Callable":object,"Any":object,
@@ -50,7 +66,7 @@ ns={"__package__":package.__name__,"math":math,"re":re,"BrokerNotReadyError":Bou
     "normalize_side":lambda value:str(value).upper(),"normalize_decimal_text":lambda value:str(value),
     "BINANCE_FUTURES_ORDER_ENDPOINT":"order","BINANCE_FUTURES_TEST_ORDER_ENDPOINT":"order-test",
     "_build_binance_futures_signed_request":lambda method,endpoint,query,**kw:{"method":method,"endpoint":endpoint,"query":query}}
-exec(compile(ast.fix_missing_locations(ast.Module(body=functions+[wire,wrapper],type_ignores=[])),"actual-final-boundary-ast","exec"),ns)
+exec(compile(ast.fix_missing_locations(ast.Module(body=functions+wire_functions+[wrapper],type_ignores=[])),"actual-final-boundary-ast","exec"),ns)
 for name,path in (("build_binance_futures_position_mode_request","mode"),("build_binance_futures_positions_request","positions")):
     ns[name]=(lambda endpoint=path:{"method":"GET","endpoint":endpoint})
 for name,path in (("build_binance_futures_symbol_config_request","config"),("build_binance_futures_premium_index_request","premium"),
@@ -66,7 +82,28 @@ class FinalFakePostTests(unittest.TestCase):
         ns["send_binance_signed_request"]=lambda builder,**kw:self.http(builder())
         ns["send_prepared_request"]=self.http
         self.router=ns["ActualRouter"]()
-        self.router._coordinated_send = lambda _intent, submit, **_options: submit()
+        self.router._binance_risk_admission = self.isolated_admission
+        self.router._coordinated_send = self.isolated_coordinated_send
+
+    def isolated_admission(self, builder, market, intent, *, futures_symbol_config):
+        self.assertEqual(market, "USDM_FUTURES")
+        self.assertFalse(intent["risk_reducing"])
+        self.assertIsNotNone(futures_symbol_config)
+        return types.SimpleNamespace(collect=self.risk_reader, check=self.risk_check, sender=builder)
+
+    def risk_reader(self):
+        raise AssertionError("Live portfolio observations belong in the portfolio admission suite")
+
+    def risk_check(self):
+        raise AssertionError("Live portfolio observations belong in the portfolio admission suite")
+
+    def isolated_coordinated_send(self, intent, submit, **options):
+        if not intent["risk_reducing"]:
+            self.assertEqual(options["portfolio_risk_reader"], self.risk_reader)
+            self.assertEqual(options["portfolio_check"], self.risk_check)
+        else:
+            self.assertNotIn("portfolio_check", options)
+        return submit()
     def http(self,request):
         path=request["endpoint"]
         if request["method"]=="POST":self.posts.append(request);return {"json":{"orderId":"synthetic-1"}}

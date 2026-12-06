@@ -18,7 +18,7 @@ class ApprovedLeverageCompositionTests(unittest.TestCase):
     fixture_for=comp.ShortLiveCompositionTests.fixture_for
 
     def test_actual_catalog_service_adapter_shared_validator_wire_and_owned_long_short_retirement(self):
-        for multiplier in (7,17,37,125,150):
+        for multiplier in (7,17,37,125):
             for mode in ('ONE_WAY','HEDGE'):
                 for direction in ('long','short'):
                     with self.subTest(multiplier=multiplier,mode=mode,direction=direction):
@@ -58,6 +58,22 @@ class ApprovedLeverageCompositionTests(unittest.TestCase):
                         self.assertEqual(['POST','DELETE'],[r['method'] for r in f.protection_mutations])
                         self.assertTrue(all(row['algoStatus']=='CANCELED' for row in f.algos.values()))
                         self.assertTrue(f.sockets[-1].disconnected)
+
+    def test_higher_synthetic_exchange_tier_cannot_bypass_shared_portfolio_leverage_limit(self):
+        for mode in ('ONE_WAY','HEDGE'):
+            for direction in ('long','short'):
+                with self.subTest(mode=mode, direction=direction):
+                    f = self.fixture_for('BINANCE_USDM_FUTURES', futures_leverage=150, position_mode=mode, direction=direction)
+                    self.assertTrue(f.prepare()['readyToStart'])
+                    f.start()
+                    view = f.forward()['runtime']
+                    self.assertTrue(view['newEntriesBlocked'], view)
+                    self.assertEqual(0, view['fillCount'])
+                    self.assertEqual([], f.mutations)
+                    self.assertEqual(['ShortLiveInstrumentOrderNotSent:PORTFOLIO_RISK_FUTURES_TERMS_UNVERIFIED'], f.wire_errors)
+                    self.assertEqual(['POST','DELETE'], [row['method'] for row in f.protection_mutations])
+                    self.assertTrue(all(row['algoStatus'] == 'CANCELED' for row in f.algos.values()))
+                    self.assertTrue(view['terminalVerified'], view)
 
     def test_unknown_protection_read_blocks_new_risk_without_cancelling_acknowledged_stop(self):
         f=self.fixture_for('BINANCE_USDM_FUTURES',futures_leverage=17,direction='short',position_mode='HEDGE')
