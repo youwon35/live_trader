@@ -228,6 +228,9 @@ class LiveCapitalReviewTests(TestCase):
                 self.assertEqual("CAPITAL_PROPOSAL_SCOPE_INVALID", confirm({**first, "targetPercent": "24"}, first_preview)["reasonCode"])
                 with patch.dict(self.account, {"uid": self.account["uid"] + 1}):
                     self.assertEqual("CAPITAL_REVIEW_SCOPE_INVALID", confirm(first, first_preview)["reasonCode"])
+                with patch("live_trader.deployment_budget_review.datetime", wraps=datetime) as review_clock:
+                    review_clock.now.return_value = datetime.now(timezone.utc) + timedelta(minutes=6)
+                    self.assertEqual("PROPOSAL_EXPIRED", confirm(first, first_preview)["reasonCode"])
 
             stale = proposal("adjust-with-old-baseline", "30", "28")
             self.assertEqual("CAPITAL_PROPOSAL_BASELINE_CHANGED", compare(stale)["reasonCode"])
