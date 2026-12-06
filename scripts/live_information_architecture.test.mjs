@@ -94,7 +94,8 @@ test("default pages prioritize decisions and move technical evidence into disclo
 
   assert.doesNotMatch(gate, /DeploymentContextPanel|LivePromotionReadinessQueue|DataLineagePanel|PortfolioArtifactPanel/);
   assert.match(gate, /LivePreparationPanel/);
-  assert.match(gate, /<LivePreparationPanel[\s\S]*?<CompactDisclosure title="Backtester 전략 직접 연결">\s*<DirectStrategyPanel/);
+  assert.match(gate, /<CompactDisclosure[^>]*title="Backtester 전략 직접 연결">\s*<DirectStrategyPanel/);
+  assert.match(gate, /\{!hasDeployment && directConnection\}[\s\S]*?<LivePreparationPanel[\s\S]*?선택할 전략이 없습니다\.[\s\S]*?\{hasDeployment && directConnection\}/);
   assert.match(gate, /title="운용 배포 상세 근거"/);
 
   assert.doesNotMatch(risk, /DeploymentContextPanel|WatchdogPanel/);

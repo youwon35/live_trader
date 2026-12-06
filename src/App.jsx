@@ -2902,9 +2902,16 @@ function WorkspaceContent({
   if (monitoringPage) return renderPage(null);
 
   if (selectedNav === "gate") {
+    const hasDeployment = Boolean(deploymentContext.id);
+    const directConnection = (
+      <CompactDisclosure key="direct-strategy-connection" title="Backtester 전략 직접 연결">
+        <DirectStrategyPanel onConnected={onDirectStrategyConnected} />
+      </CompactDisclosure>
+    );
     return renderPage(
       <section key="strategy-promotion" className="deployment-promotion-layout ts-layout-stack">
-        <LivePreparationPanel
+        {!hasDeployment && directConnection}
+        {(snapshot.strategies?.length ?? 0) > 0 ? <LivePreparationPanel
           snapshot={snapshot}
           deploymentOnly
           selectedStrategyId={selectedStrategy?.strategy_id}
@@ -2924,11 +2931,12 @@ function WorkspaceContent({
           onCancelOrder={onCancelOrder}
           onStrategyLifecycle={onStrategyLifecycle}
           onOpenPreflight={() => onNavigate("overview")}
-        />
-        <CompactDisclosure title="Backtester 전략 직접 연결">
-          <DirectStrategyPanel onConnected={onDirectStrategyConnected} />
-        </CompactDisclosure>
-        <DeploymentChanges snapshot={snapshot} scope={deploymentContext.id} />
+        /> : <section className="panel">
+          <PanelHeader title="선택한 배포 전략" />
+          <EmptyRow text="선택할 전략이 없습니다." />
+        </section>}
+        {hasDeployment && directConnection}
+        {hasDeployment && <DeploymentChanges snapshot={snapshot} scope={deploymentContext.id} />}
         <CompactDisclosure
           title="운용 배포 상세 근거"
         >
