@@ -133,12 +133,25 @@ class PaperCandidateInboxTests(unittest.TestCase):
         self.assertEqual(file_bytes(self.root), before)
 
     def test_standalone_wire_hash_matches_paper_producer_without_runtime_dependency(self):
-        source = ast.parse((SYSTEM_ROOT / "apps" / "paper_trader" / "desktop" / "paper_governance.py").read_text(encoding="utf-8-sig"))
-        fn = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "standalone_runtime_scope_identity")
-        namespace = {"stable_sha256": stable_sha256}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<paper-v1-producer-parity>", "exec"), namespace)
-        _, expected = namespace[fn.name](strategy_id="strategy-golden", strategy_instance_id="strategy-instance-golden", symbol="BTCUSDT", provider="binance", inferred_provider="binance", broker_id="binance", timeframe="1m", artifact_hash=artifact_reference(self.strategy)["artifactHash"], instance_content_hash=assert_verified_strategy_instance(self.instance))
-        self.assertEqual(service._standalone_scope_hash(self.strategy, self.instance, assert_verified_strategy_instance(self.instance)), expected)
+        # Wire digest emitted by Paper Trader ac4b29b for the sealed fixture.
+        expected = "62b4d2d433fa6b62e6a8d9ba058e23ff160b5002fede3de61170a8f5aa31c834"
+        instance_hash = assert_verified_strategy_instance(self.instance)
+        self.assertEqual(service._standalone_scope_hash(self.strategy, self.instance, instance_hash), expected)
+
+        paper_source = SYSTEM_ROOT / "apps" / "paper_trader" / "desktop" / "paper_governance.py"
+        if paper_source.is_file():
+            source = ast.parse(paper_source.read_text(encoding="utf-8-sig"))
+            fn = next(node for node in source.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "standalone_runtime_scope_identity")
+            namespace = {"stable_sha256": stable_sha256}
+            exec(compile(ast.Module(body=[fn], type_ignores=[]), "<paper-v1-producer-parity>", "exec"), namespace)
+            _, producer_hash = namespace[fn.name](
+                strategy_id="strategy-golden", strategy_instance_id="strategy-instance-golden",
+                symbol="BTCUSDT", provider="binance", inferred_provider="binance", broker_id="binance",
+                timeframe="1m", artifact_hash=artifact_reference(self.strategy)["artifactHash"],
+                instance_content_hash=instance_hash,
+            )
+            self.assertEqual(producer_hash, expected)
 
     def test_same_id_resealed_instance_parameters_provider_symbol_and_schedule_are_blocked(self):
         for field, value in [("parameters", {"shortMa": 2}), ("marketDataProvider", "other"), ("symbol", "ETHUSDT"), ("timeframe", "5m"), ("schedule", {"hour": 10})]:

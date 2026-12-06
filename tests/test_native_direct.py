@@ -4,7 +4,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 from types import MethodType
-sys.path.insert(0,str(SYSTEM/'packages/trading_runtime/tests'))
+
+RUNTIME_TESTS = STAGE.parents[1] / 'packages' / 'trading_runtime' / 'tests'
+sys.path.insert(0, str(RUNTIME_TESTS))
 from native_tick_fixture import calendar_objects, Clock
 from test_native_tick_warmup import fixture as tick_fixture, rows, set_rows
 from trading_runtime import native_tick_warmup as warmup
@@ -20,7 +22,7 @@ class NativeDirectTests(unittest.TestCase):
         self.root=Path(self.temp.name)
         self.network=patch.object(socket,'socket',side_effect=AssertionError('No network'))
         self.network.start();self.addCleanup(self.network.stop)
-        originals=SYSTEM/'packages/trading_runtime/tests/fixtures/native_tick_selected'
+        originals = RUNTIME_TESTS / 'fixtures' / 'native_tick_selected'
         for path in originals.glob('*.json'):
             write(self.root/path.name,json.loads(path.read_text(encoding='utf-8')))
         for path in (originals/'strategy-instances').glob('*.json'):
