@@ -1286,7 +1286,7 @@ class LiveContinuousController:
                 return ExecutionSyncReport(0, 0, 0)
             dispatch_rows = state.PROGRAM_LEDGER.order_dispatch_rows(1_000_000)
             ledger.recover_accepted_orders(scope_id, dispatch_rows)
-            execution_rows = state.PROGRAM_LEDGER.execution_event_rows(1_000_000)
+            execution_rows = state.PROGRAM_LEDGER.kis_portfolio_execution_rows(ledger.account_fingerprint(scope_id))
             report = ledger.apply_execution_events(scope_id, execution_rows)
             self._portfolio_last_sync_monotonic = now
             return report
@@ -1363,6 +1363,8 @@ class LiveContinuousController:
                 "KIS 다중 Sleeve 재시작 대조를 완료하지 못했습니다: "
                 f"{type(exc).__name__}: {str(exc)[:240]}"
             )
+        if reconciliation.unverified_attributions:
+            return "KIS 다중 Sleeve에 귀속 미확정 이력이 있어 주문을 보류합니다."
         if reconciliation.mismatches:
             detail = ", ".join(
                 (
@@ -1466,6 +1468,8 @@ class LiveContinuousController:
                     raise ValueError("dedicated KIS account has external holdings")
                 if reconciliation.mismatches:
                     raise ValueError("fresh KIS holdings do not match sleeve ledger")
+                if reconciliation.unverified_attributions:
+                    raise ValueError("KIS portfolio execution attribution is unverified")
                 raise ValueError("portfolio reconciliation is not ready")
             sleeve_holdings = self.portfolio_ledger.sleeve_holdings(plan.scope_id)
             for delta in plan.deltas:
@@ -2055,6 +2059,7 @@ class LiveContinuousController:
             portfolio_ledger.record_accepted_order(
                 plan, broker_order_id=broker_order_id,
                 local_order_id=str(order.get("order_id") or ""), occurred_at="",
+                order_identity=order,
             )
 
         return self._dispatcher().defer(
@@ -2626,21 +2631,19 @@ class LiveContinuousController:
                 ],
             }
         if pending_orders or not reconciliation.ready:
-            reason = (
-                "기존 KIS 순주문의 체결·취소 대조가 끝나지 않았습니다: "
-                + ", ".join(pending_orders[:5])
-                if pending_orders
-                else (
-                    "KIS 다중 Sleeve 전용 계좌에 Portfolio 밖 보유종목이 있어 "
-                    "신규 주문을 차단했습니다."
-                    if reconciliation.external_holdings
-                    else "KIS 실제 보유량과 Sleeve 합계가 달라 신규 주문을 차단했습니다."
-                )
-            )
+            if reconciliation.unverified_attributions:
+                reason = "KIS 다중 Sleeve에 귀속 미확정 이력이 있어 주문을 보류합니다."
+            elif pending_orders:
+                reason = "기존 KIS 순주문의 체결·취소 대조가 끝나지 않았습니다: " + ", ".join(pending_orders[:5])
+            elif reconciliation.external_holdings:
+                reason = "KIS 다중 Sleeve 전용 계좌에 Portfolio 밖 보유종목이 있어 신규 주문을 차단했습니다."
+            else:
+                reason = "KIS 실제 보유량과 Sleeve 합계가 달라 신규 주문을 차단했습니다."
             state.append_audit("warn", "Continuous Runtime", reason)
             return {
                 "mode": self.mode,
                 "profileId": self.profile_id,
+                "unverifiedAttributions": list(reconciliation.unverified_attributions),
                 "portfolioExecution": "WAIT_RECONCILIATION",
                 "results": [
                     self._portfolio_result(
@@ -2902,6 +2905,7 @@ class LiveContinuousController:
                         # timezone-naive.  The sleeve hash chain stamps this
                         # ACK checkpoint with its own canonical UTC clock.
                         occurred_at="",
+                        order_identity=order,
                     )
                 except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
                     state.STATE["new_entries_blocked"] = True
@@ -2946,6 +2950,7 @@ class LiveContinuousController:
                 "schemaVersion": LIVE_PORTFOLIO_PLAN_SCHEMA,
                 "scopeId": self.portfolio_execution_scope_id,
                 "syncedFills": sync_report.applied_fills,
+                "unverifiedAttributions": list(sync_report.unverified_attributions),
                 "syncedStatuses": sync_report.applied_statuses,
             },
             "results": results,

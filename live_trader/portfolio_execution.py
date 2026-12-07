@@ -12,6 +12,8 @@ import sqlite3
 import threading
 from typing import Any, Iterable, Mapping, Sequence
 
+from .kis_order_identity import kis_order_key
+from .operational_governance import stable_sha256
 
 LIVE_PORTFOLIO_LEDGER_SCHEMA = "live-portfolio-sleeve-ledger-v1"
 LIVE_PORTFOLIO_PLAN_SCHEMA = "live-portfolio-net-plan-v2"
@@ -627,6 +629,7 @@ class PortfolioReconciliation:
     external_holdings: dict[str, Decimal]
     mismatches: tuple[dict[str, str], ...]
     pending_orders: tuple[str, ...]
+    unverified_attributions: tuple[str, ...]
     observed_at: str
     content_hash: str
 
@@ -637,6 +640,7 @@ class ExecutionSyncReport:
     applied_statuses: int
     ignored_events: int
     applied_fee_adjustments: int = 0
+    unverified_attributions: tuple[str, ...] = ()
 
 
 class LivePortfolioLedger:
@@ -694,6 +698,29 @@ class LivePortfolioLedger:
                     event_hash TEXT NOT NULL UNIQUE,
                     FOREIGN KEY(scope_id) REFERENCES live_portfolio_scopes_v1(scope_id)
                 );
+                CREATE TABLE IF NOT EXISTS live_portfolio_orders_v2 (
+                    plan_id TEXT PRIMARY KEY,
+                    scope_id TEXT NOT NULL,
+                    broker_order_id TEXT NOT NULL,
+                    local_order_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
+                    quantity TEXT NOT NULL,
+                    allocations_json TEXT NOT NULL,
+                    accepted_at TEXT NOT NULL,
+                    UNIQUE(scope_id, plan_id),
+                    FOREIGN KEY(scope_id) REFERENCES live_portfolio_scopes_v1(scope_id)
+                );
+                CREATE TABLE IF NOT EXISTS live_portfolio_order_identities_v2 (
+                    scope_id TEXT NOT NULL,
+                    plan_id TEXT NOT NULL UNIQUE,
+                    account_fingerprint TEXT NOT NULL,
+                    broker_order_key TEXT NOT NULL,
+                    PRIMARY KEY(account_fingerprint, broker_order_key),
+                    FOREIGN KEY(scope_id, plan_id) REFERENCES live_portfolio_orders_v2(scope_id, plan_id)
+                );
+                INSERT OR IGNORE INTO live_portfolio_orders_v2
+                    SELECT * FROM live_portfolio_orders_v1;
                 CREATE INDEX IF NOT EXISTS live_portfolio_events_scope_sequence_v1
                     ON live_portfolio_events_v1(scope_id, sequence);
                 CREATE TRIGGER IF NOT EXISTS live_portfolio_scopes_no_update_v1
@@ -716,6 +743,26 @@ class LivePortfolioLedger:
                 BEGIN SELECT RAISE(ABORT, 'live portfolio events are append-only'); END;
                 """
             )
+            for table in ("live_portfolio_orders_v2", "live_portfolio_order_identities_v2"):
+                for operation in ("UPDATE", "DELETE"):
+                    connection.execute(
+                        f"CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()} "
+                        f"BEFORE {operation} ON {table} "
+                        "BEGIN SELECT RAISE(ABORT, 'live portfolio order records are immutable'); END"
+                    )
+
+    @staticmethod
+    def _account_fingerprint(account_id: str) -> str:
+        return stable_sha256({"functionalTestAccount": account_id})
+
+    def account_fingerprint(self, scope_id: str) -> str:
+        with closing(self._connect()) as connection:
+            scope = connection.execute(
+                "SELECT account_id FROM live_portfolio_scopes_v1 WHERE scope_id = ?", (scope_id,),
+            ).fetchone()
+        if scope is None:
+            raise ValueError("KIS portfolio scope is unregistered")
+        return self._account_fingerprint(scope["account_id"])
 
     def register_scope(
         self,
@@ -906,6 +953,7 @@ class LivePortfolioLedger:
         broker_order_id: str,
         local_order_id: str = "",
         occurred_at: Any = "",
+        order_identity: Mapping[str, Any] | None = None,
     ) -> bool:
         if plan.quantity <= _ZERO or plan.side not in {"BUY", "SELL"}:
             raise ValueError("only a non-zero broker plan can be accepted")
@@ -916,22 +964,13 @@ class LivePortfolioLedger:
         with self._lock, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT * FROM live_portfolio_orders_v1 WHERE plan_id = ?",
+                "SELECT * FROM live_portfolio_orders_v2 WHERE plan_id = ?",
                 (plan.plan_id,),
             ).fetchone()
             if row is None:
-                collision = connection.execute(
-                    """
-                    SELECT plan_id FROM live_portfolio_orders_v1
-                    WHERE scope_id = ? AND broker_order_id = ?
-                    """,
-                    (plan.scope_id, broker_id),
-                ).fetchone()
-                if collision is not None:
-                    raise ValueError("broker order id belongs to another plan")
                 connection.execute(
                     """
-                    INSERT INTO live_portfolio_orders_v1
+                    INSERT INTO live_portfolio_orders_v2
                     (plan_id, scope_id, broker_order_id, local_order_id, symbol,
                      side, quantity, allocations_json, accepted_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -978,7 +1017,7 @@ class LivePortfolioLedger:
                     raise ValueError("plan id is already bound to another order")
                 created = False
             event = {
-                "event_id": f"{plan.scope_id}:order:{broker_id}",
+                "event_id": f"{plan.scope_id}:order-v2:{plan.plan_id}",
                 "scope_id": plan.scope_id,
                 "level": "PORTFOLIO",
                 "sleeve_id": "",
@@ -991,15 +1030,43 @@ class LivePortfolioLedger:
                 },
                 "occurred_at": at,
             }
-            self._append_events(
-                connection,
-                [
-                    event,
-                    *self._internal_cross_events(plan, occurred_at=at),
-                ],
-            )
+            if created:
+                self._append_events(connection, [event, *self._internal_cross_events(plan, occurred_at=at)])
+            self._bind_order_identity(connection, plan, broker_id, local_id, order_identity)
             connection.commit()
             return created
+
+    def _bind_order_identity(self, connection, plan, broker_id, local_id, order):
+        if not isinstance(order, Mapping) or not local_id or order.get("order_id") != local_id:
+            return
+        if order.get("broker_id") != "kis" or order.get("order_date_source") not in {
+            "BROKER_ACK", "KST_SUBMISSION_DATE_PROVISIONAL", "OFFICIAL_ORDER_QUERY_EXACT_COMPOSITE_IDENTITY",
+        }:
+            return
+        key = kis_order_key(order)
+        if not key or key.rsplit(":", 1)[1] != broker_id:
+            return
+        stored_account = order.get("kis_order_account_binding")
+        if not isinstance(stored_account, Mapping):
+            return
+        scope = connection.execute(
+            "SELECT account_id FROM live_portfolio_scopes_v1 WHERE scope_id = ?", (plan.scope_id,),
+        ).fetchone()
+        account = self._account_fingerprint(scope["account_id"])
+        if stored_account.get("accountFingerprint") != account:
+            return
+        existing = connection.execute(
+            "SELECT account_fingerprint, broker_order_key FROM live_portfolio_order_identities_v2 WHERE plan_id=?",
+            (plan.plan_id,),
+        ).fetchone()
+        if existing is not None:
+            if tuple(existing) != (account, key):
+                raise ValueError("plan id is already bound to another KIS order identity")
+            return
+        connection.execute(
+            "INSERT INTO live_portfolio_order_identities_v2 VALUES (?, ?, ?, ?)",
+            (plan.scope_id, plan.plan_id, account, key),
+        )
 
     def recover_accepted_orders(
         self, scope_id: str, dispatch_rows: Iterable[Mapping[str, Any]]
@@ -1030,6 +1097,7 @@ class LivePortfolioLedger:
                     # timezone-naive text.  It is provenance, not a safe
                     # hash-chain clock; stamp the first recovery in UTC.
                     occurred_at="",
+                    order_identity=row,
                 )
             )
         return recovered
@@ -1066,9 +1134,9 @@ class LivePortfolioLedger:
             {"allocations": json.loads(row["allocations_json"])}
         )
 
-    def _filled_quantities(
+    def _fill_totals(
         self, connection: sqlite3.Connection, scope_id: str
-    ) -> dict[str, Decimal]:
+    ) -> dict[str, tuple[Decimal, Decimal]]:
         rows = connection.execute(
             """
             SELECT payload_json FROM live_portfolio_events_v1
@@ -1077,13 +1145,16 @@ class LivePortfolioLedger:
             """,
             (scope_id,),
         ).fetchall()
-        result: dict[str, Decimal] = {}
+        result: dict[str, tuple[Decimal, Decimal]] = {}
         for row in rows:
             payload = json.loads(row["payload_json"])
+            if not payload.get("brokerOrderKey") or not payload.get("accountFingerprint"):
+                continue
             plan_id = str(payload.get("planId") or "")
-            result[plan_id] = result.get(plan_id, _ZERO) + _quantity(
-                payload.get("brokerQuantity"), "stored broker fill"
-            )
+            quantity, notional = result.get(plan_id, (_ZERO, _ZERO))
+            fill_quantity = _quantity(payload.get("brokerQuantity"), "stored broker fill")
+            fill_notional = _decimal(payload["fillNotional"], "stored broker fill notional", minimum=_ZERO)
+            result[plan_id] = quantity + fill_quantity, notional + fill_notional
         return result
 
     def apply_execution_events(
@@ -1100,27 +1171,27 @@ class LivePortfolioLedger:
         with self._lock, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             orders = {
-                str(row["broker_order_id"]): row
+                (row["account_fingerprint"], row["broker_order_key"]): row
                 for row in connection.execute(
-                    "SELECT * FROM live_portfolio_orders_v1 WHERE scope_id = ?",
+                    """
+                    SELECT orders.*, binding.account_fingerprint, binding.broker_order_key
+                    FROM live_portfolio_orders_v2 orders JOIN live_portfolio_order_identities_v2 binding
+                    USING (scope_id, plan_id) WHERE orders.scope_id = ?
+                    """,
                     (normalized_scope,),
                 ).fetchall()
             }
-            filled = self._filled_quantities(connection, normalized_scope)
+            filled = self._fill_totals(connection, normalized_scope)
             rows: list[dict[str, Any]] = []
             for event in candidate_rows:
                 if str(event.get("broker_id") or "").strip().lower() != "kis":
                     ignored += 1
                     continue
-                broker_order_id = str(
-                    event.get("broker_order_id")
-                    or event.get("brokerOrderId")
-                    or ""
-                ).strip()
-                if broker_order_id not in orders:
+                identity = (str(event.get("account_fingerprint") or ""), kis_order_key(event))
+                if identity not in orders:
                     ignored += 1
                     continue
-                event["_broker_order_id"] = broker_order_id
+                event["_order_identity"] = identity
                 event["_canonical_occurred_at"] = _occurred_at(
                     event.get("occurred_at")
                 )
@@ -1128,24 +1199,31 @@ class LivePortfolioLedger:
             rows.sort(
                 key=lambda item: (
                     str(item["_canonical_occurred_at"]),
+                    str(item["_order_identity"]),
+                    str(item.get("state") or item.get("status")).upper() in {"CANCELED", "CANCELLED", "REJECTED", "EXPIRED"},
+                    _quantity(item.get("quantity") or 0, "execution quantity"),
                     str(item.get("event_id") or ""),
                 )
             )
             for event in rows:
                 event_at = str(event["_canonical_occurred_at"])
-                broker_order_id = str(event["_broker_order_id"])
-                order = orders[broker_order_id]
+                order = orders[event["_order_identity"]]
+                broker_order_id = order["broker_order_id"]
                 source_event_id = _text(event.get("event_id"), "execution event_id")
-                symbol = canonical_kis_symbol(event.get("symbol") or order["symbol"])
+                symbol = canonical_kis_symbol(event.get("symbol"))
                 if symbol != str(order["symbol"]):
                     raise ValueError("execution symbol does not match accepted order")
                 side = str(event.get("side") or "").strip().upper()
-                if side and side != str(order["side"]):
+                if side != str(order["side"]):
                     raise ValueError("execution side does not match accepted order")
                 state = str(event.get("state") or event.get("status") or "").upper()
                 quantity = _quantity(event.get("quantity") or 0, "execution quantity")
                 price = _decimal(event.get("price") or 0, "execution price", minimum=_ZERO)
                 raw = event.get("raw") if isinstance(event.get("raw"), Mapping) else {}
+                order_quantity = _quantity(order["quantity"], "accepted quantity")
+                if ("requested_quantity" in event
+                        and _quantity(event["requested_quantity"], "broker requested quantity") != order_quantity):
+                    raise ValueError("execution requested quantity does not match accepted order")
                 fee = _decimal(
                     event.get("fee")
                     if event.get("fee") not in {None, ""}
@@ -1154,8 +1232,15 @@ class LivePortfolioLedger:
                     minimum=_ZERO,
                 )
                 plan_id = str(order["plan_id"])
-                event_prefix = f"{normalized_scope}:execution:{source_event_id}"
+                event_identity = {
+                    "brokerOrderKey": order["broker_order_key"],
+                    "accountFingerprint": order["account_fingerprint"],
+                }
+                event_prefix = f"{normalized_scope}:execution-v2:{_hash([event_identity, source_event_id])}"
                 if quantity > _ZERO:
+                    source_quantity, source_price = quantity, price
+                    source_notional = _decimal(event.get("cumulative_notional", quantity * price),
+                                               "reported execution notional", minimum=_ZERO)
                     already_recorded = connection.execute(
                         "SELECT payload_json FROM live_portfolio_events_v1 WHERE event_id = ?",
                         (f"{event_prefix}:portfolio",),
@@ -1163,16 +1248,17 @@ class LivePortfolioLedger:
                     if already_recorded is not None:
                         stored_fill = json.loads(already_recorded["payload_json"])
                         stored_quantity = _quantity(
-                            stored_fill.get("brokerQuantity"),
+                            stored_fill.get("sourceQuantity"),
                             "stored broker fill quantity",
                             allow_zero=False,
                         )
                         stored_price = _decimal(
-                            stored_fill.get("price"),
+                            stored_fill.get("sourcePrice"),
                             "stored broker fill price",
                             minimum=_ZERO,
                         )
-                        if stored_quantity != quantity or stored_price != price:
+                        if (stored_quantity != quantity or stored_price != price
+                                or _decimal(stored_fill.get("sourceNotional"), "stored source notional") != source_notional):
                             raise ValueError(
                                 "execution event replay changed immutable fill quantity/price"
                             )
@@ -1196,6 +1282,7 @@ class LivePortfolioLedger:
                             if (
                                 str(adjustment.get("sourceEventId") or "")
                                 == source_event_id
+                                and adjustment.get("planId") == plan_id
                             ):
                                 current_fee += _decimal(
                                     adjustment.get("feeDelta") or 0,
@@ -1263,6 +1350,7 @@ class LivePortfolioLedger:
                                 "payload": {
                                     "planId": plan_id,
                                     "brokerOrderId": broker_order_id,
+                                    **event_identity,
                                     "sourceEventId": source_event_id,
                                     "brokerQuantity": _decimal_text(quantity),
                                     "price": _decimal_text(price),
@@ -1289,6 +1377,7 @@ class LivePortfolioLedger:
                                     "payload": {
                                         "planId": plan_id,
                                         "brokerOrderId": broker_order_id,
+                                        **event_identity,
                                         "sourceEventId": source_event_id,
                                         **allocation,
                                         "costStatus": "FINAL",
@@ -1303,10 +1392,18 @@ class LivePortfolioLedger:
                                 )
                             )
                         continue
-                    if price <= _ZERO:
-                        raise ValueError("a broker fill requires a positive price")
-                    order_quantity = _quantity(order["quantity"], "accepted quantity")
-                    previous = filled.get(plan_id, _ZERO)
+                    previous, previous_notional = filled.get(plan_id, (_ZERO, _ZERO))
+                    fill_notional = source_notional
+                    if event.get("quantity_mode") == "cumulative":
+                        if quantity <= previous:
+                            if quantity == previous and source_notional != previous_notional:
+                                raise ValueError("same KIS cumulative quantity reports a different notional")
+                            continue
+                        quantity -= previous
+                        fill_notional -= previous_notional
+                        price = fill_notional / quantity
+                    if price <= _ZERO or fill_notional <= _ZERO:
+                        raise ValueError("a broker fill requires a positive price and notional")
                     cumulative = previous + quantity
                     if cumulative > order_quantity:
                         raise ValueError("cumulative execution exceeds accepted order")
@@ -1330,7 +1427,9 @@ class LivePortfolioLedger:
                         for allocation, signed in zip(allocations, increments)
                         if signed != _ZERO
                     ]
-                    fees = _allocate_money(fee, [abs(item[1]) for item in active])
+                    weights = [abs(item[1]) for item in active]
+                    fees = _allocate_money(fee, weights)
+                    notionals = _allocate_money(fill_notional, weights)
                     allocation_payload = [
                         {
                             "intentId": allocation.intent_id,
@@ -1338,8 +1437,9 @@ class LivePortfolioLedger:
                             "signedQuantity": _decimal_text(signed),
                             "price": _decimal_text(price),
                             "fee": _decimal_text(allocated_fee),
+                            "fillNotional": _decimal_text(allocated_notional),
                         }
-                        for (allocation, signed), allocated_fee in zip(active, fees)
+                        for (allocation, signed), allocated_fee, allocated_notional in zip(active, fees, notionals)
                     ]
                     cost_status = "FINAL" if fee > _ZERO else "UNKNOWN"
                     ledger_events: list[dict[str, Any]] = [{
@@ -1352,10 +1452,15 @@ class LivePortfolioLedger:
                         "payload": {
                             "planId": plan_id,
                             "brokerOrderId": broker_order_id,
+                            **event_identity,
                             "sourceEventId": source_event_id,
                             "side": order["side"],
                             "brokerQuantity": _decimal_text(quantity),
                             "price": _decimal_text(price),
+                            "fillNotional": _decimal_text(fill_notional),
+                            "sourceQuantity": _decimal_text(source_quantity),
+                            "sourcePrice": _decimal_text(source_price),
+                            "sourceNotional": _decimal_text(source_notional),
                             "fee": _decimal_text(fee),
                             "costStatus": cost_status,
                             "allocations": allocation_payload,
@@ -1376,6 +1481,7 @@ class LivePortfolioLedger:
                             "payload": {
                                 "planId": plan_id,
                                 "brokerOrderId": broker_order_id,
+                                **event_identity,
                                 "sourceEventId": source_event_id,
                                 **allocation,
                                 "costStatus": cost_status,
@@ -1384,7 +1490,7 @@ class LivePortfolioLedger:
                         })
                     inserted = self._append_events(connection, ledger_events)
                     if inserted:
-                        filled[plan_id] = cumulative
+                        filled[plan_id] = cumulative, previous_notional + fill_notional
                         applied_fills += 1
                 if state in {"CANCELED", "CANCELLED", "REJECTED", "EXPIRED"}:
                     status_event = {
@@ -1397,6 +1503,7 @@ class LivePortfolioLedger:
                         "payload": {
                             "planId": plan_id,
                             "brokerOrderId": broker_order_id,
+                            **event_identity,
                             "sourceEventId": source_event_id,
                             "state": "CANCELED" if state == "CANCELLED" else state,
                         },
@@ -1411,6 +1518,7 @@ class LivePortfolioLedger:
             applied_statuses,
             ignored,
             applied_fee_adjustments,
+            self.unverified_attributions(normalized_scope),
         )
 
     def _events(self, scope_id: str) -> list[sqlite3.Row]:
@@ -1460,12 +1568,16 @@ class LivePortfolioLedger:
             }:
                 continue
             payload = json.loads(row["payload_json"])
+            if row["event_type"] == "SLEEVE_FILL" and not payload.get("brokerOrderKey"):
+                continue
             quantity = _signed_quantity(payload.get("signedQuantity"), "signedQuantity")
             positions = result.setdefault(str(row["sleeve_id"]), {})
             symbol = str(row["symbol"])
             positions[symbol] = positions.get(symbol, _ZERO) + quantity
-            if positions[symbol] < _ZERO:
-                raise ValueError(f"sleeve ledger reconstructs a short: {row['sleeve_id']}/{symbol}")
+        for sleeve_id, positions in result.items():
+            for symbol, quantity in positions.items():
+                if quantity < _ZERO:
+                    raise ValueError(f"sleeve ledger reconstructs a short: {sleeve_id}/{symbol}")
         return result
 
     def sleeve_quantity(self, scope_id: str, sleeve_id: str, symbol: str) -> Decimal:
@@ -1479,6 +1591,8 @@ class LivePortfolioLedger:
             if row["level"] != "SLEEVE":
                 continue
             payload = json.loads(row["payload_json"])
+            if row["event_type"] != "SLEEVE_INTERNAL_CROSS" and not payload.get("brokerOrderKey"):
+                continue
             if row["event_type"] == "SLEEVE_FEE_ADJUSTMENT":
                 fee_delta = _decimal(
                     payload.get("feeDelta") or 0,
@@ -1503,9 +1617,10 @@ class LivePortfolioLedger:
                 str(row["sleeve_id"]),
                 {"cashFlow": _ZERO, "fees": _ZERO, "turnover": _ZERO},
             )
-            row_balance["cashFlow"] += -(quantity * price) - fee
+            notional = _decimal(payload.get("fillNotional", abs(quantity * price)), "fillNotional", minimum=_ZERO)
+            row_balance["cashFlow"] -= notional.copy_sign(quantity) + fee
             row_balance["fees"] += fee
-            row_balance["turnover"] += abs(quantity * price)
+            row_balance["turnover"] += notional
         portfolio = {
             key: sum((values[key] for values in sleeves.values()), _ZERO)
             for key in ("cashFlow", "fees", "turnover")
@@ -1516,10 +1631,14 @@ class LivePortfolioLedger:
         normalized_scope = _text(scope_id, "scope_id")
         with closing(self._connect()) as connection:
             orders = connection.execute(
-                "SELECT * FROM live_portfolio_orders_v1 WHERE scope_id = ?",
+                """
+                SELECT orders.*, binding.broker_order_key FROM live_portfolio_orders_v2 orders
+                LEFT JOIN live_portfolio_order_identities_v2 binding USING (scope_id, plan_id)
+                WHERE orders.scope_id = ? ORDER BY orders.accepted_at, orders.plan_id
+                """,
                 (normalized_scope,),
             ).fetchall()
-            filled = self._filled_quantities(connection, normalized_scope)
+            filled = self._fill_totals(connection, normalized_scope)
             terminal_rows = connection.execute(
                 """
                 SELECT payload_json FROM live_portfolio_events_v1
@@ -1528,16 +1647,51 @@ class LivePortfolioLedger:
                 (normalized_scope,),
             ).fetchall()
         terminal = {
-            str(json.loads(row["payload_json"]).get("planId") or "")
+            str(payload.get("planId") or "")
             for row in terminal_rows
+            if (payload := json.loads(row["payload_json"])).get("brokerOrderKey")
         }
         return tuple(
-            str(row["broker_order_id"])
+            str(row["broker_order_key"] or row["broker_order_id"])
             for row in orders
-            if filled.get(str(row["plan_id"]), _ZERO)
+            if filled.get(str(row["plan_id"]), (_ZERO, _ZERO))[0]
             < _quantity(row["quantity"], "accepted quantity")
             and str(row["plan_id"]) not in terminal
         )
+
+    def unverified_attributions(self, scope_id: str) -> tuple[str, ...]:
+        """Keep ambiguous v1 decisions visible without changing the original events."""
+        with closing(self._connect()) as connection:
+            unbound = connection.execute(
+                """
+                SELECT orders.plan_id FROM live_portfolio_orders_v2 orders
+                LEFT JOIN live_portfolio_order_identities_v2 binding USING (scope_id, plan_id)
+                WHERE orders.scope_id = ? AND binding.plan_id IS NULL
+                """,
+                (scope_id,),
+            ).fetchall()
+        issues = {f"ORDER_IDENTITY_UNVERIFIED:{row['plan_id']}" for row in unbound}
+        legacy = []
+        verified = set()
+        for row in self._events(scope_id):
+            if row["event_type"] not in {"BROKER_FILL", "BROKER_ORDER_TERMINAL", "FEE_ADJUSTMENT"}:
+                continue
+            payload = json.loads(row["payload_json"])
+            is_fill = row["event_type"] == "BROKER_FILL"
+            is_fee = row["event_type"] == "FEE_ADJUSTMENT"
+            attested = bool(payload.get("brokerOrderKey"))
+            proof = (
+                row["event_type"], payload.get("planId"), payload.get("sourceEventId"), row["symbol"], row["occurred_at"],
+                Decimal(str(payload.get("sourceQuantity" if attested else "brokerQuantity", "0"))) if is_fill else payload.get("state"),
+                Decimal(str(payload.get("sourcePrice" if attested else "price", "0"))) if is_fill else None,
+                Decimal(str(payload.get("revisedFee" if is_fee else "fee", "0"))) if is_fill or is_fee else None,
+            )
+            if attested:
+                verified.add(proof)
+            else:
+                legacy.append((proof, row["event_id"]))
+        issues.update(f"LEGACY_ATTRIBUTION_UNVERIFIED:{event_id}" for proof, event_id in legacy if proof not in verified)
+        return tuple(sorted(issues))
 
     def reconcile_restart(
         self,
@@ -1578,6 +1732,7 @@ class LivePortfolioLedger:
             if ledger.get(symbol, _ZERO) != broker.get(symbol, _ZERO)
         )
         pending = self.pending_orders(normalized_scope)
+        unverified = self.unverified_attributions(normalized_scope)
         at = _occurred_at(observed_at)
         payload = {
             "schemaVersion": LIVE_PORTFOLIO_RECONCILIATION_SCHEMA,
@@ -1587,7 +1742,7 @@ class LivePortfolioLedger:
             # program/manual trader owns any non-zero symbol in this account.
             # The first multi-sleeve implementation therefore uses an
             # explicit dedicated-account policy, including other symbols.
-            "ready": not mismatches and not pending and not external,
+            "ready": not mismatches and not pending and not external and not unverified,
             "ledgerHoldings": {
                 key: _decimal_text(value) for key, value in sorted(ledger.items())
             },
@@ -1599,6 +1754,7 @@ class LivePortfolioLedger:
             },
             "mismatches": list(mismatches),
             "pendingOrders": list(pending),
+            "unverifiedAttributions": list(unverified),
             "ledgerEventCount": count,
             "ledgerHeadHash": head,
             "observedAt": at,
@@ -1607,12 +1763,13 @@ class LivePortfolioLedger:
         result = PortfolioReconciliation(
             scope_id=normalized_scope,
             matched=not mismatches,
-            ready=not mismatches and not pending and not external,
+            ready=not mismatches and not pending and not external and not unverified,
             ledger_holdings=ledger,
             broker_holdings=broker,
             external_holdings=external,
             mismatches=mismatches,
             pending_orders=pending,
+            unverified_attributions=unverified,
             observed_at=at,
             content_hash=content_hash,
         )

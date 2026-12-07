@@ -4,6 +4,7 @@ from .futures_leverage_limits import MAX_SAFE_LEVERAGE_INTEGER, leverage_integer
 from .status_observation import BROKER_IDS, DeploymentContextError, broker_account_observation, cached_preflight_reconciliation, completed_broker_poll_observations, explicit_strategy_broker_id, broker_execution_read_coverage, strategy_execution_observation_scope, reconciliation_for_execution_scope
 
 from .operator_review import OperatorReviewStore, record_key
+from .kis_order_identity import kis_order_key as _kis_order_key
 from .continuous_dispatch import (
     begin_control as begin_continuous_control,
     end_control as end_continuous_control,
@@ -100,6 +101,7 @@ from trading_runtime.functional_test import (
 from trading_runtime.artifact_governance import stable_sha256 as runtime_stable_sha256
 from trading_runtime.operations import ENVIRONMENT_PROFILES
 from .brokers import BrokerNotReadyError, LiveBrokerRouter, broker_adapter_contract, broker_diagnostics, broker_readiness, build_kis_mutation_authority_intent, real_orders_enabled as broker_environment_real_orders_enabled
+from .brokers import kis_portfolio_truth_events
 from .portfolio_management import PortfolioManagementReads
 from .program_ledger import ProgramLedger
 from .contracts import (
@@ -15985,57 +15987,6 @@ def should_append_execution_sync_audit(
     return should_append
 
 
-def _kis_order_key(payload: object) -> str:
-    item = payload if isinstance(payload, dict) else {}
-    raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
-    broker_order_id = str(
-        item.get("broker_order_id")
-        or raw.get("broker_order_id")
-        or ""
-    ).strip()
-    order_date = str(
-        item.get("order_date") or raw.get("order_date") or ""
-    ).strip()
-    organization_no = str(
-        item.get("organization_no")
-        or raw.get("organization_no")
-        or ""
-    ).strip().upper()
-    explicit = str(
-        item.get("broker_order_key")
-        or raw.get("broker_order_key")
-        or ""
-    ).strip()
-    if explicit:
-        parts = explicit.split(":")
-        if len(parts) != 3:
-            return ""
-        explicit_date, explicit_org, explicit_id = (
-            parts[0].strip(),
-            parts[1].strip().upper(),
-            parts[2].strip(),
-        )
-        if (
-            len(explicit_date) != 8
-            or not explicit_date.isdigit()
-            or not explicit_org
-            or not explicit_id
-            or (broker_order_id and broker_order_id != explicit_id)
-            or (order_date and order_date != explicit_date)
-            or (organization_no and organization_no != explicit_org)
-        ):
-            return ""
-        return f"{explicit_date}:{explicit_org}:{explicit_id}"
-    if (
-        len(order_date) == 8
-        and order_date.isdigit()
-        and organization_no
-        and broker_order_id
-    ):
-        return f"{order_date}:{organization_no}:{broker_order_id}"
-    return ""
-
-
 def _kis_ambiguous_broker_order_ids() -> set[str]:
     root = (
         STATE.get("broker_order_truth")
@@ -16179,6 +16130,12 @@ def record_complete_kis_order_truth(truth: object) -> dict[str, Any]:
     )
     if not account_binding:
         raise ValueError("kis-order-truth-account-binding-unavailable")
+    portfolio_account = payload.get("portfolio_account_fingerprint")
+    if portfolio_account:
+        if portfolio_account != account_binding["accountFingerprint"]:
+            raise ValueError("kis-order-truth-account-binding-changed")
+        events = kis_portfolio_truth_events(normalized_orders, portfolio_account)
+        PROGRAM_LEDGER.record_kis_portfolio_execution_evidence(portfolio_account, events)
     observed_at = datetime.now(timezone.utc).isoformat()
     truth_root = STATE.setdefault("broker_order_truth", {})
     truth_root["kis"] = {
@@ -16437,7 +16394,7 @@ def _poll_execution_events_unlocked(
                 if truth_read is None:
                     return _account_switch_interrupted_poll(include_snapshot)
                 validated_kis_order_truth = truth_read.get("complete") is True and truth_read.get("fresh") is True
-            except (TypeError, ValueError) as exc:
+            except (KeyError, OSError, sqlite3.Error, TypeError, ValueError) as exc:
                 detail = f"KIS order truth: {type(exc).__name__}: {exc}"[:500]
                 errors.append({"broker_id": selected_broker, "detail": detail})
                 mark_kis_order_truth_failure(detail)

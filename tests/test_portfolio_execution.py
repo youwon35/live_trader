@@ -1,5 +1,9 @@
 import copy
+from contextlib import closing
 from decimal import Decimal
+import json
+import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 from trading_runtime import RuntimeStrategySpec
 
-from live_trader import state
+from live_trader import brokers, state
 from live_trader.continuous_live import LiveContinuousController
 from live_trader.order_management import OrderIntent
 from live_trader.portfolio_execution import (
@@ -17,6 +21,26 @@ from live_trader.portfolio_execution import (
     SleeveTarget,
     build_symbol_net_plan,
 )
+from live_trader.program_ledger import ProgramLedger
+from test_kis_domestic_order_truth import _row as _kis_order_row
+
+
+def _ack(ledger, scope, order_id, broker_id, *, day="20260805", branch="001"):
+    return {"order_id": order_id, "broker_id": "kis", "broker_order_id": broker_id,
+            "order_date": day, "organization_no": branch, "order_date_source": "KST_SUBMISSION_DATE_PROVISIONAL",
+            "kis_order_account_binding": {"accountFingerprint": ledger.account_fingerprint(scope)}}
+
+
+def _accept(ledger, plan, broker_id, *, local_id="local-seed", occurred_at=""):
+    return ledger.record_accepted_order(
+        plan, broker_order_id=broker_id, local_order_id=local_id, occurred_at=occurred_at,
+        order_identity=_ack(ledger, plan.scope_id, local_id, broker_id),
+    )
+
+
+def _execution_identity(ledger, scope, broker_id):
+    return {"broker_id": "kis", "broker_order_id": broker_id, "broker_order_key": f"20260805:001:{broker_id}",
+            "account_fingerprint": ledger.account_fingerprint(scope)}
 
 
 class LivePortfolioLedgerTest(unittest.TestCase):
@@ -84,16 +108,13 @@ class LivePortfolioLedgerTest(unittest.TestCase):
 
     def test_partial_fills_and_late_exact_fee_are_append_only(self) -> None:
         plan = self._two_sleeve_buy()
-        self.ledger.record_accepted_order(
-            plan,
-            broker_order_id="broker-1",
-            local_order_id="local-1",
+        _accept(
+            self.ledger, plan, "broker-1", local_id="local-1",
             occurred_at="2026-08-05T00:00:00Z",
         )
         first = {
             "event_id": "fill-1",
-            "broker_id": "kis",
-            "broker_order_id": "broker-1",
+            **_execution_identity(self.ledger, self.scope_id, "broker-1"),
             "symbol": "005930.KS",
             "side": "BUY",
             "quantity": 1,
@@ -104,7 +125,7 @@ class LivePortfolioLedgerTest(unittest.TestCase):
         }
         report = self.ledger.apply_execution_events(self.scope_id, [first])
         self.assertEqual(1, report.applied_fills)
-        self.assertEqual(("broker-1",), self.ledger.pending_orders(self.scope_id))
+        self.assertEqual(("20260805:001:broker-1",), self.ledger.pending_orders(self.scope_id))
 
         replay = self.ledger.apply_execution_events(self.scope_id, [first])
         self.assertEqual(0, replay.applied_fills)
@@ -158,14 +179,13 @@ class LivePortfolioLedgerTest(unittest.TestCase):
             current_positions={},
             broker_quantity=0,
         )
-        self.ledger.record_accepted_order(seed, broker_order_id="seed-order")
+        _accept(self.ledger, seed, "seed-order")
         self.ledger.apply_execution_events(
             self.scope_id,
             [
                 {
                     "event_id": "seed-fill",
-                    "broker_id": "kis",
-                    "broker_order_id": "seed-order",
+                    **_execution_identity(self.ledger, self.scope_id, "seed-order"),
                     "symbol": "005930",
                     "side": "BUY",
                     "quantity": 3,
@@ -209,8 +229,7 @@ class LivePortfolioLedgerTest(unittest.TestCase):
             self.scope_id,
             [
                 {
-                    "order_id": "local-net",
-                    "broker_order_id": "broker-net",
+                    **_ack(self.ledger, self.scope_id, "local-net", "broker-net"),
                     "updated_at": "2026-08-05T00:00:00Z",
                     "portfolio_execution": plan.metadata(),
                 }
@@ -223,8 +242,7 @@ class LivePortfolioLedgerTest(unittest.TestCase):
                 self.scope_id,
                 [
                     {
-                        "order_id": "local-net",
-                        "broker_order_id": "broker-net",
+                        **_ack(self.ledger, self.scope_id, "local-net", "broker-net"),
                         "updated_at": "2026-08-05T00:00:01Z",
                         "portfolio_execution": plan.metadata(),
                     }
@@ -240,8 +258,7 @@ class LivePortfolioLedgerTest(unittest.TestCase):
         )
         first = {
             "event_id": "net-fill-1",
-            "broker_id": "kis",
-            "broker_order_id": "broker-net",
+            **_execution_identity(self.ledger, self.scope_id, "broker-net"),
             "symbol": "005930",
             "side": "BUY",
             "quantity": 1,
@@ -298,11 +315,10 @@ class LivePortfolioLedgerTest(unittest.TestCase):
 
     def test_relevant_execution_time_requires_timezone_and_is_canonical_utc(self) -> None:
         plan = self._two_sleeve_buy()
-        self.ledger.record_accepted_order(plan, broker_order_id="broker-time")
+        _accept(self.ledger, plan, "broker-time")
         event = {
             "event_id": "time-fill",
-            "broker_id": "kis",
-            "broker_order_id": "broker-time",
+            **_execution_identity(self.ledger, self.scope_id, "broker-time"),
             "symbol": "005930",
             "side": "BUY",
             "quantity": 2,
@@ -333,14 +349,13 @@ class LivePortfolioLedgerTest(unittest.TestCase):
 
     def test_restart_reconciliation_enforces_dedicated_account(self) -> None:
         plan = self._two_sleeve_buy()
-        self.ledger.record_accepted_order(plan, broker_order_id="broker-1")
+        _accept(self.ledger, plan, "broker-1")
         self.ledger.apply_execution_events(
             self.scope_id,
             [
                 {
                     "event_id": "fill-all",
-                    "broker_id": "kis",
-                    "broker_order_id": "broker-1",
+                    **_execution_identity(self.ledger, self.scope_id, "broker-1"),
                     "symbol": "005930",
                     "side": "BUY",
                     "quantity": 2,
@@ -383,29 +398,151 @@ class LivePortfolioLedgerTest(unittest.TestCase):
             self.scope_id,
             [
                 {
-                    "order_id": "local-1",
-                    "broker_order_id": "broker-1",
+                    **_ack(self.ledger, self.scope_id, "local-1", "broker-1"),
                     "updated_at": "2026-08-05T00:00:00Z",
                     "portfolio_execution": plan.metadata(),
                 }
             ],
         )
         self.assertEqual(1, recovered)
-        self.assertEqual(("broker-1",), self.ledger.pending_orders(self.scope_id))
+        self.assertEqual(("20260805:001:broker-1",), self.ledger.pending_orders(self.scope_id))
         self.assertEqual(
             0,
             self.ledger.recover_accepted_orders(
                 self.scope_id,
                 [
                     {
-                        "order_id": "local-1",
-                        "broker_order_id": "broker-1",
+                        **_ack(self.ledger, self.scope_id, "local-1", "broker-1"),
                         "updated_at": "2026-08-05T00:00:01Z",
                         "portfolio_execution": plan.metadata(),
                     }
                 ],
             ),
         )
+
+    def test_distinct_composite_orders_can_reuse_the_same_short_id(self):
+        for index, (day, branch) in enumerate((("20261204", "001"), ("20261207", "001"), ("20261207", "002"))):
+            plan = build_symbol_net_plan(
+                scope_id=self.scope_id, portfolio_id="portfolio-one", portfolio_hash="hash-one",
+                targets=(SleeveTarget(f"intent-{index}", f"sleeve-{index}", "005930", 1),),
+                current_positions={}, broker_quantity=0,
+            )
+            ack = _ack(self.ledger, self.scope_id, f"local-{index}", "001234", day=day, branch=branch)
+            self.assertEqual(1, self.ledger.recover_accepted_orders(self.scope_id, [{**ack, "portfolio_execution": plan.metadata()}]))
+        self.assertEqual(set(self.ledger.pending_orders(self.scope_id)),
+                         {"20261204:001:001234", "20261207:001:001234", "20261207:002:001234"})
+        self.assertFalse(self.ledger.unverified_attributions(self.scope_id))
+
+    def test_legacy_migration_preserves_audit_and_quarantines_unlinked_fill(self):
+        plan = self._two_sleeve_buy()
+        at = "2026-12-04T01:15:30.000000Z"
+        source = "kis-rest:20261204:001:001234:fill:1"
+        payload = {"planId": plan.plan_id, "brokerOrderId": "001234", "sourceEventId": source,
+                   "brokerQuantity": "1", "signedQuantity": "1", "price": "70000", "fee": "0"}
+        with closing(sqlite3.connect(self.ledger.path)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("INSERT INTO live_portfolio_orders_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               (plan.plan_id, self.scope_id, "001234", "local-1", plan.symbol, plan.side, "2",
+                                json.dumps(plan.metadata()["allocations"], sort_keys=True, separators=(",", ":")), at))
+            self.ledger._append_events(connection, [{
+                "event_id": f"legacy-{level}", "scope_id": self.scope_id, "level": level,
+                "sleeve_id": "sleeve-a" if level == "SLEEVE" else "", "event_type": event_type,
+                "symbol": "005930", "payload": payload, "occurred_at": at,
+            } for level, event_type in (("PORTFOLIO", "BROKER_FILL"), ("SLEEVE", "SLEEVE_FILL"))])
+        legacy_seal = self.ledger.verify_hash_chain(self.scope_id)
+        restarted = LivePortfolioLedger(self.ledger.path)
+        self.assertEqual(legacy_seal, restarted.verify_hash_chain(self.scope_id))
+        self.assertEqual(Decimal("0"), restarted.sleeve_quantity(self.scope_id, "sleeve-a", "005930"))
+        self.assertIn("LEGACY_ATTRIBUTION_UNVERIFIED:legacy-PORTFOLIO", restarted.unverified_attributions(self.scope_id))
+        # A same-short-ID record with no durable local composite leaves the order unverified.
+        restarted.recover_accepted_orders(self.scope_id, [{"order_id": "local-1", "broker_order_id": "001234",
+                                                           "portfolio_execution": plan.metadata()}])
+        self.assertIn(f"ORDER_IDENTITY_UNVERIFIED:{plan.plan_id}", restarted.unverified_attributions(self.scope_id))
+        ack = _ack(restarted, self.scope_id, "local-1", "001234", day="20261207")
+        restarted.recover_accepted_orders(self.scope_id, [{**ack, "portfolio_execution": plan.metadata()}])
+        report = restarted.reconcile_restart(scope_id=self.scope_id, broker_holdings={}, managed_symbols=("005930",), persist=False)
+        self.assertFalse(report.ready)
+        self.assertEqual(("LEGACY_ATTRIBUTION_UNVERIFIED:legacy-PORTFOLIO",), report.unverified_attributions)
+        self.assertEqual(("20261207:001:001234",), report.pending_orders)
+        self.assertEqual(legacy_seal, restarted.verify_hash_chain(self.scope_id))
+
+    def test_official_duplicate_short_ids_and_partial_fill_survive_real_controller_restart(self):
+        with patch.dict(os.environ, {"KIS_ENV": "real", "KIS_BASE_URL": "https://openapi.koreainvestment.com:9443",
+                                     "KIS_ACCOUNT_NO": "82345678", "KIS_ACCOUNT_PRODUCT_CODE": "01",
+                                     "KIS_APP_KEY": "fake-portfolio-key", "KIS_APP_SECRET": "fake-portfolio-secret"}):
+            scope = "live:authenticated-account"
+            plan = build_symbol_net_plan(
+                scope_id=scope, portfolio_id="portfolio-one", portfolio_hash="hash-one",
+                targets=(SleeveTarget("a", "sleeve-a", "005930", 1), SleeveTarget("b", "sleeve-b", "005930", 1)),
+                current_positions={}, broker_quantity=0,
+            )
+            ledger = self.ledger
+            ledger.register_scope(scope_id=scope, portfolio_id="portfolio-one", portfolio_hash="hash-one",
+                                  account_id=state.kis_functional_test_account_id())
+            account = ledger.account_fingerprint(scope)
+            ack = _ack(ledger, scope, "local-1", "001234", day="20261207")
+            journal_path = Path(self.temporary.name) / "journal.sqlite3"
+            journal = ProgramLedger(journal_path)
+            journal.checkpoint_order_dispatch({**ack, "idempotency_key": "fake-intent-1", "state": "acknowledged",
+                                               "portfolio_execution": plan.metadata()})
+
+            def controller_for(database):
+                controller = LiveContinuousController(Path(self.temporary.name))
+                controller.portfolio_ledger = database
+                controller.portfolio_execution_scope_id = scope
+                return controller
+
+            def poll(filled=0, price=70_000):
+                rows = [_kis_order_row("001234", filled=1, order_date="20261204", branch="001"),
+                        _kis_order_row("001234", filled=1, order_date="20261207", branch="002"),
+                        _kis_order_row("001234", requested=2, filled=filled, price=price, order_date="20261207", branch="001")]
+
+                def mocked(prepared):
+                    self.assertEqual((prepared.method, prepared.headers["tr_id"]), ("GET", "TTTC0081R"))
+                    self.assertEqual(prepared.query["CANO"], "82345678")
+                    return {"ok": True, "trCont": "D", "json": {"rt_cd": "0", "output1": rows}}
+
+                with patch.object(brokers, "send_prepared_request", side_effect=mocked):
+                    truth = brokers.normalize_kis_domestic_order_truth(brokers.fetch_kis_domestic_order_truth(
+                        "fake-oauth-token", start_date="20261204", end_date="20261207",
+                    ))
+                self.assertEqual(truth["events"], [])  # The regular short-ID OMS stays conservative.
+                return state.record_complete_kis_order_truth(truth)
+
+            def quantity(database):
+                return sum(database.sleeve_quantity(scope, sleeve, "005930") for sleeve in ("sleeve-a", "sleeve-b"))
+
+            with patch.object(state, "PROGRAM_LEDGER", journal), patch.dict(state.STATE, {"broker_order_truth": {}}):
+                controller = controller_for(ledger)
+                poll()
+                other = {"event_id": "foreign-account", "broker_id": "kis", "broker_order_id": "001234",
+                         "broker_order_key": "20261207:001:001234", "account_fingerprint": "f" * 64,
+                         "state": "filled", "quantity": "2", "price": "70000", "symbol": "005930", "side": "BUY",
+                         "occurred_at": "2026-12-07T01:15:30Z"}
+                journal.record_kis_portfolio_execution_evidence(other["account_fingerprint"], [other])
+                self.assertEqual(0, controller._sync_portfolio_execution(force=True).applied_fills)
+                self.assertEqual(0, quantity(ledger))
+                self.assertEqual(("20261207:001:001234",), ledger.pending_orders(scope))
+                poll(filled=1)
+                self.assertEqual(1, controller._sync_portfolio_execution(force=True).applied_fills)
+                self.assertEqual(1, quantity(ledger))
+                self.assertEqual(3, len(journal.kis_portfolio_execution_rows(account)))
+
+            restarted = LivePortfolioLedger(ledger.path)
+            with patch.object(state, "PROGRAM_LEDGER", ProgramLedger(journal_path)), patch.dict(state.STATE, {"broker_order_truth": {}}):
+                controller = controller_for(restarted)
+                poll(filled=1)
+                self.assertEqual(0, controller._sync_portfolio_execution(force=True).applied_fills)
+                self.assertEqual(1, quantity(restarted))
+                self.assertEqual(("20261207:001:001234",), restarted.pending_orders(scope))
+                poll(filled=2, price=71_000)
+                self.assertEqual(1, controller._sync_portfolio_execution(force=True).applied_fills)
+                self.assertEqual(2, quantity(restarted))
+                self.assertEqual(Decimal("142000"), restarted.balances(scope)["portfolio"]["turnover"])
+                self.assertFalse(restarted.pending_orders(scope))
+                self.assertTrue(restarted.reconcile_restart(scope_id=scope, broker_holdings={"005930": 2},
+                                                           managed_symbols=("005930",), persist=False).ready)
+                self.assertEqual(0, controller._sync_portfolio_execution(force=True).applied_fills)
 
     def test_zero_net_internal_cross_moves_only_sleeve_ownership(self) -> None:
         seed = build_symbol_net_plan(
@@ -416,14 +553,13 @@ class LivePortfolioLedgerTest(unittest.TestCase):
             current_positions={},
             broker_quantity=0,
         )
-        self.ledger.record_accepted_order(seed, broker_order_id="seed-order")
+        _accept(self.ledger, seed, "seed-order")
         self.ledger.apply_execution_events(
             self.scope_id,
             [
                 {
                     "event_id": "seed-fill",
-                    "broker_id": "kis",
-                    "broker_order_id": "seed-order",
+                    **_execution_identity(self.ledger, self.scope_id, "seed-order"),
                     "symbol": "005930",
                     "side": "BUY",
                     "quantity": 1,
@@ -592,7 +728,7 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
                     state.PROGRAM_LEDGER, "order_dispatch_rows", return_value=[]
                 ),
                 patch.object(
-                    state.PROGRAM_LEDGER, "execution_event_rows", return_value=[]
+                    state.PROGRAM_LEDGER, "kis_portfolio_execution_rows", return_value=[]
                 ),
                 patch.object(state, "snapshot", return_value={}),
                 patch.object(state, "append_audit"),
@@ -648,17 +784,13 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
             current_positions={},
             broker_quantity=0,
         )
-        controller.portfolio_ledger.record_accepted_order(
-            seed,
-            broker_order_id="seed-order",
-        )
+        _accept(controller.portfolio_ledger, seed, "seed-order")
         controller.portfolio_ledger.apply_execution_events(
             controller.portfolio_execution_scope_id,
             [
                 {
                     "event_id": "seed-fill",
-                    "broker_id": "kis",
-                    "broker_order_id": "seed-order",
+                    **_execution_identity(controller.portfolio_ledger, seed.scope_id, "seed-order"),
                     "symbol": "005930",
                     "side": "BUY",
                     "quantity": 3,
@@ -694,7 +826,7 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
                     state.PROGRAM_LEDGER, "order_dispatch_rows", return_value=[]
                 ),
                 patch.object(
-                    state.PROGRAM_LEDGER, "execution_event_rows", return_value=[]
+                    state.PROGRAM_LEDGER, "kis_portfolio_execution_rows", return_value=[]
                 ),
                 patch.object(state, "snapshot", return_value={}),
                 patch.object(state, "append_audit"),
@@ -837,7 +969,7 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
         router.list_positions.return_value = []
         with (
             patch.object(state.PROGRAM_LEDGER, "order_dispatch_rows", return_value=[]),
-            patch.object(state.PROGRAM_LEDGER, "execution_event_rows", return_value=[]),
+            patch.object(state.PROGRAM_LEDGER, "kis_portfolio_execution_rows", return_value=[]),
             patch.object(state, "LiveBrokerRouter", return_value=router),
         ):
             allowed, reason, report = (
@@ -859,17 +991,13 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
             current_positions={},
             broker_quantity=0,
         )
-        controller.portfolio_ledger.record_accepted_order(
-            seed,
-            broker_order_id="seed-order",
-        )
+        _accept(controller.portfolio_ledger, seed, "seed-order")
         controller.portfolio_ledger.apply_execution_events(
             controller.portfolio_execution_scope_id,
             [
                 {
                     "event_id": "seed-fill",
-                    "broker_id": "kis",
-                    "broker_order_id": "seed-order",
+                    **_execution_identity(controller.portfolio_ledger, seed.scope_id, "seed-order"),
                     "symbol": "005930",
                     "side": "BUY",
                     "quantity": 1,
@@ -884,7 +1012,7 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
         ]
         with (
             patch.object(state.PROGRAM_LEDGER, "order_dispatch_rows", return_value=[]),
-            patch.object(state.PROGRAM_LEDGER, "execution_event_rows", return_value=[]),
+            patch.object(state.PROGRAM_LEDGER, "kis_portfolio_execution_rows", return_value=[]),
             patch.object(state, "LiveBrokerRouter", return_value=router),
         ):
             allowed, reason, report = (
@@ -904,17 +1032,13 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
             current_positions={},
             broker_quantity=0,
         )
-        controller.portfolio_ledger.record_accepted_order(
-            seed,
-            broker_order_id="seed-order",
-        )
+        _accept(controller.portfolio_ledger, seed, "seed-order")
         controller.portfolio_ledger.apply_execution_events(
             controller.portfolio_execution_scope_id,
             [
                 {
                     "event_id": "seed-fill",
-                    "broker_id": "kis",
-                    "broker_order_id": "seed-order",
+                    **_execution_identity(controller.portfolio_ledger, seed.scope_id, "seed-order"),
                     "symbol": "005930",
                     "side": "BUY",
                     "quantity": 3,
@@ -947,7 +1071,7 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
         ]
         with (
             patch.object(state.PROGRAM_LEDGER, "order_dispatch_rows", return_value=[]),
-            patch.object(state.PROGRAM_LEDGER, "execution_event_rows", return_value=[]),
+            patch.object(state.PROGRAM_LEDGER, "kis_portfolio_execution_rows", return_value=[]),
             patch.object(state, "LiveBrokerRouter", return_value=router),
         ):
             allowed, reason, _report = (
@@ -997,7 +1121,7 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
         router.list_positions.return_value = ["malformed-row"]
         with (
             patch.object(state.PROGRAM_LEDGER, "order_dispatch_rows", return_value=[]),
-            patch.object(state.PROGRAM_LEDGER, "execution_event_rows", return_value=[]),
+            patch.object(state.PROGRAM_LEDGER, "kis_portfolio_execution_rows", return_value=[]),
             patch.object(state, "LiveBrokerRouter", return_value=router),
         ):
             allowed, reason, _report = (

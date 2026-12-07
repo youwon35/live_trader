@@ -329,6 +329,17 @@ class ProgramLedger:
                 )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS kis_portfolio_execution_evidence_v1 (
+                    account_fingerprint TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY(account_fingerprint, event_id)
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS functional_test_order_reservations (
                     idempotency_key TEXT PRIMARY KEY,
                     permit_id TEXT NOT NULL,
@@ -2370,6 +2381,36 @@ class ProgramLedger:
                 (max(1, int(limit)),),
             ).fetchall()
         return [self._dispatch_order_from_row(row) for row in rows]
+
+    def record_kis_portfolio_execution_evidence(
+        self, account_fingerprint: str, events: list[dict[str, Any]],
+    ) -> None:
+        """Persist exact authenticated REST evidence independently of OMS ambiguity."""
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for event in events:
+                event_id = str(event["event_id"])
+                payload = json.dumps(event, ensure_ascii=False, sort_keys=True, allow_nan=False)
+                existing = conn.execute(
+                    "SELECT payload_json FROM kis_portfolio_execution_evidence_v1 WHERE account_fingerprint=? AND event_id=?",
+                    (account_fingerprint, event_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["payload_json"] != payload:
+                        raise ValueError("KIS 포트폴리오 체결 원본이 이전 응답과 충돌합니다.")
+                    continue
+                conn.execute(
+                    "INSERT INTO kis_portfolio_execution_evidence_v1 VALUES (?, ?, ?, ?)",
+                    (account_fingerprint, event_id, event["occurred_at"], payload),
+                )
+
+    def kis_portfolio_execution_rows(self, account_fingerprint: str) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM kis_portfolio_execution_evidence_v1 WHERE account_fingerprint=? ORDER BY occurred_at, event_id",
+                (account_fingerprint,),
+            ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
 
     def existing_execution_event_ids(self, event_ids: list[str]) -> set[str]:
         unique_ids = list(dict.fromkeys(str(item) for item in event_ids if str(item)))

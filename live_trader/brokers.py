@@ -21,6 +21,7 @@ from .live_adapters import (
     BINANCE_FUTURES_TEST_ORDER_ENDPOINT,
     KIS_DOMESTIC_CANCEL_ENDPOINT,
     KIS_DOMESTIC_ORDER_ENDPOINT,
+    KIS_LIVE_BASE_URL,
     build_binance_account_request,
     build_binance_cancel_order_request,
     build_binance_futures_account_request,
@@ -1899,23 +1900,34 @@ def fetch_kis_domestic_order_truth(
     shared KIS account/app-key REST limiter.
     """
 
+    from .kis_domestic_functional_get_client import kis_domestic_functional_account_fingerprint
+
     output1: list[dict[str, object]] = []
     context_fk100 = ""
     context_nk100 = ""
     continuation = ""
     seen_keys: set[tuple[str, str]] = set()
+    account_fingerprint = ""
     page_count = 0
     for _ in range(max(1, int(max_pages))):
-        response = send_prepared_request(
-            build_kis_domestic_execution_request(
-                access_token=access_token,
-                start_date=start_date,
-                end_date=end_date,
-                context_fk100=context_fk100,
-                context_nk100=context_nk100,
-                continuation=continuation,
-            )
+        prepared = build_kis_domestic_execution_request(
+            access_token=access_token,
+            start_date=start_date,
+            end_date=end_date,
+            context_fk100=context_fk100,
+            context_nk100=context_nk100,
+            continuation=continuation,
         )
+        query = prepared.query or {}
+        cano, product = str(query.get("CANO") or ""), str(query.get("ACNT_PRDT_CD") or "")
+        fingerprint = ""
+        if (prepared.can_send and prepared.headers.get("tr_id") == "TTTC0081R"
+                and prepared.url.startswith(f"{KIS_LIVE_BASE_URL}{prepared.endpoint}?")):
+            fingerprint = kis_domestic_functional_account_fingerprint(cano, product)
+        if page_count and fingerprint != account_fingerprint:
+            raise BrokerNotReadyError("KIS 국내주식 주문·체결 조회 중 계좌가 변경됐습니다.")
+        account_fingerprint = fingerprint
+        response = send_prepared_request(prepared)
         payload = ensure_kis_payload_ok(response, scope="국내주식 주문·체결")
         if str(payload.get("rt_cd") or "").strip() != "0":
             raise BrokerNotReadyError(
@@ -1946,6 +1958,12 @@ def fetch_kis_domestic_order_truth(
                     "kis 국내주식 주문·체결 API 조회 실패: 주문 행 형식이 "
                     "올바르지 않습니다."
                 )
+            if fingerprint and any(
+                value not in (None, "", expected)
+                for name, expected in (("cano", cano), ("acnt_prdt_cd", product))
+                for key, value in row.items() if isinstance(key, str) and key.lower() == name
+            ):
+                raise BrokerNotReadyError("KIS 국내주식 주문·체결 응답 계좌가 조회 계좌와 일치하지 않습니다.")
             output1.append(dict(row))
         page_count += 1
 
@@ -1963,6 +1981,7 @@ def fetch_kis_domestic_order_truth(
                 "query_end_date": str(end_date),
                 "page_count": page_count,
                 "pagination_complete": True,
+                "portfolio_account_fingerprint": account_fingerprint,
             }
         next_fk100 = str(
             payload.get("ctx_area_fk100")
@@ -2403,6 +2422,42 @@ def _kis_truth_events(order: dict[str, object]) -> list[dict[str, object]]:
     return events
 
 
+def kis_portfolio_truth_events(orders: list[dict[str, object]], account_fingerprint: str) -> list[dict[str, Any]]:
+    """Keep account and exact decimal evidence for each composite order."""
+    result = []
+    for order in orders:
+        raw = order["raw"]
+        filled = _kis_truth_decimal(raw, "tot_ccld_qty", label="누적체결수량")
+        requested = _kis_truth_decimal(raw, "ord_qty", label="주문수량")
+        average = _kis_truth_price(raw, filled=filled)
+        notional = _kis_truth_value(raw, "tot_ccld_amt")
+        if notional is not None and filled:
+            try:
+                notional = Decimal(str(notional).replace(",", "").strip())
+            except InvalidOperation as exc:
+                raise ValueError("KIS 누적 체결 금액을 신뢰할 수 없습니다.") from exc
+            if not notional.is_finite() or notional <= 0:
+                raise ValueError("KIS 누적 체결 금액을 신뢰할 수 없습니다.")
+        else:
+            notional = filled * average
+        for event in _kis_truth_events(order):
+            cumulative = event["quantity_mode"] == "cumulative"
+            if not cumulative and event["state"] not in {"canceled", "rejected"}:
+                continue
+            result.append({
+                **{key: event[key] for key in ("event_id", "broker_id", "broker_order_id", "broker_order_key",
+                                               "symbol", "side", "state", "occurred_at")},
+                "event_id": f"kis-rest:{event['broker_order_key']}:fill:{_decimal_text(filled)}" if cumulative else event["event_id"],
+                "account_fingerprint": account_fingerprint,
+                "requested_quantity": _decimal_text(requested),
+                "quantity_mode": event["quantity_mode"],
+                "quantity": _decimal_text(filled) if cumulative else "0",
+                "price": _decimal_text(average) if cumulative else "0",
+                "cumulative_notional": _decimal_text(notional) if cumulative else "0",
+            })
+    return result
+
+
 def normalize_kis_domestic_order_truth(
     payload: object,
 ) -> dict[str, object]:
@@ -2507,6 +2562,7 @@ def normalize_kis_domestic_order_truth(
         "event_count": len(events),
         "orders": orders,
         "events": events,
+        "portfolio_account_fingerprint": data.get("portfolio_account_fingerprint", ""),
         "ambiguous_broker_order_ids": ambiguous_order_ids,
         "correlation_policy": "official-broker-order-id-only",
         "absence_is_authoritative": True,
