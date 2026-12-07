@@ -5494,6 +5494,7 @@ body {
 }
 
 .live-compact-disclosure {
+  --live-disclosure-inset: 12px;
   min-width: 0;
   overflow: hidden;
   background: color-mix(in srgb, var(--panel-raised) 84%, transparent);
@@ -5508,7 +5509,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 7px 10px;
+  padding: 7px var(--live-disclosure-inset);
   color: var(--text);
   text-align: left;
   background: transparent;
@@ -5558,7 +5559,7 @@ body {
 
 .live-compact-disclosure__content {
   min-width: 0;
-  padding: 8px;
+  padding: 8px var(--live-disclosure-inset);
   border-top: 1px solid var(--border);
 }
 

@@ -183,7 +183,7 @@
 
 :root[data-program="live-trader"] main .panel-header {
   min-height: var(--ts-console-panel-header-height, 39px);
-  padding: 5px 9px !important;
+  padding: 5px clamp(12px, 1.15vw, 16px) !important;
 }
 
 :root[data-program="live-trader"] main .panel-header h2 {
