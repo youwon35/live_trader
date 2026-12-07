@@ -16,6 +16,7 @@ from test_native_shared_cash_rebalance import NOW, PACKAGE, projection, rebalanc
 
 dispatch = importlib.import_module(PACKAGE + ".native_shared_cash_dispatch")
 runtime = importlib.import_module(PACKAGE + ".native_shared_cash_runtime")
+reporting = importlib.import_module(PACKAGE + ".native_shared_cash_reporting")
 
 
 def observed(floor=0, *, boundary=NOW, deployment="fixture-deployment"):
@@ -240,6 +241,78 @@ class DurableSharedCashDispatchTests(unittest.TestCase):
         self.assertEqual(Decimal(buy["totalSpend"]), Decimal(50))
         self.assertNotEqual(buy["intentKey"], sale["intentKey"])
 
+    def test_display_reports_only_reconciled_terminal_partial_with_post_fill_marks(self):
+        messages = []
+        marks_read = []
+        scope = {"deploymentId": self.observation.deployment_id, "scopeHash": "2" * 64,
+                 "accountFingerprint": "1" * 64, "quoteCurrency": "USDT"}
+
+        def marks(symbols, *, after):
+            marks_read.append((symbols, after))
+            return {symbol: {"price": price, "asOf": (after + timedelta(milliseconds=index)).isoformat()}
+                    for index, (symbol, price) in enumerate(zip(symbols, ("220", "90"), strict=True), start=1)}
+
+        def publish(current, sections, *, round_revision):
+            self.assertEqual(current, scope)
+            messages.append((round_revision, sections))
+            return True
+
+        reporter = reporting.SharedCashDecisionReporter(lambda: dict(scope), marks, publish, clock=lambda: self.fake.now)
+
+        def report(journal=None, **inputs):
+            reporter.refresh(journal or self.journal, self.observation.deployment_id, **inputs)
+            return messages[-1][1]["allocation"]["rows"][0]
+
+        self.assertEqual(self.advance(self.observation), "WAITING_SALE_TERMINAL")
+        sale, = self.fake.sent
+        self.fake.prove(sale, "PARTIALLY_FILLED", "0.5", "100")
+        self.assertEqual(self.advance(), "WAITING_SALE_TERMINAL")
+        pending = report()
+        self.assertEqual(pending["decisionOrderStatus"], "UNKNOWN")
+        self.assertNotIn("decisionFilledQuantity", pending)
+        self.assertNotIn("postOrderActual", pending)
+        self.assertFalse(marks_read)
+
+        self.fake.prove(sale, "CANCELED", "0.5", "100", seconds=2,
+                        clientOrderId=sale["intentKey"], brokerOrderId="42",
+                        settledThroughMilliseconds=int((NOW + timedelta(seconds=2)).timestamp() * 1000),
+                        lastTradeMilliseconds=int((NOW + timedelta(seconds=1)).timestamp() * 1000))
+        self.fake.as_of = NOW + timedelta(seconds=3)
+        self.fake.now = NOW + timedelta(seconds=4)
+        self.fake.positions = ("4.5", "5")
+        self.fake.cash = "99.99"
+        self.assertEqual(self.advance(), "WAITING_SETTLED_CASH")
+        invalid_projection = self.fake.project(self.observation, {})
+        terminal = report(projection=invalid_projection)
+        self.assertEqual((terminal["decisionOrderStatus"], terminal["decisionFilledQuantity"]), ("CANCELED", "0.5"))
+        self.assertNotIn("postOrderActual", terminal)
+
+        self.fake.cash = "100"
+        self.assertEqual(self.advance(), "PURCHASES_STAGED")
+        projection = self.fake.project(self.observation, {})
+        projection["accountUpdateMilliseconds"] = int(NOW.timestamp() * 1000)
+        self.assertNotIn("postOrderActual", report(projection=projection))
+        self.assertFalse(marks_read)
+        projection["accountUpdateMilliseconds"] += 1000
+        confirmed = report(projection=projection)
+        self.assertEqual(confirmed["postOrderActual"], {
+            "basis": "NOTIONAL", "denominator": "DEPLOYMENT_NAV", "weight": "64.285714",
+            "asOf": (self.fake.as_of + timedelta(milliseconds=1)).isoformat(),
+        })
+        self.assertEqual(len(marks_read), 1)
+        self.assertNotIn("brokerOrderId", json.dumps(messages[-1][1]))
+        self.assertNotIn(sale["intentKey"], json.dumps(messages[-1][1]))
+
+        reporter = reporting.SharedCashDecisionReporter(lambda: dict(scope), marks, publish, clock=lambda: self.fake.now)
+        restarted = dispatch.SharedCashDispatchJournal(self.path)
+        self.assertEqual(report(restarted), confirmed)
+        self.assertEqual(len(marks_read), 1)
+        self.assertEqual(len(self.fake.sent), 1)
+
+        self.assertEqual(self.advance(journal=restarted), "WAITING_ORDER_TERMINAL")
+        self.assertNotIn("postOrderActual", report(restarted))
+        self.assertEqual(len(marks_read), 1)
+
     def test_zero_fill_sales_do_not_authorize_new_purchase_from_existing_cash(self):
         self.fake.cash = "50"
         self.assertEqual(self.advance(self.observation), "WAITING_SALE_TERMINAL")
@@ -343,6 +416,48 @@ class DurableSharedCashDispatchTests(unittest.TestCase):
         self.fake.positions = (str(Decimal(1) + Decimal(buy["quantity"])), "0")
         self.assertEqual(self.advance(), "COMPLETE")
         self.assertEqual(len(self.fake.sent), 1)
+
+    def test_quote_sized_buy_weight_uses_net_base_after_fee(self):
+        self.fake.cash = "1000"
+        self.fake.positions = ("1", "0")
+        self.observation = replace(self.observation, desired={"a": True, "b": False})
+        self.assertEqual(self.advance(self.observation), "PURCHASES_STAGED")
+        self.assertEqual(self.advance(), "WAITING_ORDER_TERMINAL")
+        buy, = self.fake.sent
+        quantity = Decimal(buy["quantity"])
+        fee = Decimal("0.01")
+        trade_time = int((NOW + timedelta(seconds=2)).timestamp() * 1000)
+        self.fake.prove(buy, "FILLED", str(quantity), seconds=3, clientOrderId=buy["intentKey"], brokerOrderId="42",
+                        settledThroughMilliseconds=trade_time + 100, lastTradeMilliseconds=trade_time, baseFeeQuantity=str(fee))
+        self.fake.as_of = NOW + timedelta(seconds=4)
+        self.fake.now = NOW + timedelta(seconds=5)
+        cash = Decimal(1000) - Decimal(buy["totalSpend"])
+        self.fake.cash = str(cash)
+        self.fake.positions = (str(1 + quantity - fee), "0")
+        self.assertEqual(self.advance(), "COMPLETE")
+        fresh = self.fake.project(self.observation, {})
+        fresh["accountUpdateMilliseconds"] = trade_time
+        reports = []
+
+        def publish(scope, sections, *, round_revision):
+            reports.append(sections)
+            return True
+
+        reporter = reporting.SharedCashDecisionReporter(
+            lambda: {"deploymentId": self.observation.deployment_id, "scopeHash": "2" * 64,
+                     "accountFingerprint": "1" * 64, "quoteCurrency": "USDT"},
+            lambda symbols, after: {symbol: {"price": "300", "asOf": self.fake.now.isoformat()} for symbol in symbols},
+            publish, clock=lambda: self.fake.now,
+        )
+        miscounted = {**fresh, "ownedPositions": {"a": str(1 + quantity), "b": "0"}}
+        reporter.refresh(self.journal, self.observation.deployment_id, miscounted)
+        self.assertNotIn("postOrderActual", reports[-1]["allocation"]["rows"][0])
+        reporter.refresh(self.journal, self.observation.deployment_id, fresh)
+        row = reports[-1]["allocation"]["rows"][0]
+        self.assertEqual(row["decisionOrderStatus"], "FILLED")
+        self.assertNotIn("decisionOrderedQuantity", row)
+        notional = (1 + quantity - fee) * 300
+        self.assertEqual(Decimal(row["postOrderActual"]["weight"]), round(notional / (notional + cash) * 100, 6))
 
     def test_distinct_workers_claim_each_exact_sale_at_most_once(self):
         other = dispatch.SharedCashDispatchJournal(self.path)

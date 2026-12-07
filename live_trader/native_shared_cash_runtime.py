@@ -8,7 +8,7 @@ from .native_shared_cash_dispatch import SharedCashDispatchJournal, SharedCashNo
 
 
 class SharedCashRuntimeDriver:
-    def __init__(self, path, deployment_id, *, project, lookup, prepare, submit, live):
+    def __init__(self, path, deployment_id, *, project, lookup, prepare, submit, live, reporter=None):
         self.journal = SharedCashDispatchJournal(path)
         self.deployment_id = deployment_id
         self.project = project
@@ -16,6 +16,7 @@ class SharedCashRuntimeDriver:
         self.prepare = prepare
         self.submit = submit
         self.live = live
+        self.reporter = reporter
         self.status = {"status": "WAITING_OPEN"}
         self._lock = Lock()
         self._wake = Event()
@@ -79,9 +80,13 @@ class SharedCashRuntimeDriver:
                 return SharedCashNoAttempt(leg["roundId"], leg["intentKey"], epoch)
             return self.submit(prepared[leg["intentKey"]], epoch)
 
+        previous_status = self.status
         self.status = self.journal.advance(
             observation, deployment_id=self.deployment_id,
             now=lambda: datetime.now(timezone.utc), project=project, lookup=self.lookup,
             prepare=prepare, submit=submit, eligible=eligible, authority_epoch=epoch,
         )
+        if self.reporter is not None and self.status != previous_status:
+            self.reporter.offer(self.journal, self.deployment_id,
+                                projection if "settlement" in self.status else None)
         return self.status

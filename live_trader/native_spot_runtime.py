@@ -1,16 +1,17 @@
 """Production wiring for native spot quantity contexts. No order/authority APIs."""
 from __future__ import annotations
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from decimal import Decimal, localcontext
 import re
+from time import monotonic
 from trading_runtime.artifact_governance import stable_sha256, safe_file_token
 from . import paper_candidate_inbox as inbox
 from .account_profiles import saved_account_profiles
 from .owned_deployment_capital import OwnedCapitalStore, reviewed_scope
 from .native_spot_quantity import sizing_from_artifact, decimal_value
 from .native_spot_preflight import observe_native_spot
-from .read_only_account import ReadOnlyBrokerReader, runtime_settings, ReadFailure
+from .read_only_account import ORIGINS, ReadOnlyBrokerReader, runtime_settings, ReadFailure
 from .verified_terminal_cache import VerifiedTerminalCache,terminal_identity,terminal_proof
 
 
@@ -126,6 +127,61 @@ class NativeSpotRuntime:
         stamp=response[0].get("timestamp")
         if type(stamp)is not int or not 0<=datetime.now(timezone.utc).timestamp()-stamp/1000<=15:raise ValueError("OWNED_MARK_STALE")
         return str(decimal_value(response[0].get("trade_price"),"owned mark",positive=True))
+
+    def shared_cash_display_marks(self, symbols, *, after, now=None):
+        """Read recent public Spot trades strictly after the display settlement cutoff."""
+        from .native_spot_preflight import timestamp
+
+        if not isinstance(symbols, (tuple, list, set, frozenset)) or len(symbols) > 32:
+            raise ValueError("OWNED_SHARED_CASH_DISPLAY_SYMBOLS_INVALID")
+        allowed = {
+            spec.symbol for spec in self.specs
+            if spec.provider == spec.broker_id == "binance" and spec.symbol.endswith("USDT")
+            and (sizing_from_artifact(spec.artifact) or {}).get("quantityContract", {}).get("quoteCurrency") == "USDT"
+        }
+        if (any(not isinstance(symbol, str) or symbol not in allowed for symbol in symbols)
+                or len(set(symbols)) != len(symbols)):
+            raise ValueError("OWNED_SHARED_CASH_DISPLAY_SYMBOLS_INVALID")
+        if not symbols:
+            return {}
+        if self.reader.settings.get("BINANCE_BASE_URL", "").rstrip("/") not in {"", ORIGINS["binance"]}:
+            raise ValueError("OWNED_SHARED_CASH_DISPLAY_ORIGIN_INVALID")
+        cutoff = timestamp(after).astimezone(timezone.utc)
+        begin = timestamp(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if cutoff > begin:
+            raise ValueError("OWNED_SHARED_CASH_DISPLAY_TIME_UNVERIFIED")
+        start_tick = monotonic()
+        # Reserve the transport's configured timeout before beginning each read.
+        timeout = getattr(getattr(self.reader, "transport", None), "timeout", 8)
+        if type(timeout) not in (int, float) or not 0 < timeout <= 15:
+            raise ValueError("OWNED_SHARED_CASH_DISPLAY_READ_BUDGET")
+        marks = {}
+        for symbol in sorted(symbols):
+            if monotonic() - start_tick + timeout > 15:
+                raise ValueError("OWNED_SHARED_CASH_DISPLAY_READ_BUDGET")
+            records, _ = self.reader._get("binance", "/api/v3/trades", query={"symbol": symbol, "limit": 1})
+            if monotonic() - start_tick > 15:
+                raise ValueError("OWNED_SHARED_CASH_DISPLAY_READ_BUDGET")
+            if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
+                raise ValueError("OWNED_SHARED_CASH_DISPLAY_TRADE_UNVERIFIED")
+            trade = records[0]
+            raw_time, trade_id = trade.get("time"), trade.get("id")
+            if (type(raw_time) is not int or not 0 < raw_time < 253_402_300_800_000
+                    or type(trade_id) is not int or trade_id < 0 or trade.get("symbol", symbol) != symbol
+                    or not isinstance(trade.get("price"), str) or not isinstance(trade.get("qty"), str)):
+                raise ValueError("OWNED_SHARED_CASH_DISPLAY_TRADE_UNVERIFIED")
+            decimal_value(trade["qty"], "public Spot trade quantity", positive=True)
+            price = decimal_value(trade["price"], "public Spot trade price", positive=True)
+            trade_at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=raw_time)
+            received = begin if now is not None else datetime.now(timezone.utc)
+            if trade_at <= cutoff or not timedelta(0) <= received - trade_at <= timedelta(seconds=15):
+                raise ValueError("OWNED_SHARED_CASH_DISPLAY_TIME_UNVERIFIED")
+            marks[symbol] = (price, trade_at)
+        completed = begin if now is not None else datetime.now(timezone.utc)
+        if (not timedelta(0) <= completed - begin <= timedelta(seconds=15)
+                or any(not timedelta(0) <= completed - when <= timedelta(seconds=15) for _, when in marks.values())):
+            raise ValueError("OWNED_SHARED_CASH_DISPLAY_TIME_UNVERIFIED")
+        return {symbol: {"price": format(price, "f"), "asOf": when.isoformat()} for symbol, (price, when) in marks.items()}
 
     def _binance_read(self, path, query, *, timestamp=None):
         from .live_adapters import sign_binance_query
@@ -425,10 +481,15 @@ class NativeSpotRuntime:
             raise ValueError("NATIVE_CAPITAL_CURRENT_BINDING_CHANGED_DURING_READ")
         if cached is None:
             self.terminal_cache.put(identity, fills, proof)
+        with localcontext() as precision:
+            precision.prec = 2048
+            base_fees = sum((decimal_value(fill["fee"], "authenticated base fee")
+                             for fill in fills if fill["feeCurrency"] == "BASE"), Decimal(0))
         return {
             **correlation,
             "brokerOrderId": identity["brokerOrderId"], "clientOrderId": facts["clientOrderId"],
             "observedAt": observed_at.isoformat(), "settledThroughMilliseconds": venue_time,
+            "lastTradeMilliseconds": facts.get("lastTradeMilliseconds"), "baseFeeQuantity": format(base_fees, "f"),
             "reconciled": True, "status": proof["terminalStatus"], "filledQuantity": proof["executedQuantity"],
             "netProceeds": facts["netProceeds"], "quoteDebit": facts["quoteDebit"],
         }

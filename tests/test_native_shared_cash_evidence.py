@@ -1,5 +1,5 @@
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
@@ -214,6 +214,75 @@ class NativeSharedCashEvidenceTests(unittest.TestCase):
         row["broker_request"]["notional"] = "119"
         with self.assertRaisesRegex(ValueError, "OWNED_SHARED_CASH_TERMINAL_REQUEST_CHANGED"):
             self.terminal(row, leg)
+
+    def test_terminal_buy_reports_exact_base_fee_and_last_trade_after_restart(self):
+        row, leg = self.add_shared_order("BUY")
+        self.reader.orders[11].update(status="CANCELED", updateTime=self.stamp + 100)
+        self.reader.history[11][0].update(commissionAsset="ETH", commission="0.012")
+        proof = self.terminal(row, leg)
+        self.assertEqual(self.stamp + 1, proof["lastTradeMilliseconds"])
+        self.assertEqual(self.stamp + 100, proof["settledThroughMilliseconds"])
+        self.assertEqual("0.012", proof["baseFeeQuantity"])
+        self.assertEqual("120", proof["quoteDebit"])
+        calls = len(self.reader.calls)
+        cached = self.terminal(row, leg, self.new_runtime())
+        self.assertEqual(calls, len(self.reader.calls))
+        self.assertEqual(proof["baseFeeQuantity"], cached["baseFeeQuantity"])
+        self.assertEqual(proof["lastTradeMilliseconds"], cached["lastTradeMilliseconds"])
+
+    def test_display_marks_use_public_trades_and_reject_temporal_or_payload_gaps(self):
+        captured = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        cutoff = captured - timedelta(seconds=3)
+        trade_at = captured - timedelta(seconds=1)
+        row = {"id": 1, "time": int(trade_at.timestamp() * 1000), "price": "120.125", "qty": "0.02"}
+        symbol = self.source.symbol
+        observe = self.runtime.shared_cash_display_marks
+        with patch.object(self.reader, "_get", return_value=([row], {})) as read:
+            self.assertEqual({symbol: {"price": "120.125", "asOf": trade_at.isoformat()}},
+                             observe([symbol], after=cutoff, now=captured))
+            read.assert_called_once_with("binance", "/api/v3/trades", query={"symbol": symbol, "limit": 1})
+            for request in ([symbol, symbol], ["BTCUSDT"], [symbol] * 33):
+                read.reset_mock()
+                with self.assertRaisesRegex(ValueError, "DISPLAY_SYMBOLS_INVALID"):
+                    observe(request, after=cutoff, now=captured)
+                read.assert_not_called()
+        for payload, after in (
+            ([], cutoff), ([row, row], cutoff), ([{**row, "id": False}], cutoff),
+            ([{**row, "price": "NaN"}], cutoff), ([{**row, "symbol": "BTCUSDT"}], cutoff),
+            ([{**row, "time": int(cutoff.timestamp() * 1000)}], cutoff),
+            ([{**row, "time": int(captured.timestamp() * 1000) + 1}], cutoff),
+            ([{**row, "time": int(captured.timestamp() * 1000) - 16000}], captured - timedelta(seconds=20)),
+        ):
+            with self.subTest(payload=payload), patch.object(self.reader, "_get", return_value=(payload, {})):
+                with self.assertRaises(ValueError):
+                    observe([symbol], after=after, now=captured)
+        with patch.object(self.reader, "_get") as read, patch.object(runtime_module, "monotonic", side_effect=(0, 8)):
+            with self.assertRaisesRegex(ValueError, "DISPLAY_READ_BUDGET"):
+                observe([symbol], after=cutoff, now=captured)
+            read.assert_not_called()
+
+    def test_display_marks_hold_when_any_bound_member_quote_is_missing(self):
+        from trading_runtime.execution_quantity import seal_quantity_contract
+
+        btc = spec(minutes=0)
+        btc.symbol = "BTCUSDT"
+        contract = btc.artifact["executionSizing"]["quantityContract"]
+        btc.artifact["executionSizing"]["quantityContract"] = seal_quantity_contract({
+            **{key: value for key, value in contract.items() if key != "contractHash"},
+            "symbol": btc.symbol, "baseCurrency": "BTC",
+        })
+        self.runtime.specs = (self.source, btc)
+        captured = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        cutoff = captured - timedelta(seconds=3)
+        mark_time = captured - timedelta(seconds=1)
+        trade = {"id": 1, "time": int(mark_time.timestamp() * 1000), "price": "200", "qty": "0.01"}
+        with patch.object(self.reader, "_get", side_effect=(([trade], {}), ([], {}))) as read:
+            with self.assertRaisesRegex(ValueError, "DISPLAY_TRADE_UNVERIFIED"):
+                self.runtime.shared_cash_display_marks(["BTCUSDT", "ETHUSDT"], after=cutoff, now=captured)
+            self.assertEqual(["BTCUSDT", "ETHUSDT"], [call.kwargs["query"]["symbol"] for call in read.call_args_list])
+        with patch.object(self.reader, "_get", side_effect=(([trade], {}), ([{**trade, "price": "100"}], {}))):
+            marks = self.runtime.shared_cash_display_marks(["BTCUSDT", "ETHUSDT"], after=cutoff, now=captured)
+        self.assertEqual({"BTCUSDT": "200", "ETHUSDT": "100"}, {symbol: value["price"] for symbol, value in marks.items()})
 
     def test_exact_settled_buy_releases_reservation_without_releasing_symbol(self):
         self.runtime.shared_cash_projection(self.observation)

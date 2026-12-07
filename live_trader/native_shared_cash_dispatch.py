@@ -44,6 +44,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_shared_cash_round
     ON shared_cash_rounds(deployment_id) WHERE state = 'ACTIVE';
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_shared_cash_capital_scope
     ON shared_cash_rounds(account, capital_scope) WHERE state = 'ACTIVE';
+CREATE TABLE IF NOT EXISTS shared_cash_display_observations (
+    round_id TEXT PRIMARY KEY,
+    round_revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    content_hash TEXT NOT NULL
+);
 """
 
 
@@ -177,6 +183,16 @@ def _terminal_proof(leg, proof, claimed_at, now):
                 or type(settled_through) is not int or settled_through <= 0):
             return None
         saved.update(clientOrderId=client, brokerOrderId=broker, settledThroughMilliseconds=settled_through)
+        last_trade = proof.get("lastTradeMilliseconds")
+        if type(last_trade) is int and 0 < last_trade <= settled_through:
+            saved["lastTradeMilliseconds"] = last_trade
+        if "baseFeeQuantity" in proof:
+            try:
+                base_fee = decimal_value(proof["baseFeeQuantity"], "terminal base fee")
+                if base_fee <= filled and (leg["side"] == "BUY" or base_fee == 0):
+                    saved["baseFeeQuantity"] = str(base_fee)
+            except ValueError:
+                pass
     if leg["side"] == "SELL":
         quantity = decimal_value(leg["quantity"], "claimed sale quantity", positive=True)
         proceeds = decimal_value(proof.get("netProceeds"), "terminal net sale proceeds")
@@ -212,6 +228,47 @@ class SharedCashDispatchJournal:
                 + active + " ORDER BY opening DESC LIMIT 1",
                 (deployment_id,),
             ).fetchone()
+
+    def display_round(self, deployment_id):
+        row = self._round(deployment_id)
+        if row is None:
+            return None
+        document = json.loads(row["document"])
+        plan = _decode_plan(document["plan"])
+        if (_round_id(plan), plan.observation.deployment_id, plan.account, plan.capital_scope) != (
+                row["round_id"], deployment_id, row["account"], row["capital_scope"]):
+            raise ValueError("공유 현금 표시 원장의 범위가 일치하지 않습니다.")
+        return row, plan, document["legs"]
+
+    def read_display_observation(self, row):
+        with closing(self._connect()) as database:
+            saved = database.execute(
+                "SELECT payload, content_hash FROM shared_cash_display_observations WHERE round_id = ? AND round_revision = ?",
+                (row["round_id"], row["revision"]),
+            ).fetchone()
+        if saved is not None:
+            payload = json.loads(saved["payload"])
+            if stable_sha256(payload) == saved["content_hash"]:
+                return payload
+        return None
+
+    def save_display_observation(self, row, payload):
+        # Display evidence never changes a dispatch revision or grants authority.
+        with closing(self._connect()) as database, database:
+            cursor = database.execute(
+                """INSERT INTO shared_cash_display_observations
+                       (round_id, round_revision, payload, content_hash)
+                   SELECT round_id, revision, ?, ? FROM shared_cash_rounds
+                   WHERE round_id = ? AND revision = ? AND NOT EXISTS (
+                       SELECT 1 FROM shared_cash_rounds WHERE deployment_id = ? AND opening > ?
+                   )
+                   ON CONFLICT(round_id) DO UPDATE SET
+                       round_revision = excluded.round_revision, payload = excluded.payload,
+                       content_hash = excluded.content_hash
+                   WHERE shared_cash_display_observations.round_revision < excluded.round_revision""",
+                (_json(payload), stable_sha256(payload), row["round_id"], row["revision"], row["deployment_id"], row["opening"]),
+            )
+            return cursor.rowcount == 1
 
     def _insert(self, plan):
         identifier = _round_id(plan)

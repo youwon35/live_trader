@@ -3161,6 +3161,7 @@ class LiveContinuousController:
     def _configure_native_shared_cash_driver(self):
         from . import state
         from .native_shared_cash_dispatch import SharedCashNoAttempt
+        from .native_shared_cash_reporting import SharedCashDecisionReporter
         from .native_shared_cash_runtime import SharedCashRuntimeDriver
 
         native = self._native_runtime
@@ -3216,9 +3217,18 @@ class LiveContinuousController:
                 dispatcher.observe(outcomes.update)
             return outcomes.get(queued.get("commandId"), queued)
 
+        def publish(owned_scope, sections, *, round_revision):
+            if self._native_shared_cash_driver is not driver or self.supervisor is not supervisor:
+                return False
+            return state.PORTFOLIO_MANAGEMENT_READS.publish_shared_cash_decision(
+                owned_scope, sections, round_revision=round_revision,
+            )
+
+        read_marks = getattr(native, "shared_cash_display_marks", None)
+        reporter = SharedCashDecisionReporter(native.scope, read_marks, publish) if callable(read_marks) else None
         driver = SharedCashRuntimeDriver(
             self.runtime_data_root / "native_shared_cash_rebalances.sqlite3", self.deployment_id,
-            project=native.shared_cash_projection, lookup=lookup, prepare=prepare, submit=submit, live=live,
+            project=native.shared_cash_projection, lookup=lookup, prepare=prepare, submit=submit, live=live, reporter=reporter,
         )
         self._native_shared_cash_driver = driver
 

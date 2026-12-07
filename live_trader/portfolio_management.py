@@ -1,12 +1,15 @@
 """Read the shared portfolio-management projection from Live's observed data."""
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from math import isfinite
 import os
 from threading import Lock
 
+from trading_runtime.artifact_governance import stable_sha256
 from trading_runtime.order_coordination import CoordinationError
 from trading_runtime.portfolio_account_ledger import binance_spot_wallet
 from trading_runtime.portfolio_statement_collection import StatementCollector
@@ -18,6 +21,7 @@ from trading_runtime.portfolio_observation import (
     portfolio_instrument_view,
 )
 from .account_profiles import account_observation_scopes, saved_account_profiles
+from .owned_deployment_capital import SCHEMA as OWNED_CAPITAL_SCHEMA
 
 
 BINANCE_SPOT_ORIGIN = "https://api.binance.com"
@@ -98,6 +102,67 @@ def _unverified_wallet(broker, wallet, currency, reason):
     return {"broker": broker, "wallet": wallet, "currency": currency, "reason": reason}
 
 
+def _report_time(value):
+    observed = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if not isinstance(observed, datetime) or observed.utcoffset() is None:
+        raise ValueError("Shared cash report timestamp is not timezone aware")
+    return observed.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class _SharedCashReport:
+    profile_id: str
+    scope_hash: str
+    deployment_id: str
+    recorded_at: datetime
+    observed_at: datetime
+    round_revision: int | None
+    sections: dict
+
+    @property
+    def order(self):
+        return (self.recorded_at, self.deployment_id, self.sections["latestDecision"]["decisionId"], self.observed_at)
+
+
+def _shared_cash_report(scope, profile, sections, now, round_revision):
+    if round_revision is not None and (type(round_revision) is not int or not 0 <= round_revision < 2**63):
+        raise ValueError("Invalid shared cash journal revision")
+    if (not isinstance(scope, dict) or scope.get("schemaVersion") != OWNED_CAPITAL_SCHEMA
+            or scope.get("quoteCurrency") != "USDT" or not profile):
+        raise ValueError("Shared cash report requires a reviewed Binance scope")
+    for source, current in (("accountProfileId", "profileId"), ("accountFingerprint", "accountFingerprint"),
+                            ("credentialConfigurationHash", "credentialConfigurationHash")):
+        if scope.get(source) != profile[current]:
+            raise ValueError("Shared cash report account has changed")
+    body = {key: value for key, value in scope.items() if key != "scopeHash"}
+    deployment_id, scope_hash = scope.get("deploymentId"), scope.get("scopeHash")
+    if not isinstance(deployment_id, str) or not deployment_id or scope_hash != stable_sha256(body):
+        raise ValueError("Shared cash report scope seal does not match")
+
+    if not isinstance(sections, dict) or set(sections) != {"latestDecision", "allocation"}:
+        raise ValueError("Unexpected shared cash report sections")
+    decision, allocation = sections["latestDecision"], sections["allocation"]
+    if not isinstance(decision, dict) or not isinstance(allocation, dict):
+        raise ValueError("Invalid shared cash report sections")
+    for key in ("decisionId", "planId"):
+        if not isinstance(decision.get(key), str) or not decision[key] or decision[key] != allocation.get(key):
+            raise ValueError("Shared cash report decision and allocation do not match")
+    recorded, observed = _report_time(decision.get("recordedAt")), _report_time(allocation.get("asOf"))
+    if not recorded <= observed <= now:
+        raise ValueError("Shared cash report timestamps do not match")
+    members = scope.get("members")
+    if (not isinstance(members, list) or not members or any(not isinstance(row, dict)
+            or not isinstance(row.get("symbol"), str) for row in members)):
+        raise ValueError("Invalid shared cash members")
+    symbols = {row["symbol"] for row in members}
+    rows = allocation.get("rows")
+    if (not isinstance(rows, list) or any(not isinstance(row, dict) or row.get("venue") != "BINANCE_SPOT"
+            or row.get("positionSide") != "LONG" or not isinstance(row.get("symbol"), str)
+            or row["symbol"] not in symbols for row in rows)):
+        raise ValueError("Shared cash report allocation crosses its Binance scope")
+    return _SharedCashReport(profile["profileId"], scope_hash, deployment_id, recorded, observed, round_revision, deepcopy(sections))
+
+
 class PortfolioManagementReads:
     def __init__(self, coordinator=None, *, statement_collector=None):
         self.coordinator = coordinator
@@ -106,6 +171,8 @@ class PortfolioManagementReads:
         self._binance_view = {}
         self._kis_reconciliation = None
         self._kis_wallet = None
+        self._shared_cash_decision = None
+        self._shared_cash_invalidated_at = None
         self._statements = statement_collector or StatementCollector("live_trader")
         self._statement_revision = 0
         self._statement_brokers = set()
@@ -128,11 +195,61 @@ class PortfolioManagementReads:
         # KIS order history is not evidence of an exchange-resident stop.
         return last[1], {"status": "UNAVAILABLE", "scope": KIS_REPORT_SCOPE}
 
+    @staticmethod
+    def _current_binance_profile():
+        settings = {key: os.getenv(key, "") for key in ("BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_BASE_URL")}
+        return next(iter(saved_account_profiles(settings)), None)
+
     def _publish_manager_report(self):
         account = _binance_spot_report_account(self._binding, self._binance_view)
         reconciliation, protection = self._kis_report_sections()
-        publish_portfolio_manager_report("live_trader", account=account, reconciliation=reconciliation,
-                                         protection=protection)
+        decision = self._shared_cash_decision
+        profile = self._current_binance_profile() if decision else None
+        sections = {}
+        if profile and profile["profileId"] == decision.profile_id:
+            sections = {"latestDecision": decision.sections["latestDecision"],
+                        "deploymentAllocation": decision.sections["allocation"]}
+        return publish_portfolio_manager_report("live_trader", account=account, reconciliation=reconciliation,
+                                                protection=protection, **sections)
+
+    def publish_shared_cash_decision(self, scope, sections, *, round_revision=None) -> bool:
+        """Publish one complete decision view for the latest current Binance deployment."""
+        with self._lock:
+            try:
+                report = _shared_cash_report(scope, self._current_binance_profile(), sections,
+                                             datetime.now(timezone.utc), round_revision)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            invalidated_at = self._shared_cash_invalidated_at
+            if invalidated_at is not None and report.observed_at <= invalidated_at:
+                return False
+            previous = self._shared_cash_decision
+            if previous and previous.profile_id == report.profile_id:
+                if previous == report:
+                    return True
+                if previous.deployment_id == report.deployment_id and previous.scope_hash != report.scope_hash:
+                    return False
+                previous_decision, next_decision = (item.sections["latestDecision"] for item in (previous, report))
+                if previous_decision["decisionId"] == next_decision["decisionId"]:
+                    if ((previous.scope_hash, previous.recorded_at, previous_decision["planId"]) !=
+                            (report.scope_hash, report.recorded_at, next_decision["planId"])):
+                        return False
+                    if previous.round_revision != report.round_revision:
+                        if report.round_revision is None or (previous.round_revision is not None
+                                and report.round_revision < previous.round_revision):
+                            return False
+                    elif report.observed_at <= previous.observed_at:
+                        return False
+                elif report.order <= previous.order:
+                    return False
+                if previous.sections == report.sections:
+                    self._shared_cash_decision = report
+                    return True
+            self._shared_cash_decision = report
+            if self._publish_manager_report():
+                return True
+            self._shared_cash_decision = previous
+            return False
 
     def _publish_account_ledger(self):
         from .read_only_account import runtime_settings
@@ -179,6 +296,8 @@ class PortfolioManagementReads:
             if "binance" in brokers:
                 self._binding = None
                 self._binance_view = {}
+                self._shared_cash_decision = None
+                self._shared_cash_invalidated_at = datetime.now(timezone.utc)
             if "kis" in brokers:
                 self._kis_reconciliation = None
                 self._kis_wallet = None

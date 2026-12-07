@@ -17,7 +17,9 @@ from trading_runtime.portfolio_observation import binance_credential_hash
 
 from live_trader import brokers, env_settings, live_adapters, state
 from live_trader.account_profiles import saved_account_profiles
+from live_trader.owned_deployment_capital import reviewed_scope
 from live_trader.portfolio_management import PortfolioManagementReads
+from live_trader.portfolio_management import publish_portfolio_manager_report
 from live_trader.read_only_account import ReadFailure
 
 
@@ -34,6 +36,32 @@ def fake_spot_account(uid=TEST_UID):
     if uid is not None:
         payload["uid"] = uid
     return payload
+
+
+def shared_cash_report(deployment_id, at, *, observed=None, weight="20"):
+    account = next(row for row in saved_account_profiles() if row["brokerId"] == "binance")
+    deployment = {
+        "deploymentId": deployment_id, "accountId": account["accountBindingId"], "route": "binance",
+        "environment": "LIVE", "lifecycle": "live-small", "permissions": {
+            "liveReviewBindingHash": "a" * 64, "liveAccountProfileId": account["profileId"],
+            "liveAccountFingerprint": account["accountFingerprint"],
+            "liveAccountCredentialConfigurationHash": account["credentialConfigurationHash"],
+            "liveCapitalPolicy": {"basis": "ACCOUNT_AVAILABLE_CASH", "percent": "20"},
+        },
+    }
+    scope = reviewed_scope(deployment, account, [
+        {"strategyInstanceId": "test-instance", "sourceArtifactHash": "b" * 64, "portfolioHash": "c" * 64,
+         "symbol": "BTCUSDT", "quoteCurrency": "USDT"},
+    ])
+    identity = {"decisionId": "decision-" + deployment_id, "planId": "plan-" + deployment_id}
+    sections = {
+        "latestDecision": {**identity, "status": "PLAN_READY", "recordedAt": at.isoformat()},
+        "allocation": {**identity, "status": "AVAILABLE", "asOf": (observed or at).isoformat(), "rows": [
+            {"venue": "BINANCE_SPOT", "symbol": "BTCUSDT", "positionSide": "LONG",
+             "desired": {"weight": weight, "basis": "NOTIONAL", "denominator": "DEPLOYMENT_NAV"}},
+        ]},
+    }
+    return scope, sections
 
 
 class FakeReadRouter(brokers.LiveBrokerRouter):
@@ -217,6 +245,105 @@ class PortfolioManagementReadsTests(unittest.TestCase):
                 rotated = json.loads(self.report.read_text(encoding="utf-8"))
                 self.assertEqual({"status": "UNAVAILABLE"}, rotated["reconciliation"])
                 self.assertEqual({"status": "UNAVAILABLE"}, rotated["protection"])
+
+    def test_newest_whole_shared_cash_decision_survives_broker_reports_without_duplicate_writes(self):
+        reader = self.fixture.reader
+        now = datetime.now(timezone.utc)
+        settings = {"KIS_APP_KEY": "fake-kis-key", "KIS_APP_SECRET": "fake-kis-secret", "KIS_ACCOUNT_NO": "45678901",
+                    "KIS_ACCOUNT_PRODUCT_CODE": "01", "KIS_BASE_URL": "", "KIS_ENV": "real"}
+        with patch.dict(os.environ, settings), patch(
+            "live_trader.portfolio_management.publish_portfolio_manager_report", wraps=publish_portfolio_manager_report,
+        ) as publish:
+            kis = next(row for row in saved_account_profiles() if row["brokerId"] == "kis")
+            kis_scope = {"accountProfileId": kis["profileId"]}
+            reader.publish_kis_reconciliation(kis_scope, now, {"status": "PENDING", "openOrderCount": 1})
+            old_scope, old = shared_cash_report("deployment-a", now - timedelta(seconds=4), weight="20")
+            new_scope, new = shared_cash_report("deployment-b", now - timedelta(seconds=3), weight="35")
+            self.assertTrue(reader.publish_shared_cash_decision(old_scope, old))
+            count = publish.call_count
+            self.assertTrue(reader.publish_shared_cash_decision(old_scope, old))
+            self.assertEqual(count, publish.call_count)
+            self.assertTrue(reader.publish_shared_cash_decision(new_scope, new))
+
+            # A delayed update to an older decision cannot replace a newer whole decision.
+            late = deepcopy(old)
+            late["allocation"]["asOf"] = (now - timedelta(seconds=1)).isoformat()
+            self.assertFalse(reader.publish_shared_cash_decision(old_scope, late))
+            newer = deepcopy(new)
+            newer["allocation"]["asOf"] = (now - timedelta(seconds=1)).isoformat()
+            self.assertTrue(reader.publish_shared_cash_decision(new_scope, newer))
+            # Caller mutations cannot affect the next complete report.
+            newer["allocation"]["rows"][0]["desired"]["weight"] = "99"
+            reader.publish_kis_reconciliation(kis_scope, datetime.now(timezone.utc), {"status": "VERIFIED", "filledCount": 1})
+            self.fixture.refresh()
+            raw = self.report.read_text(encoding="utf-8")
+            report = json.loads(raw)
+            self.assertEqual(report["latestDecision"]["decisionId"], new["latestDecision"]["decisionId"])
+            self.assertNotIn("allocation", report)
+            self.assertEqual(["35"], [row["desired"]["weight"] for row in report["deploymentAllocation"]["rows"]])
+            self.assertEqual((report["account"]["status"], report["reconciliation"]["filledCount"]), ("OBSERVED", 1))
+            self.assertEqual(report["protection"], {"status": "UNAVAILABLE", "scope": "KIS_OWNED_ORDERS"})
+            for private in (new_scope["scopeHash"], new_scope["accountFingerprint"], new_scope["credentialConfigurationHash"]):
+                self.assertNotIn(private, raw)
+
+    def test_shared_cash_writer_rejects_wrong_scope_and_clears_only_on_binance_invalidation(self):
+        reader = self.fixture.reader
+        now = datetime.now(timezone.utc)
+        scope, sections = shared_cash_report("deployment-a", now - timedelta(seconds=2))
+        self.assertTrue(reader.publish_shared_cash_decision(scope, sections))
+        reader.invalidate_accounts(("kis",))
+        self.assertEqual(json.loads(self.report.read_text(encoding="utf-8"))["deploymentAllocation"]["rows"][0]["symbol"], "BTCUSDT")
+
+        mismatched = {**scope, "deploymentId": "different-deployment"}
+        self.assertFalse(reader.publish_shared_cash_decision(mismatched, sections))
+        modified = deepcopy(sections)
+        modified["allocation"]["asOf"] = now.isoformat()
+        modified["allocation"]["rows"][0]["symbol"] = "ETHUSDT"
+        self.assertFalse(reader.publish_shared_cash_decision(scope, modified))
+        modified["allocation"]["rows"][0]["symbol"] = "BTCUSDT"
+        modified["allocation"]["rows"][0]["private"] = "must never leak"
+        self.assertFalse(reader.publish_shared_cash_decision(scope, modified))
+        self.assertTrue(reader.publish_shared_cash_decision(scope, sections))
+        different_plan = deepcopy(sections)
+        different_plan["allocation"].update(asOf=now.isoformat(), planId="replacement-plan")
+        different_plan["latestDecision"]["planId"] = "replacement-plan"
+        self.assertFalse(reader.publish_shared_cash_decision(scope, different_plan))
+
+        reader.invalidate_accounts(("binance",))
+        self.assertNotIn("deploymentAllocation", json.loads(self.report.read_text(encoding="utf-8")))
+        self.assertFalse(reader.publish_shared_cash_decision(scope, sections))
+        with patch.dict(os.environ, {"BINANCE_API_SECRET": "rotated-same-key-secret"}):
+            rotated_scope, rotated = shared_cash_report("deployment-a", datetime.now(timezone.utc))
+            self.assertEqual(scope["accountFingerprint"], rotated_scope["accountFingerprint"])
+            self.assertFalse(reader.publish_shared_cash_decision(scope, rotated))
+            self.assertTrue(reader.publish_shared_cash_decision(rotated_scope, rotated))
+            self.assertIn("deploymentAllocation", json.loads(self.report.read_text(encoding="utf-8")))
+
+    def test_journal_revision_supersedes_same_round_evidence_without_leaking_metadata(self):
+        reader = self.fixture.reader
+        now = datetime.now(timezone.utc)
+        scope, report = shared_cash_report("deployment-a", now - timedelta(seconds=10), observed=now - timedelta(seconds=4))
+        with patch("live_trader.portfolio_management.publish_portfolio_manager_report",
+                   wraps=publish_portfolio_manager_report) as publish:
+            self.assertFalse(reader.publish_shared_cash_decision(scope, report, round_revision=True))
+            self.assertFalse(reader.publish_shared_cash_decision(scope, report, round_revision=-1))
+            self.assertTrue(reader.publish_shared_cash_decision(scope, report, round_revision=2))
+            self.assertTrue(reader.publish_shared_cash_decision(scope, report, round_revision=3))
+            self.assertEqual(1, publish.call_count)
+            changed = deepcopy(report)
+            changed["latestDecision"]["status"] = "BLOCKED"
+            changed["allocation"]["asOf"] = (now - timedelta(seconds=5)).isoformat()
+            self.assertTrue(reader.publish_shared_cash_decision(scope, changed, round_revision=4))
+            late = deepcopy(report)
+            late["allocation"]["asOf"] = (now - timedelta(seconds=1)).isoformat()
+            self.assertFalse(reader.publish_shared_cash_decision(scope, late, round_revision=3))
+            self.assertFalse(reader.publish_shared_cash_decision(scope, late))
+            changed["allocation"]["asOf"] = late["allocation"]["asOf"]
+            self.assertTrue(reader.publish_shared_cash_decision(scope, changed, round_revision=4))
+            self.assertEqual(3, publish.call_count)
+        raw = self.report.read_text(encoding="utf-8")
+        self.assertNotIn("roundRevision", raw)
+        self.assertEqual(json.loads(raw)["latestDecision"]["status"], "BLOCKED")
 
     def test_normal_account_refresh_projects_exact_reads_and_shared_grants(self):
         source = self.fixture.refresh()
