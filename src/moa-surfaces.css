@@ -1,4 +1,13 @@
 /* App-specific MoA surfaces; trading handlers and semantic status colors are untouched. */
+:root[data-program="live-trader"] .page-view :is(
+  .operations-overview-layout, .operations-overview-primary, .automation-page-layout,
+  .live-secondary-panel-grid, .accounts-page-layout, .order-execution-layout,
+  .incident-audit-layout, .audit-page-layout, .risk-page-layout,
+  .settings-page-layout, .settings-summary-grid
+) {
+  gap: clamp(12px, 1vw, 16px);
+}
+
 :root[data-program="live-trader"] :is(
   .automation-card, .validation-monitor-card,
   .live-strategy-parameter-panel,

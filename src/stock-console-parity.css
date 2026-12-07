@@ -14,6 +14,7 @@
   --ts-console-label-size: 11px;
   --ts-console-caption-size: 9px;
   --ts-console-panel-header-height: 39px;
+  --live-caption-size: max(12px, var(--ts-console-caption-size, 12px));
 }
 
 /* Stock Data Scraper keeps the application shell softly tinted and the
@@ -153,7 +154,7 @@
 }
 
 :root[data-program="live-trader"] .live-context-meta span {
-  font-size: 10px;
+  font-size: var(--live-caption-size);
 }
 
 :root[data-program="live-trader"] .live-safety-hierarchy > div {
@@ -187,11 +188,11 @@
 }
 
 :root[data-program="live-trader"] main .panel-header h2 {
-  font-size: 12px !important;
+  font-size: max(14px, var(--ts-console-body-size, 14px)) !important;
 }
 
 :root[data-program="live-trader"] main .panel-header p {
-  font-size: 11px !important;
+  font-size: var(--live-caption-size) !important;
 }
 
 :root[data-program="live-trader"] main :is(input, select, textarea) {
