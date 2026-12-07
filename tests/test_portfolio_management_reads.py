@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import tempfile
 import time
 import unittest
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from test_native_shared_cash_dispatch import FakeBroker, NOW as REBALANCE_OPEN, observed
 from trading_runtime.capital_grants import CapitalGrantLedger, VerifiedCapitalLimit
 from trading_runtime.order_coordination import OrderCoordinator
 from trading_runtime.portfolio_observation import binance_credential_hash
 
-from live_trader import brokers, env_settings, live_adapters, state
+from live_trader import brokers, env_settings, live_adapters, native_shared_cash_rebalance, native_shared_cash_runtime, state
 from live_trader.account_profiles import saved_account_profiles
+from live_trader.native_shared_cash_reporting import SharedCashDecisionReporter
 from live_trader.owned_deployment_capital import reviewed_scope
 from live_trader.portfolio_management import PortfolioManagementReads
 from live_trader.portfolio_management import publish_portfolio_manager_report
@@ -38,7 +44,7 @@ def fake_spot_account(uid=TEST_UID):
     return payload
 
 
-def shared_cash_report(deployment_id, at, *, observed=None, weight="20"):
+def shared_cash_scope(deployment_id, members):
     account = next(row for row in saved_account_profiles() if row["brokerId"] == "binance")
     deployment = {
         "deploymentId": deployment_id, "accountId": account["accountBindingId"], "route": "binance",
@@ -49,7 +55,11 @@ def shared_cash_report(deployment_id, at, *, observed=None, weight="20"):
             "liveCapitalPolicy": {"basis": "ACCOUNT_AVAILABLE_CASH", "percent": "20"},
         },
     }
-    scope = reviewed_scope(deployment, account, [
+    return reviewed_scope(deployment, account, members)
+
+
+def shared_cash_report(deployment_id, at, *, observed=None, weight="20"):
+    scope = shared_cash_scope(deployment_id, [
         {"strategyInstanceId": "test-instance", "sourceArtifactHash": "b" * 64, "portfolioHash": "c" * 64,
          "symbol": "BTCUSDT", "quoteCurrency": "USDT"},
     ])
@@ -285,6 +295,157 @@ class PortfolioManagementReadsTests(unittest.TestCase):
             self.assertEqual(report["protection"], {"status": "UNAVAILABLE", "scope": "KIS_OWNED_ORDERS"})
             for private in (new_scope["scopeHash"], new_scope["accountFingerprint"], new_scope["credentialConfigurationHash"]):
                 self.assertNotIn(private, raw)
+
+    def _start_shared_cash_report_with_failed_writes(self):
+        self.enterContext(patch.object(socket, "socket", side_effect=AssertionError("real transport is forbidden")))
+        observation = replace(observed(rebalance_module=native_shared_cash_rebalance), desired={"a": True, "b": False})
+        deployment_id = observation.deployment_id
+        members = [
+            {"strategyInstanceId": member, "sourceArtifactHash": member * 64, "portfolioHash": observation.portfolio_hash,
+             "symbol": contract["symbol"], "quoteCurrency": contract["quoteCurrency"]}
+            for member, contract in observation.contracts.items()
+        ]
+
+        def current_scope():
+            return shared_cash_scope(deployment_id, members)
+
+        scope = current_scope()
+        broker = FakeBroker()
+        broker.positions = ("5", "0")
+        calls = {"projection": 0, "lookup": 0, "marks": 0, "report_writes": []}
+
+        def project(exact_observation, terminal_sales):
+            calls["projection"] += 1
+            return {**broker.project(exact_observation, terminal_sales), "accountUpdateMilliseconds": trade_at + 1000,
+                    "accountFingerprint": scope["accountFingerprint"], "capitalScopeHash": scope["scopeHash"]}
+
+        def lookup(exact_observation, leg):
+            calls["lookup"] += 1
+            return broker.lookup(exact_observation, leg)
+
+        def marks(symbols, *, after):
+            calls["marks"] += 1
+            return {symbol: {"price": "200", "asOf": (after + timedelta(milliseconds=50)).isoformat()}
+                    for symbol in symbols}
+
+        replace_file = os.replace
+
+        def transient_write_error(source, destination):
+            if Path(destination) == self.report:
+                report = json.loads(Path(source).read_bytes())
+                btc = next((row for row in report.get("deploymentAllocation", {}).get("rows", [])
+                            if row["symbol"] == "BTCUSDT"), {})
+                actual = btc.get("postOrderActual", {}).get("weight")
+                if actual is not None:
+                    calls["report_writes"].append((report["latestDecision"]["decisionId"], actual))
+                    if len(calls["report_writes"]) <= 2:
+                        raise PermissionError("fixture report destination is temporarily busy")
+            return replace_file(source, destination)
+
+        self.enterContext(patch("trading_runtime.portfolio_manager_feed.os.replace", side_effect=transient_write_error))
+        clock = SimpleNamespace(now=lambda _tz: broker.now, fromisoformat=datetime.fromisoformat)
+        self.enterContext(patch.object(native_shared_cash_runtime, "datetime", clock))
+        reporter = SharedCashDecisionReporter(
+            current_scope, marks, self.fixture.reader.publish_shared_cash_decision,
+            read_projection=lambda opening: project(opening, {}), clock=lambda: broker.now,
+        )
+        driver = native_shared_cash_runtime.SharedCashRuntimeDriver(
+            self.coordinator.path.parent / "shared_cash.sqlite3", deployment_id, project=project, lookup=lookup,
+            prepare=lambda _opening, leg, _projection: leg, submit=lambda leg, _epoch: broker.submit(leg),
+            live=lambda: True, reporter=reporter,
+        )
+
+        def tick():
+            result = driver.advance_once()
+            with reporter._lock:
+                writer = reporter._worker
+            if writer:
+                writer.join(timeout=3)
+                self.assertFalse(writer.is_alive())
+            return result
+
+        def report():
+            return json.loads(self.report.read_bytes())
+
+        epoch = native_shared_cash_runtime.dispatch_authority_epoch()
+        trade_at = int((REBALANCE_OPEN + timedelta(seconds=1)).timestamp() * 1000)
+        driver.offer(observation, epoch)
+        self.assertEqual(tick()["status"], "WAITING_SALE_TERMINAL")
+        sale, = broker.sent
+        broker.prove(sale, "CANCELED", "0.5", "100", seconds=2, clientOrderId=sale["intentKey"],
+                     brokerOrderId="42", lastTradeMilliseconds=trade_at, settledThroughMilliseconds=trade_at + 1000)
+        broker.positions, broker.cash = ("4.5", "0"), "100"
+        broker.now, broker.as_of = REBALANCE_OPEN + timedelta(seconds=4), REBALANCE_OPEN + timedelta(seconds=3)
+        self.assertEqual(tick()["status"], "COMPLETE")
+        row = driver.journal.display_round(deployment_id)[0]
+        self.assertEqual(driver.journal.read_display_observation(row)["weights"]["a"], "90")
+        old_decision = report()
+        self.assertEqual(old_decision["latestDecision"]["decisionId"], sale["roundId"])
+        self.assertNotIn("postOrderActual", old_decision["deploymentAllocation"]["rows"][0])
+        self.assertEqual(calls["report_writes"], [(sale["roundId"], "90")])
+        return driver, observation, broker, calls, tick, report
+
+    def test_shared_cash_publication_retries_after_two_failed_writes_without_requotes_or_resend(self):
+        _, _, broker, calls, tick, report = self._start_shared_cash_report_with_failed_writes()
+        sale, = broker.sent
+        projections, lookups = calls["projection"], calls["lookup"]
+        for seconds, attempts in ((5, 1), (8, 1), (9, 2), (10, 2), (13, 2)):
+            broker.now = REBALANCE_OPEN + timedelta(seconds=seconds)
+            self.assertEqual(tick()["status"], "COMPLETE")
+            self.assertEqual(calls["report_writes"], [(sale["roundId"], "90")] * attempts)
+            self.assertNotIn("postOrderActual", report()["deploymentAllocation"]["rows"][0])
+        broker.now = REBALANCE_OPEN + timedelta(seconds=14)
+        self.assertEqual(tick()["status"], "COMPLETE")
+        self.recovered_report = self.report.read_bytes()
+        recovered = report()
+        self.assertEqual(recovered["latestDecision"]["decisionId"], sale["roundId"])
+        self.assertEqual(recovered["latestDecision"]["reasonCode"], "SHARED_CASH_SETTLEMENT_OBSERVED")
+        btc = recovered["deploymentAllocation"]["rows"][0]
+        self.assertEqual((btc["decisionOrderStatus"], btc["decisionFilledQuantity"]), ("CANCELED", "0.5"))
+        self.assertEqual((btc["postOrderActual"]["weight"], btc["postOrderActual"]["denominator"]), ("90", "DEPLOYMENT_NAV"))
+        broker.now += timedelta(seconds=10)
+        tick()
+        self.assertEqual(calls["report_writes"], [(sale["roundId"], "90")] * 3)
+        self.assertEqual((calls["projection"], calls["lookup"], calls["marks"], len(broker.sent)), (projections, lookups, 1, 1))
+
+    def test_shared_cash_pending_publication_drops_after_account_change(self):
+        driver, _, broker, calls, tick, report = self._start_shared_cash_report_with_failed_writes()
+        with patch.dict(os.environ, {"BINANCE_API_KEY": "different-offline-fixture-account"}):
+            self.fixture.reader.invalidate_accounts({"binance"})
+            broker.now += timedelta(seconds=6)
+            tick()
+            broker.now += timedelta(seconds=6)
+            tick()
+            self.assertFalse(driver.reporter.retry_due())
+            self.assertNotIn("deploymentAllocation", report())
+            self.assertEqual((len(calls["report_writes"]), calls["marks"], len(broker.sent)), (1, 1, 1))
+
+    def test_shared_cash_pending_publication_drops_after_new_round(self):
+        driver, observation, broker, calls, tick, report = self._start_shared_cash_report_with_failed_writes()
+        old_round = broker.sent[0]["roundId"]
+        opening = observation.opening + timedelta(days=1)
+        next_observation = replace(observation, opening=opening, prices={"a": Decimal(22), "b": Decimal(100)})
+        broker.now, broker.as_of = opening + timedelta(seconds=1), opening + timedelta(milliseconds=500)
+        driver.offer(next_observation, native_shared_cash_runtime.dispatch_authority_epoch())
+        tick()
+        new_report = report()
+        self.assertNotEqual(new_report["latestDecision"]["decisionId"], old_round)
+        self.assertTrue(all("postOrderActual" not in row for row in new_report["deploymentAllocation"]["rows"]))
+        broker.now += timedelta(seconds=6)
+        tick()
+        self.assertFalse(driver.reporter.retry_due())
+        self.assertEqual((len(calls["report_writes"]), calls["marks"], len(broker.sent)), (1, 1, 1))
+
+    def test_shared_cash_unexpected_writer_exception_leaves_previous_report_retryable(self):
+        reader = self.fixture.reader
+        scope, sections = shared_cash_report("deployment", datetime.now(timezone.utc))
+        with patch.object(reader, "_publish_manager_report", side_effect=OSError("fixture unexpected writer error")):
+            with self.assertRaises(OSError):
+                reader.publish_shared_cash_decision(scope, sections)
+        self.assertFalse(self.report.exists())
+        self.assertTrue(reader.publish_shared_cash_decision(scope, sections))
+        self.assertEqual(json.loads(self.report.read_bytes())["latestDecision"]["decisionId"],
+                         sections["latestDecision"]["decisionId"])
 
     def test_shared_cash_writer_rejects_wrong_scope_and_clears_only_on_binance_invalidation(self):
         reader = self.fixture.reader

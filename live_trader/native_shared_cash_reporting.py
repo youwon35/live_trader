@@ -191,11 +191,16 @@ class SharedCashDecisionReporter:
         self._pending = None
         self._worker = None
         self._last_published = None
-        self._retry = None
+        self._valuation_retry = None
+        self._publication_retry = None
 
     def retry_due(self):
         with self._lock:
-            return self._worker is None and self._retry is not None and self._clock() >= self._retry[1]
+            now = self._clock()
+            return self._worker is None and any(
+                retry is not None and now >= retry[1]
+                for retry in (self._valuation_retry, self._publication_retry)
+            )
 
     def offer(self, journal, deployment_id, projection=None):
         # Quote and display I/O must not consume the next dispatch deadline.
@@ -220,10 +225,21 @@ class SharedCashDecisionReporter:
                 # The compatibility report is display only. Later reads can retry.
                 pass
 
+    def _matching_scope(self, deployment_id, plan):
+        try:
+            scope = self._scope()
+        except ValueError:
+            return None  # The current reviewed scope may have been invalidated.
+        keys = ("deploymentId", "accountFingerprint", "scopeHash", "quoteCurrency")
+        if isinstance(scope, Mapping) and tuple(scope.get(key) for key in keys) == (
+                deployment_id, plan.account, plan.capital_scope, "USDT"):
+            return scope
+        return None
+
     def refresh(self, journal, deployment_id, projection=None):
         found = journal.display_round(deployment_id)
         if found is None:
-            self._retry = None
+            self._valuation_retry = self._publication_retry = None
             return
         row, plan, legs, settled_checkpoint = found
         version = (row["round_id"], row["revision"])
@@ -233,17 +249,17 @@ class SharedCashDecisionReporter:
                      and any(item["state"] == "TERMINAL" and item["proof"].get("lastTradeMilliseconds")
                              and decimal_value(item["proof"]["filledQuantity"], "order fill") > 0 for item in legs))
         if not can_retry:
-            self._retry = None
+            self._valuation_retry = None
         if not (projection or can_retry) and self._last_published == (version, actual is not None):
             return
-        scope = self._scope()
-        if (scope.get("deploymentId"), scope.get("accountFingerprint"), scope.get("scopeHash"), scope.get("quoteCurrency")) != (
-                deployment_id, plan.account, plan.capital_scope, "USDT"):
-            self._retry = None
+        scope = self._matching_scope(deployment_id, plan)
+        if scope is None:
+            self._valuation_retry = self._publication_retry = None
             return
-        due = can_retry and (self._retry is None or self._retry[0] != version or self._clock() >= self._retry[1])
+        retry = self._valuation_retry
+        due = can_retry and (retry is None or retry[0] != version or self._clock() >= retry[1])
         if actual is None and (projection or due):
-            self._retry = (version, self._clock() + _RETRY_DELAY) if can_retry else None
+            self._valuation_retry = (version, self._clock() + _RETRY_DELAY) if can_retry else None
             try:
                 checkpoint_at = None
                 if not projection:
@@ -254,19 +270,35 @@ class SharedCashDecisionReporter:
                 captured = _current_weights(
                     plan, settled, self._read_marks, self._clock, checkpoint_at=checkpoint_at,
                 ) if settled else None
-                if captured and self._scope() == scope:
+                if captured and self._matching_scope(deployment_id, plan) == scope:
                     if journal.save_display_observation(row, captured):
                         actual = captured
                     else:
                         actual = journal.read_display_observation(row)
             except (ArithmeticError, KeyError, OSError, RuntimeError, TypeError, ValueError):
                 pass  # Continue publishing the durable order status without an unproven weight.
-        published = (version, actual is not None)
-        if published == self._last_published:
+        candidate = (version, actual is not None)
+        if actual is not None:
+            self._valuation_retry = None
+        retry = self._publication_retry
+        if candidate == self._last_published or (retry and retry[0] == candidate and self._clock() < retry[1]):
             return
         latest = journal.display_round(deployment_id)
-        if latest is not None and (latest[0]["round_id"], latest[0]["revision"]) == version:
-            if self._publish(scope, _sections(row, plan, legs, actual), round_revision=version[1]):
-                self._last_published = published
-                if actual is not None:
-                    self._retry = None
+        if latest is None or (latest[0]["round_id"], latest[0]["revision"]) != version:
+            self._publication_retry = None
+            return
+        sections = _sections(row, plan, legs, actual)
+        if self._matching_scope(deployment_id, plan) != scope:
+            self._valuation_retry = self._publication_retry = None
+            return
+        written = False
+        try:
+            written = self._publish(scope, sections, round_revision=version[1])
+        finally:
+            if written:
+                self._last_published = candidate
+                self._publication_retry = None
+            else:
+                # Reload the latest journal observation on each retry. The stored weight
+                # must not trigger another quote, settlement read, or dispatch attempt.
+                self._publication_retry = (candidate, self._clock() + _RETRY_DELAY)

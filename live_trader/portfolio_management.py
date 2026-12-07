@@ -246,10 +246,13 @@ class PortfolioManagementReads:
                     self._shared_cash_decision = report
                     return True
             self._shared_cash_decision = report
-            if self._publish_manager_report():
-                return True
-            self._shared_cash_decision = previous
-            return False
+            written = False
+            try:
+                written = self._publish_manager_report()
+                return written
+            finally:
+                if not written:
+                    self._shared_cash_decision = previous
 
     def _publish_account_ledger(self):
         from .read_only_account import runtime_settings

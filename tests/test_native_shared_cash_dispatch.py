@@ -20,9 +20,9 @@ runtime = importlib.import_module(PACKAGE + ".native_shared_cash_runtime")
 reporting = importlib.import_module(PACKAGE + ".native_shared_cash_reporting")
 
 
-def observed(floor=0, *, boundary=NOW, deployment="fixture-deployment"):
-    source = rebalance.NativeSharedCashMonitor(specs(minimum_cash_weight=floor), deployment)
-    return rebalance.ObservedSharedCashRebalance(
+def observed(floor=0, *, boundary=NOW, deployment="fixture-deployment", rebalance_module=rebalance):
+    source = rebalance_module.NativeSharedCashMonitor(specs(minimum_cash_weight=floor), deployment)
+    return rebalance_module.ObservedSharedCashRebalance(
         opening=boundary, deployment_id=deployment, portfolio_hash="f" * 64, reason="daily",
         policy=source.policy, contracts=source.contracts,
         prices={"a": Decimal(200), "b": Decimal(100)}, desired={"a": True, "b": True},
