@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: youwon35/trading-system
-          ref: 9595003777ba935a65d9382065904b4c09895916
+          ref: 5f15b686c26445874aeecf79e988cc5dd223044e
           path: trading-system
           ssh-key: ${{ secrets.TRADING_SYSTEM_DEPLOY_KEY }}
           persist-credentials: false

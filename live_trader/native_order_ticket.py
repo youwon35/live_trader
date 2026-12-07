@@ -8,6 +8,10 @@ from .native_spot_quantity import decimal_value
 from .native_spot_preflight import timestamp
 
 
+class SharedCashFeeCurrencyError(ValueError):
+    """Shared cash cannot settle third-asset fees under the current contract."""
+
+
 def shared_cash_client_order_id(intent):
     metadata = intent.metadata
     marker = metadata.get("shared_cash_rebalance")
@@ -78,6 +82,14 @@ def validate_native_ticket(intent,*,now=None):
     shared_fields = {}
     if "shared_cash_rebalance" in metadata:
         shared_fields["clientOrderId"] = shared_cash_client_order_id(intent)
+        discount = binding["nativeMarketObservation"].get("binanceCommissionDiscount")
+        if (not isinstance(discount, dict) or any(type(discount.get(key)) is not bool
+                for key in ("enabledForAccount", "enabledForSymbol"))):
+            raise SharedCashFeeCurrencyError("SHARED_CASH_BNB_FEE_SETTING_UNVERIFIED")
+        if discount["enabledForAccount"] and discount["enabledForSymbol"]:
+            if discount.get("discountAsset") != "BNB":
+                raise SharedCashFeeCurrencyError("SHARED_CASH_BNB_FEE_SETTING_UNVERIFIED")
+            raise SharedCashFeeCurrencyError("SHARED_CASH_BNB_FEE_UNSUPPORTED")
         deadline = min(timestamp(boundary["startTime"]) + timedelta(seconds=30),
                        timestamp(binding["asOf"]) + timedelta(seconds=15))
         shared_fields["validUntilMs"] = int(deadline.timestamp() * 1000)

@@ -6,6 +6,9 @@ from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 import math
 
+from trading_runtime.continuous_runtime import (
+    SHARED_CASH_NATIVE_OPEN_ATTESTATIONS, SHARED_CASH_OPEN_MAX_DELAY, shared_cash_opening_is_current,
+)
 from trading_runtime.execution_quantity import size_spot_buy, size_spot_sell
 from trading_runtime.market_data import timeframe_seconds
 from trading_runtime.portfolio_rebalance import (
@@ -21,8 +24,7 @@ from .native_open_boundary import decision_payload
 from .native_spot_quantity import decimal_value, sizing_from_artifact
 
 
-_NATIVE_ATTESTATION = {"binance": "BINANCE_WEBSOCKET", "upbit": "UPBIT_WEBSOCKET"}
-_MAX_OBSERVATION_AGE = 30
+_MAX_OBSERVATION_AGE = SHARED_CASH_OPEN_MAX_DELAY.total_seconds()
 
 
 def live_shared_cash_execution_blocker(policy, specs=(), *, complete=True):
@@ -279,7 +281,7 @@ class NativeSharedCashMonitor:
         for spec in specs:
             sizing = sizing_from_artifact(spec.artifact)
             contract = (sizing or {}).get("quantityContract")
-            if spec.provider not in _NATIVE_ATTESTATION or spec.broker_id != spec.provider:
+            if spec.provider not in SHARED_CASH_NATIVE_OPEN_ATTESTATIONS or spec.broker_id != spec.provider:
                 raise ValueError("공유 현금 감시는 Binance 또는 Upbit 현물 경로만 지원합니다.")
             if contract:
                 if (contract.get("schemaVersion") != "native-spot-quantity-v1"
@@ -332,12 +334,7 @@ class NativeSharedCashMonitor:
     def observe(self, boundary, *, now):
         spec = self.by_stream.get(_stream(boundary))
         opening = _time(boundary.start_time)
-        age = (now - opening).total_seconds()
-        if (spec is None or boundary.source_provider != boundary.provider
-                or boundary.attestation != _NATIVE_ATTESTATION.get(boundary.provider)
-                or boundary.recovery_only or not boundary.promotion_eligible
-                or not 0 <= (_time(boundary.observed_time) - opening).total_seconds() <= _MAX_OBSERVATION_AGE
-                or _time(boundary.observed_time) > now or not 0 <= age <= _MAX_OBSERVATION_AGE):
+        if spec is None or not shared_cash_opening_is_current(boundary, spec.provider, now):
             return self._status("UNVERIFIED_OPEN")
         if self.last_opening is not None and opening <= self.last_opening:
             return self._status("ALREADY_OBSERVED")

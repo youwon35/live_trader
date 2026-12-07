@@ -132,6 +132,13 @@ def observe_native_spot(reader, source, *, side, now=None):
         commission,_ = reader._get(provider,"/api/v3/account/commission",query=query,headers={"X-MBX-APIKEY":reader.settings["BINANCE_API_KEY"]})
         if commission.get("symbol") != symbol:
             raise ValueError("CURRENT_COMMISSION_SYMBOL_MISMATCH")
+        discount = commission.get("discount")
+        if isinstance(discount, Mapping):
+            # Bind the account/symbol payment flags to the same signed fee
+            # receipt. Sizing still uses the undiscounted fee upper bound.
+            observation["binanceCommissionDiscount"] = {
+                key: discount.get(key) for key in ("enabledForAccount", "enabledForSymbol", "discountAsset")
+            }
         with localcontext() as precision:
             precision.prec = 2048
             fee = sum((decimal_value(commission[kind]["taker"],"taker")+decimal_value(commission[kind]["buyer" if side=="BUY" else "seller"],"side fee") for kind in ("standardCommission","specialCommission","taxCommission")),Decimal(0))

@@ -56,7 +56,9 @@ class Reader:
         now=int(datetime.now(timezone.utc).timestamp()*1000)
         chance={"market":{"id":self.spec.symbol,"state":"active","bid_types":["price","limit"],"ask_types":["market","limit"],"bid":{"min_total":"5000"},"max_total":"1000000000"},"bid_fee":"0.0005","ask_fee":"0.0007"}
         values={"/api/v3/exchangeInfo":{"symbols":[market(self.spec)]},"/api/v3/time":{"serverTime":now},"/api/v3/avgPrice":{"mins":c["notionalReferenceMinutes"],"price":"100","closeTime":now},
-          "/api/v3/account/commission":{"symbol":self.spec.symbol,**{key:{"taker":"0.001","buyer":"0.0001","seller":"0.0002"} for key in ("standardCommission","specialCommission","taxCommission")}},
+          "/api/v3/account/commission":{"symbol":self.spec.symbol,
+            "discount":{"enabledForAccount":False,"enabledForSymbol":True,"discountAsset":"BNB"},
+            **{key:{"taker":"0.001","buyer":"0.0001","seller":"0.0002"} for key in ("standardCommission","specialCommission","taxCommission")}},
           "/api/v3/ticker/price":{"symbol":self.spec.symbol,"price":"110"},"/api/v3/order":self.order,"/api/v3/myTrades":self.trades,"/v1/orders/chance":chance,
           "/v1/ticker":[{"market":self.spec.symbol,"trade_price":100000,"timestamp":now}],"/v1/order":self.order}
         value=deepcopy(self.mutations.get(path,values[path]))

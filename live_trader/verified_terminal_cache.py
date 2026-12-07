@@ -15,6 +15,12 @@ from .native_spot_quantity import decimal_value
 SCHEMA='verified-terminal-order-history-cache-v1'
 SPOT='COMPLETE_TERMINAL_SPOT_TRADES_AND_ACTUAL_FEES'
 KIS='EXACT_OFFICIAL_TERMINAL_KIS_RECEIPT'
+TERMINAL_TABLE = """CREATE TABLE IF NOT EXISTS terminal_receipts (
+    slot_key TEXT PRIMARY KEY, broker_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, content_hash TEXT NOT NULL
+)"""
+UNPRICED_TABLE = """CREATE TABLE IF NOT EXISTS unpriced_shared_cash_receipts (
+    slot_key TEXT PRIMARY KEY, broker_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, content_hash TEXT NOT NULL
+)"""
 
 
 def terminal_identity(scope,spec,dispatch):
@@ -183,7 +189,7 @@ class VerifiedTerminalCache:
         self.path.parent.mkdir(parents=True,exist_ok=True)
         try:
             with closing(sqlite3.connect(self.path)) as db:
-                db.execute('CREATE TABLE IF NOT EXISTS terminal_receipts (slot_key TEXT PRIMARY KEY, broker_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, content_hash TEXT NOT NULL)')
+                db.execute(TERMINAL_TABLE)
                 for op in ('UPDATE','DELETE'):
                     db.execute(f"CREATE TRIGGER IF NOT EXISTS terminal_cache_no_{op.lower()} BEFORE {op} ON terminal_receipts BEGIN SELECT RAISE(ABORT,'verified-terminal-cache-append-only'); END")
                 db.execute('BEGIN IMMEDIATE')
@@ -196,3 +202,68 @@ class VerifiedTerminalCache:
                 db.execute('INSERT INTO terminal_receipts VALUES (?,?,?,?)',(slot,broker,json.dumps(body,sort_keys=True),digest));db.commit()
             return True
         except sqlite3.Error:raise ValueError('TERMINAL_CACHE_DATABASE_INVALID') from None
+
+    @staticmethod
+    def _unpriced(db, identity):
+        rows = db.execute(
+            "SELECT payload, content_hash FROM unpriced_shared_cash_receipts WHERE slot_key=? OR broker_key=?",
+            _keys(identity),
+        ).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ValueError("TERMINAL_CACHE_AMBIGUOUS_ATTRIBUTION")
+        blob, digest = rows[0]
+        body = json.loads(blob)
+        if (not isinstance(body, dict) or stable_sha256(body) != digest or body.get("identity") != identity
+                or body.get("reasonCode") != "OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED"):
+            raise ValueError("TERMINAL_CACHE_UNPRICED_RECEIPT_SCOPE_CHANGED")
+        return body
+
+    def unpriced_shared_cash(self, identity):
+        identity = _identity(identity)
+        if not self.path.exists():
+            return None
+        try:
+            with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='unpriced_shared_cash_receipts'").fetchone()
+                return self._unpriced(db, identity) if exists else None
+        except sqlite3.Error as exc:
+            raise ValueError("TERMINAL_CACHE_DATABASE_INVALID") from exc
+
+    def record_unpriced_shared_cash(self, identity, *, request_hash, order, trades):
+        """Keep exact unsupported fee receipts out of the verified/cash ledger."""
+        identity = _identity(identity)
+        if identity["brokerId"] != "binance":
+            raise ValueError("TERMINAL_CACHE_UNPRICED_RECEIPT_SCOPE_CHANGED")
+        order_fields = ("symbol", "orderId", "clientOrderId", "side", "status", "origQty", "origQuoteOrderQty",
+                        "executedQty", "cummulativeQuoteQty", "type", "time", "updateTime")
+        trade_fields = ("symbol", "orderId", "id", "isBuyer", "qty", "price", "quoteQty", "commission", "commissionAsset", "time")
+        body = {
+            "identity": identity, "requestHash": request_hash,
+            "status": "UNVERIFIED", "reasonCode": "OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED",
+            "orderAuthorityGranted": False,
+            "order": {key: order[key] for key in order_fields if key in order},
+            "trades": [{key: trade[key] for key in trade_fields} for trade in trades],
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute(TERMINAL_TABLE)
+                db.execute(UNPRICED_TABLE)
+                for operation in ("UPDATE", "DELETE"):
+                    db.execute(
+                        f"CREATE TRIGGER IF NOT EXISTS unpriced_shared_cash_no_{operation.lower()}"
+                        f" BEFORE {operation} ON unpriced_shared_cash_receipts"
+                        " BEGIN SELECT RAISE(ABORT,'unpriced-shared-cash-append-only'); END"
+                    )
+                db.execute("BEGIN IMMEDIATE")
+                previous = self._unpriced(db, identity)
+                if previous is not None:
+                    if previous != body:
+                        raise ValueError("TERMINAL_CACHE_UNPRICED_RECEIPT_CHANGED")
+                    return
+                db.execute("INSERT INTO unpriced_shared_cash_receipts VALUES (?, ?, ?, ?)",
+                           (*_keys(identity), json.dumps(body, sort_keys=True), stable_sha256(body)))
+        except sqlite3.Error as exc:
+            raise ValueError("TERMINAL_CACHE_DATABASE_INVALID") from exc

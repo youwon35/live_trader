@@ -86,7 +86,7 @@ class SharedCashRuntimeDriver:
             now=lambda: datetime.now(timezone.utc), project=project, lookup=self.lookup,
             prepare=prepare, submit=submit, eligible=eligible, authority_epoch=epoch,
         )
-        if self.reporter is not None and self.status != previous_status:
+        if self.reporter is not None and (self.status != previous_status or self.reporter.retry_due()):
             self.reporter.offer(self.journal, self.deployment_id,
                                 projection if "settlement" in self.status else None)
         return self.status

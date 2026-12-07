@@ -24,6 +24,7 @@ from .native_shared_cash_rebalance import (
     SharedCashRebalancePlan,
 )
 from .native_spot_quantity import decimal_value
+from .native_order_ticket import SharedCashFeeCurrencyError
 
 
 _TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
@@ -205,6 +206,13 @@ def _terminal_proof(leg, proof, claimed_at, now):
         if debit > authorized or bool(debit) != bool(filled):
             return None
         saved["quoteDebit"] = str(debit)
+        if "clientOrderId" in saved and "orderedQuote" in proof:
+            try:
+                ordered_quote = decimal_value(proof["orderedQuote"], "verified original purchase quote amount", positive=True)
+                if ordered_quote <= authorized:
+                    saved["orderedQuote"] = str(ordered_quote)
+            except ValueError:
+                pass
     return saved
 
 
@@ -238,7 +246,14 @@ class SharedCashDispatchJournal:
         if (_round_id(plan), plan.observation.deployment_id, plan.account, plan.capital_scope) != (
                 row["round_id"], deployment_id, row["account"], row["capital_scope"]):
             raise ValueError("공유 현금 표시 원장의 범위가 일치하지 않습니다.")
-        return row, plan, document["legs"]
+        checkpoint = document.get("displaySettlement")
+        if checkpoint is None:
+            # Older completed journals reached these states through settled
+            # cash verification. The display reader still checks every fill.
+            settled = {} if row["state"] in {"COMPLETE", "STOPPED", "EXPIRED", "CONFLICT"} else None
+        else:
+            settled = checkpoint if isinstance(checkpoint, Mapping) and checkpoint.get("roundRevision") == row["revision"] else None
+        return row, plan, document["legs"], settled
 
     def read_display_observation(self, row):
         with closing(self._connect()) as database:
@@ -403,6 +418,8 @@ class SharedCashDispatchJournal:
             try:
                 if prepare(deepcopy(ready["leg"])) is not True:
                     return self._result("WAITING_PREFLIGHT", row)
+            except SharedCashFeeCurrencyError as error:
+                return self._result("WAITING_PREFLIGHT", row, reason=str(error))
             except (ValueError, KeyError, TypeError):
                 return self._result("WAITING_PREFLIGHT", row)
             if not _fresh(plan.observation.opening, _clock(now)):
@@ -431,6 +448,7 @@ class SharedCashDispatchJournal:
         for key, result in purchases.items():
             legs.append({"leg": _leg(plan, row["round_id"], key, "BUY", result), "state": "READY"})
         document["phase"] = "BUY"
+        document["displaySettlement"] = {**settlement, "roundRevision": row["revision"] + 1}
         if not self._save(row, document):
             return self._result("ROUND_ALREADY_ADVANCED", row)
         return self._result("PURCHASES_STAGED", row, count=len(purchases), settlement=settlement)
@@ -498,6 +516,8 @@ class SharedCashDispatchJournal:
         return self._finish(row, document, state)
 
     def _finish(self, row, document, state, **details):
+        if "settlement" in details:
+            document["displaySettlement"] = {**details["settlement"], "roundRevision": row["revision"] + 1}
         if not self._save(row, document, state=state):
             return self._result("ROUND_ALREADY_ADVANCED", row)
         return self._result(state, row, **details)

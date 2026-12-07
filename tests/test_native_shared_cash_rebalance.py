@@ -165,6 +165,23 @@ class NativeSharedCashRebalanceTests(unittest.TestCase):
         self.assertEqual(Decimal("5") + Decimal(buy["b"]["quantity"]), Decimal("7.5"))
         self.controller._submit_cycle_intent.assert_not_called()
 
+    def test_native_monitor_requires_timely_provider_event_and_receipt(self):
+        cases = [(1, 1, True), (30, 30, True), (1, 30, True), (1, 30.000001, False),
+                 (30.000001, 30.000001, False), (45, 45, False), (1, 121, False), (2, 1, False)]
+        members = specs(timeframe="1m")
+        for event_delay, receipt_delay, eligible in cases:
+            with self.subTest(event=event_delay, receipt=receipt_delay):
+                monitor = rebalance.NativeSharedCashMonitor(members, "fixture-deployment")
+                for spec in members:
+                    close = candle(spec, NOW, 90)
+                    monitor.stage(StrategyBarDecision(spec.strategy_instance_id, spec.strategy_id, "BUY", "fixture",
+                                                       close, spec.strategy_instance_id), now=NOW)
+                    event = replace(opening(spec, NOW, 100), observed_time=(NOW + timedelta(seconds=event_delay)).isoformat())
+                    result = monitor.observe(event, now=NOW + timedelta(seconds=receipt_delay))
+                    self.assertFalse(result["orderAuthorityGranted"])
+                self.assertEqual(monitor.latest_observation is not None, eligible)
+                self.assertEqual(result["status"], "SYNCHRONIZED_OBSERVATION" if eligible else "UNVERIFIED_OPEN")
+
     def test_live_admission_checks_the_hash_and_exact_roster_of_native_source_contracts(self):
         members = live_sealed_specs()
         policy = members[0].artifact["portfolioExecutionPolicy"]

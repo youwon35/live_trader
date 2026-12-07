@@ -161,6 +161,12 @@ class NativeSharedCashEvidenceTests(unittest.TestCase):
         self.assertGreaterEqual(fresh["asOf"], proof_again["observedAt"])
         self.assertEqual("BUY", fresh["memberContexts"][self.member]["BUY"]["nativeMarketObservation"]["side"])
         self.assertEqual(2, restarted.shared_cash_projection(self.observation)["fillCount"])
+        read_count = len(self.reader.calls)
+        display = restarted.shared_cash_display_projection(self.observation)
+        self.assertEqual((Decimal(display["ownedCash"]), display["ownedPositions"][self.member], display["fillCount"]),
+                         (Decimal("949"), "0.5", 2))
+        self.assertNotIn("memberContexts", display)
+        self.assertEqual(self.reader.calls[read_count:], [("binance", "/api/v3/time"), ("binance", "/api/v3/account")])
 
     def test_wire_identity_and_unpriced_fee_cannot_establish_sale_proceeds(self):
         self.runtime.shared_cash_projection(self.observation)
@@ -174,6 +180,19 @@ class NativeSharedCashEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED"):
             self.terminal(row, leg)
         self.assertEqual(1, self.runtime.store.project(self.scope, {})["fillCount"])
+        restarted = self.new_runtime()
+        identity = runtime_module.terminal_identity(self.scope, self.source, row)
+        receipt = restarted.terminal_cache.unpriced_shared_cash(identity)
+        self.assertEqual((receipt["status"], receipt["trades"][0]["commissionAsset"],
+                          receipt["trades"][0]["commission"], receipt["orderAuthorityGranted"]),
+                         ("UNVERIFIED", "BNB", "1", False))
+        self.assertIsNone(restarted.terminal_cache.get(identity))
+        counts = len(self.reader.calls)
+        self.reader.history.pop(11)
+        with self.assertRaisesRegex(ValueError, "OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED"):
+            self.terminal(row, leg, restarted)
+        self.assertEqual(len(self.reader.calls), counts)
+        self.assertEqual(restarted.store.project(self.scope, {})["fillCount"], 1)
 
     def test_canceled_order_can_have_new_client_id_with_exact_original_ack(self):
         self.runtime.shared_cash_projection(self.observation)
@@ -205,7 +224,7 @@ class NativeSharedCashEvidenceTests(unittest.TestCase):
         row["broker_request"]["quantity"] = 0.9
         self.reader.orders[11]["status"] = "FILLED"
         proof = self.terminal(row, leg)
-        self.assertEqual(("1.2", "121"), (proof["filledQuantity"], proof["quoteDebit"]))
+        self.assertEqual(("1.2", "121", "120"), (proof["filledQuantity"], proof["quoteDebit"], proof["orderedQuote"]))
         self.reader.cash, self.reader.base = "779", "2.2"
         self.reader.account_update += 1
         fresh = self.runtime.shared_cash_projection(self.observation)
@@ -229,6 +248,7 @@ class NativeSharedCashEvidenceTests(unittest.TestCase):
         self.assertEqual(calls, len(self.reader.calls))
         self.assertEqual(proof["baseFeeQuantity"], cached["baseFeeQuantity"])
         self.assertEqual(proof["lastTradeMilliseconds"], cached["lastTradeMilliseconds"])
+        self.assertEqual("120", cached["orderedQuote"])
 
     def test_display_marks_use_public_trades_and_reject_temporal_or_payload_gaps(self):
         captured = datetime(2026, 12, 7, tzinfo=timezone.utc)

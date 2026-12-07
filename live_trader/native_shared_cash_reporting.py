@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+import re
 from threading import Lock, Thread
 
 from .native_shared_cash_rebalance import _time
@@ -10,6 +11,7 @@ from .native_spot_quantity import decimal_value
 
 
 _MAX_MARK_AGE = timedelta(seconds=15)
+_RETRY_DELAY = timedelta(seconds=5)
 _DENOMINATOR = "DEPLOYMENT_NAV"
 
 
@@ -89,14 +91,17 @@ def _settled_owned(plan, legs, projection, now):
     return positions, cash, as_of
 
 
-def _current_weights(plan, settled, read_marks, now):
-    positions, cash, after = settled
+def _current_weights(plan, settled, read_marks, now, *, checkpoint_at=None):
+    positions, cash, account_at = settled
+    after = checkpoint_at or account_at
+    if after > account_at:
+        return None
     contracts = plan.observation.contracts
     held = {member: contracts[member]["symbol"] for member, quantity in positions.items() if quantity}
     marks = read_marks(tuple(held.values()), after=after) if held else {}
     completed = now()
     if (not isinstance(marks, Mapping) or marks.keys() != set(held.values())
-            or not timedelta(0) <= completed - after <= _MAX_MARK_AGE):
+            or not timedelta(0) <= completed - account_at <= _MAX_MARK_AGE):
         return None
     timestamps = []
     with localcontext() as precision:
@@ -105,7 +110,7 @@ def _current_weights(plan, settled, read_marks, now):
         for member, symbol in held.items():
             mark = marks[symbol]
             stamped = _time(mark["asOf"])
-            if not after < stamped <= completed:
+            if not after < stamped <= completed or completed - stamped > _MAX_MARK_AGE:
                 return None
             timestamps.append(stamped)
             notionals[member] = positions[member] * decimal_value(mark["price"], "fresh spot mark", positive=True)
@@ -113,7 +118,7 @@ def _current_weights(plan, settled, read_marks, now):
     if equity <= 0:
         return None
     return {
-        "asOf": (min(timestamps) if timestamps else after).isoformat(),
+        "asOf": (min(timestamps) if timestamps else account_at).isoformat(),
         "weights": {member: _percentage(value, equity) for member, value in notionals.items()},
     }
 
@@ -142,8 +147,15 @@ def _sections(row, plan, legs, actual):
                 quantity = decimal_value(proof["filledQuantity"], "reported fill")
                 report.update(decisionOrderStatus=proof["status"], decisionOrderAsOf=proof["observedAt"],
                               decisionFilledQuantity=_plain(quantity))
-                if leg["side"] == "SELL" and proof.get("clientOrderId") == leg["intentKey"]:
-                    report["decisionOrderedQuantity"] = _plain(decimal_value(leg["quantity"], "exact submitted base quantity"))
+                unit = contract.get("baseCurrency")
+                if isinstance(unit, str) and re.fullmatch(r"[A-Z0-9]{1,16}", unit):
+                    report["decisionQuantityUnit"] = unit
+                if proof.get("clientOrderId") == leg["intentKey"]:
+                    if leg["side"] == "SELL":
+                        report["decisionOrderedQuantity"] = _plain(decimal_value(leg["quantity"], "exact submitted base quantity"))
+                    elif "orderedQuote" in proof and contract.get("quoteCurrency") == "USDT":
+                        amount = _plain(decimal_value(proof["orderedQuote"], "exact submitted quote amount", positive=True))
+                        report.update(decisionOrderedQuoteAmount=amount, decisionQuoteCurrency="USDT")
                 if quantity and actual and _time(actual["asOf"]) > _time(proof["observedAt"]):
                     report["postOrderActual"] = _weight(actual["weights"][member], actual["asOf"])
         rows.append(report)
@@ -169,15 +181,21 @@ def _sections(row, plan, legs, actual):
 
 
 class SharedCashDecisionReporter:
-    def __init__(self, scope, read_marks, publish, *, clock=None):
+    def __init__(self, scope, read_marks, publish, *, read_projection=None, clock=None):
         self._scope = scope
         self._read_marks = read_marks
         self._publish = publish
+        self._read_projection = read_projection
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._lock = Lock()
         self._pending = None
         self._worker = None
         self._last_published = None
+        self._retry = None
+
+    def retry_due(self):
+        with self._lock:
+            return self._worker is None and self._retry is not None and self._clock() >= self._retry[1]
 
     def offer(self, journal, deployment_id, projection=None):
         # Quote and display I/O must not consume the next dispatch deadline.
@@ -205,20 +223,37 @@ class SharedCashDecisionReporter:
     def refresh(self, journal, deployment_id, projection=None):
         found = journal.display_round(deployment_id)
         if found is None:
+            self._retry = None
             return
-        row, plan, legs = found
+        row, plan, legs, settled_checkpoint = found
         version = (row["round_id"], row["revision"])
-        if projection is None and version == self._last_published:
+        actual = journal.read_display_observation(row)
+        can_retry = (actual is None and self._read_projection is not None and settled_checkpoint is not None
+                     and not any(item["state"] == "CLAIMED" for item in legs)
+                     and any(item["state"] == "TERMINAL" and item["proof"].get("lastTradeMilliseconds")
+                             and decimal_value(item["proof"]["filledQuantity"], "order fill") > 0 for item in legs))
+        if not can_retry:
+            self._retry = None
+        if not (projection or can_retry) and self._last_published == (version, actual is not None):
             return
         scope = self._scope()
         if (scope.get("deploymentId"), scope.get("accountFingerprint"), scope.get("scopeHash"), scope.get("quoteCurrency")) != (
                 deployment_id, plan.account, plan.capital_scope, "USDT"):
+            self._retry = None
             return
-        actual = journal.read_display_observation(row)
-        if actual is None and projection:
+        due = can_retry and (self._retry is None or self._retry[0] != version or self._clock() >= self._retry[1])
+        if actual is None and (projection or due):
+            self._retry = (version, self._clock() + _RETRY_DELAY) if can_retry else None
             try:
+                checkpoint_at = None
+                if not projection:
+                    projection = self._read_projection(plan.observation)
+                    if settled_checkpoint.get("asOf"):
+                        checkpoint_at = _time(settled_checkpoint["asOf"])
                 settled = _settled_owned(plan, legs, projection, self._clock())
-                captured = _current_weights(plan, settled, self._read_marks, self._clock) if settled else None
+                captured = _current_weights(
+                    plan, settled, self._read_marks, self._clock, checkpoint_at=checkpoint_at,
+                ) if settled else None
                 if captured and self._scope() == scope:
                     if journal.save_display_observation(row, captured):
                         actual = captured
@@ -226,7 +261,12 @@ class SharedCashDecisionReporter:
                         actual = journal.read_display_observation(row)
             except (ArithmeticError, KeyError, OSError, RuntimeError, TypeError, ValueError):
                 pass  # Continue publishing the durable order status without an unproven weight.
+        published = (version, actual is not None)
+        if published == self._last_published:
+            return
         latest = journal.display_round(deployment_id)
         if latest is not None and (latest[0]["round_id"], latest[0]["revision"]) == version:
             if self._publish(scope, _sections(row, plan, legs, actual), round_revision=version[1]):
-                self._last_published = version
+                self._last_published = published
+                if actual is not None:
+                    self._retry = None

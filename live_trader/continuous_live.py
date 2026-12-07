@@ -3225,7 +3225,9 @@ class LiveContinuousController:
             )
 
         read_marks = getattr(native, "shared_cash_display_marks", None)
-        reporter = SharedCashDecisionReporter(native.scope, read_marks, publish) if callable(read_marks) else None
+        reporter = SharedCashDecisionReporter(
+            native.scope, read_marks, publish, read_projection=native.shared_cash_display_projection,
+        ) if callable(read_marks) else None
         driver = SharedCashRuntimeDriver(
             self.runtime_data_root / "native_shared_cash_rebalances.sqlite3", self.deployment_id,
             project=native.shared_cash_projection, lookup=lookup, prepare=prepare, submit=submit, live=live, reporter=reporter,

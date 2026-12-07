@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
 from threading import Barrier, Lock
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -285,6 +286,8 @@ class DurableSharedCashDispatchTests(unittest.TestCase):
         invalid_projection = self.fake.project(self.observation, {})
         terminal = report(projection=invalid_projection)
         self.assertEqual((terminal["decisionOrderStatus"], terminal["decisionFilledQuantity"]), ("CANCELED", "0.5"))
+        self.assertEqual((terminal["action"], terminal["decisionQuantityUnit"]), ("SELL", "BTC"))
+        self.assertEqual(Decimal(terminal["decisionOrderedQuantity"]), Decimal(sale["quantity"]))
         self.assertNotIn("postOrderActual", terminal)
 
         self.fake.cash = "100"
@@ -312,6 +315,126 @@ class DurableSharedCashDispatchTests(unittest.TestCase):
         self.assertEqual(self.advance(journal=restarted), "WAITING_ORDER_TERMINAL")
         self.assertNotIn("postOrderActual", report(restarted))
         self.assertEqual(len(marks_read), 1)
+
+    def test_completed_valuation_retries_after_restart_without_resending(self):
+        self.observation = replace(self.observation, desired={"a": True, "b": False})
+        self.fake.positions = ("5", "0")
+        epoch = runtime.dispatch_authority_epoch()
+        scope = {"deploymentId": self.observation.deployment_id, "scopeHash": "2" * 64,
+                 "accountFingerprint": "1" * 64, "quoteCurrency": "USDT"}
+        published, price_reads, balance_reads = [], [], []
+        scans = {"price": None}
+
+        class CapturedReporter(reporting.SharedCashDecisionReporter):
+            # Run the same production refresh synchronously for a deterministic
+            # driver/restart test. No fake clock can race a wall-time thread.
+            def offer(self, journal, deployment_id, projection=None):
+                self.refresh(journal, deployment_id, projection)
+
+        def marks(symbols, *, after):
+            price_reads.append((symbols, after))
+            if scans["price"] is None:
+                raise OSError("fixture mark endpoint unavailable")
+            return {"BTCUSDT": {"price": scans["price"],
+                                "asOf": (self.fake.now - timedelta(milliseconds=50)).isoformat()}}
+
+        def publish(_scope, sections, *, round_revision):
+            published.append(sections["allocation"]["rows"][0])
+            return True
+
+        def project(observation, sales):
+            return {**self.fake.project(observation, sales), "accountUpdateMilliseconds": int(NOW.timestamp() * 1000) + 2000}
+
+        def display_only(observation):
+            balance_reads.append(observation.opening)
+            self.fake.as_of = self.fake.now - timedelta(milliseconds=10)
+            return project(observation, {})
+
+        def driver():
+            reporter = CapturedReporter(lambda: scope, marks, publish,
+                                        read_projection=display_only, clock=lambda: self.fake.now)
+            return runtime.SharedCashRuntimeDriver(
+                self.path, self.observation.deployment_id, project=project, lookup=self.fake.lookup,
+                prepare=lambda _observation, leg, _projection: leg, submit=lambda leg, _epoch: self.fake.submit(leg),
+                live=lambda: True, reporter=reporter,
+            )
+
+        clock = SimpleNamespace(now=lambda _tz: self.fake.now, fromisoformat=datetime.fromisoformat)
+        with patch.object(runtime, "datetime", clock):
+            initial = driver()
+            initial.offer(self.observation, epoch)
+            self.assertEqual(initial.advance_once()["status"], "WAITING_SALE_TERMINAL")
+            sale, = self.fake.sent
+            self.fake.prove(sale, "CANCELED", "0.5", "100", seconds=2, clientOrderId=sale["intentKey"],
+                            brokerOrderId="42", settledThroughMilliseconds=int(NOW.timestamp() * 1000) + 2000,
+                            lastTradeMilliseconds=int(NOW.timestamp() * 1000) + 1000)
+            self.fake.positions, self.fake.cash = ("4.5", "0"), "100"
+            self.fake.now = NOW + timedelta(seconds=4)
+            self.fake.as_of = NOW + timedelta(seconds=3)
+            self.assertEqual(initial.advance_once()["status"], "COMPLETE")
+            self.assertEqual((published[-1]["decisionFilledQuantity"], len(price_reads)), ("0.5", 1))
+            self.assertNotIn("postOrderActual", published[-1])
+            for seconds in (5, 6, 8):
+                self.fake.now = NOW + timedelta(seconds=seconds)
+                initial.advance_once()
+            self.assertEqual(len(price_reads), 1)
+            self.fake.now = NOW + timedelta(seconds=10)
+            initial.advance_once()
+            self.assertEqual((len(price_reads), len(balance_reads)), (2, 1))
+            self.assertNotIn("postOrderActual", published[-1])
+
+            # No market observation or dispatch authority is restored. The
+            # read-only observer uses the exact durable settlement checkpoint.
+            self.fake.now = NOW + timedelta(seconds=21)
+            scans["price"] = "220"
+            restarted = driver()
+            self.assertEqual(restarted.advance_once()["status"], "COMPLETE")
+            self.assertEqual(published[-1]["postOrderActual"]["weight"], "90.825688")
+            self.assertGreater(datetime.fromisoformat(published[-1]["postOrderActual"]["asOf"]),
+                               NOW + timedelta(seconds=20))
+            self.assertEqual((len(price_reads), len(balance_reads), len(self.fake.sent)), (3, 2, 1))
+            self.assertEqual(price_reads[-1][1], NOW + timedelta(seconds=3))
+
+            self.fake.now += timedelta(seconds=6)
+            restarted.advance_once()
+            driver().advance_once()
+            self.assertEqual((len(price_reads), len(balance_reads), len(self.fake.sent)), (3, 2, 1))
+
+    def test_inflight_valuation_cannot_backfill_after_the_next_rebalance_starts(self):
+        self.observation = replace(self.observation, desired={"a": True, "b": False})
+        self.fake.positions = ("5", "0")
+        self.assertEqual(self.advance(self.observation), "WAITING_SALE_TERMINAL")
+        sale, = self.fake.sent
+        self.fake.prove(sale, "CANCELED", "0.5", "100", seconds=2, clientOrderId=sale["intentKey"],
+                        brokerOrderId="42", settledThroughMilliseconds=int(NOW.timestamp() * 1000) + 2000,
+                        lastTradeMilliseconds=int(NOW.timestamp() * 1000) + 1000)
+        self.fake.positions, self.fake.cash = ("4.5", "0"), "100"
+        self.fake.now, self.fake.as_of = NOW + timedelta(seconds=4), NOW + timedelta(seconds=3)
+        self.assertEqual(self.advance(), "COMPLETE")
+        old = self.journal.display_round(self.observation.deployment_id)[0]
+        scope = {"deploymentId": self.observation.deployment_id, "scopeHash": "2" * 64,
+                 "accountFingerprint": "1" * 64, "quoteCurrency": "USDT"}
+        messages = []
+
+        def mark_during_next_round(symbols, *, after):
+            self.assertEqual(symbols, ("BTCUSDT",))
+            boundary = NOW + timedelta(seconds=5)
+            self.fake.now = boundary + timedelta(seconds=1)
+            self.fake.as_of = boundary + timedelta(milliseconds=300)
+            self.assertEqual(self.advance(observed(boundary=boundary)), "WAITING_SALE_TERMINAL")
+            return {"BTCUSDT": {"price": "220", "asOf": (after + timedelta(milliseconds=1)).isoformat()}}
+
+        projection = {**self.fake.project(self.observation, {}),
+                      "accountUpdateMilliseconds": int(NOW.timestamp() * 1000) + 1000}
+        reporter = reporting.SharedCashDecisionReporter(
+            lambda: scope, mark_during_next_round, lambda _scope, sections, **_: messages.append(sections) or True,
+            clock=lambda: self.fake.now,
+        )
+        reporter.refresh(self.journal, self.observation.deployment_id, projection)
+        self.assertIsNone(self.journal.read_display_observation(old))
+        self.assertEqual(messages, [])
+        self.assertEqual(len(self.fake.sent), 2)
+        self.assertNotEqual(self.fake.sent[-1]["roundId"], sale["roundId"])
 
     def test_zero_fill_sales_do_not_authorize_new_purchase_from_existing_cash(self):
         self.fake.cash = "50"
@@ -428,7 +551,8 @@ class DurableSharedCashDispatchTests(unittest.TestCase):
         fee = Decimal("0.01")
         trade_time = int((NOW + timedelta(seconds=2)).timestamp() * 1000)
         self.fake.prove(buy, "FILLED", str(quantity), seconds=3, clientOrderId=buy["intentKey"], brokerOrderId="42",
-                        settledThroughMilliseconds=trade_time + 100, lastTradeMilliseconds=trade_time, baseFeeQuantity=str(fee))
+                        settledThroughMilliseconds=trade_time + 100, lastTradeMilliseconds=trade_time,
+                        baseFeeQuantity=str(fee), orderedQuote=buy["notional"])
         self.fake.as_of = NOW + timedelta(seconds=4)
         self.fake.now = NOW + timedelta(seconds=5)
         cash = Decimal(1000) - Decimal(buy["totalSpend"])
@@ -456,6 +580,9 @@ class DurableSharedCashDispatchTests(unittest.TestCase):
         row = reports[-1]["allocation"]["rows"][0]
         self.assertEqual(row["decisionOrderStatus"], "FILLED")
         self.assertNotIn("decisionOrderedQuantity", row)
+        self.assertEqual((row["action"], row["decisionQuantityUnit"], row["decisionQuoteCurrency"]), ("BUY", "BTC", "USDT"))
+        self.assertEqual(Decimal(row["decisionFilledQuantity"]), quantity)
+        self.assertEqual(Decimal(row["decisionOrderedQuoteAmount"]), Decimal(buy["notional"]))
         notional = (1 + quantity - fee) * 300
         self.assertEqual(Decimal(row["postOrderActual"]["weight"]), round(notional / (notional + cash) * 100, 6))
 

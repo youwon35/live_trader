@@ -204,6 +204,15 @@ class NativeSpotRuntime:
         broker_order = identity["brokerOrderId"]
         if not broker_order.isascii() or not broker_order.isdigit():
             raise ValueError("OWNED_BROKER_ORDER_ID_INVALID")
+        shared = _shared_dispatch(row)
+        request = row.get("broker_request") or {}
+        request_hash = stable_sha256(request) if shared else ""
+        if shared:
+            unsupported = self.terminal_cache.unpriced_shared_cash(identity)
+            if unsupported is not None:
+                if unsupported["requestHash"] != request_hash:
+                    raise ValueError("OWNED_SHARED_CASH_TERMINAL_REQUEST_CHANGED")
+                raise ValueError("OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED")
         params = {"symbol": spec.symbol, "orderId": int(broker_order)}
         order = self._binance_read("/api/v3/order", params)
         side = row["side"]
@@ -217,10 +226,10 @@ class NativeSpotRuntime:
             raise ValueError("OWNED_TRADES_PAGINATION_UNPROVEN")
         contract = sizing_from_artifact(spec.artifact)["quantityContract"]
         metadata = row["metadata"]
-        shared = _shared_dispatch(row)
         venue_time = order.get("updateTime")
         executed = decimal_value(order.get("executedQty"), "actual executed quantity")
         fills = []
+        unsupported_fee = False
         with localcontext() as precision:
             precision.prec = 2048
             total = gross = quote_fees = Decimal(0)
@@ -250,7 +259,9 @@ class NativeSpotRuntime:
                     if currency == scope["quoteCurrency"]:
                         quote_fees += paid
                     elif paid and (currency != "BASE" or side == "SELL"):
-                        raise ValueError("OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED")
+                        if not isinstance(asset, str) or re.fullmatch(r"[A-Z0-9]{1,16}", asset) is None:
+                            raise ValueError("OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED")
+                        unsupported_fee = True
                     elif not paid:
                         currency = scope["quoteCurrency"]
                 total += quantity
@@ -260,12 +271,8 @@ class NativeSpotRuntime:
                 ))
             if total != executed:
                 raise ValueError("OWNED_TRADES_TOTAL_DIFFERS_FROM_ORDER")
-            proof = terminal_proof(
-                identity, fills, broker_response=order,
-                executed_quantity=order["executedQty"], all_trades=trades,
-            )
+            shared_facts = None
             if shared:
-                request = row.get("broker_request") or {}
                 client = request.get("identifier")
                 local_quantity = decimal_value(
                     request.get("quantity"), "requested quantity", positive=True,
@@ -296,13 +303,25 @@ class NativeSpotRuntime:
                             or decimal_value(order.get("origQuoteOrderQty"), "buy ordered quote") != cap
                             or gross > cap):
                         raise ValueError("OWNED_SHARED_CASH_BUY_QUOTE_CAP_UNPROVEN")
-                proof["sharedCashTerminal"] = {
+                if unsupported_fee:
+                    if len({trade["id"] for trade in trades}) != len(trades):
+                        raise ValueError("TERMINAL_CACHE_DUPLICATE_OR_MISSING_EVENT")
+                    self.terminal_cache.record_unpriced_shared_cash(
+                        identity, request_hash=request_hash, order=order, trades=trades,
+                    )
+                    raise ValueError("OWNED_SHARED_CASH_FEE_CURRENCY_UNPRICED")
+                shared_facts = {
                     "clientOrderId": client, "settledThroughMilliseconds": venue_time,
                     "lastTradeMilliseconds": max((trade["time"] for trade in trades), default=0),
-                    "requestHash": stable_sha256(request),
+                    "requestHash": request_hash,
                     "quoteDebit": str(gross + quote_fees) if side == "BUY" else "0",
                     "netProceeds": str(gross - quote_fees) if side == "SELL" else "0",
                 }
+        proof = terminal_proof(
+            identity, fills, broker_response=order, executed_quantity=order["executedQty"], all_trades=trades,
+        )
+        if shared_facts is not None:
+            proof["sharedCashTerminal"] = shared_facts
         return fills, proof
 
     def _dispatch_rows(self):
@@ -485,6 +504,8 @@ class NativeSpotRuntime:
             precision.prec = 2048
             base_fees = sum((decimal_value(fill["fee"], "authenticated base fee")
                              for fill in fills if fill["feeCurrency"] == "BASE"), Decimal(0))
+        # The verified request hash binds the quote amount compared with origQuoteOrderQty.
+        ordered_quote = request.get("shared_cash_quote_amount") if leg["side"] == "BUY" else None
         return {
             **correlation,
             "brokerOrderId": identity["brokerOrderId"], "clientOrderId": facts["clientOrderId"],
@@ -492,6 +513,7 @@ class NativeSpotRuntime:
             "lastTradeMilliseconds": facts.get("lastTradeMilliseconds"), "baseFeeQuantity": format(base_fees, "f"),
             "reconciled": True, "status": proof["terminalStatus"], "filledQuantity": proof["executedQuantity"],
             "netProceeds": facts["netProceeds"], "quoteDebit": facts["quoteDebit"],
+            **({"orderedQuote": ordered_quote} if ordered_quote is not None else {}),
         }
 
     def shared_cash_projection(self, observation, terminal_sales=None, *, now=None):
@@ -531,29 +553,13 @@ class NativeSpotRuntime:
 
             refresh_conversion_observation(self.reader, native_currency="USDT", broker_id="binance")
 
-        # Exchange account snapshots can lag order/trade history. Both the free
-        # amount and the account's position in the exchange timeline must agree.
-        account = self._binance_read("/api/v3/account", {"omitZeroBalances": "false"})
-        completed = now or datetime.now(timezone.utc)
-        update = account.get("updateTime")
-        if (account.get("canTrade") is not True or not isinstance(account.get("balances"), list)
-                or type(update) is not int or not 0 <= update <= int(completed.timestamp() * 1000) + 15_000):
-            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ACCOUNT_UNPROVEN")
+        account, balances, completed = self._shared_cash_signed_balances(scope, base_assets.values(), started, now)
+        update = account["updateTime"]
         if last_fill is not None and update < int(round(last_fill.timestamp() * 1000)):
             raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ACCOUNT_STALE")
-        balances = {}
-        relevant = set(base_assets.values()) | {scope["quoteCurrency"]}
-        for balance in account["balances"]:
-            asset = balance.get("asset")
-            if asset in relevant:
-                if asset in balances:
-                    raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ASSET_AMBIGUOUS")
-                balances[asset] = decimal_value(balance.get("free"), "exchange free balance")
         free_cash = balances.get(scope["quoteCurrency"])
         if free_cash is None or free_cash < owned_cash:
             raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_NOT_AVAILABLE")
-        if not 0 <= (completed - started).total_seconds() <= 15 or self.scope() != scope:
-            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_OBSERVATION_STALE")
         common = {
             **projection, "deploymentId": self.deployment_id, "portfolioHash": observation.portfolio_hash,
             "quoteCurrency": scope["quoteCurrency"], "accountFingerprint": scope["accountFingerprint"],
@@ -592,6 +598,46 @@ class NativeSpotRuntime:
             **common, "asOf": completed.isoformat(), "availableCash": str(owned_cash),
             "accountUpdateMilliseconds": update, "memberContexts": contexts,
         }
+
+    def _shared_cash_signed_balances(self, scope, base_assets, started, now):
+        account = self._binance_read("/api/v3/account", {"omitZeroBalances": "false"})
+        completed = now or datetime.now(timezone.utc)
+        update = account.get("updateTime")
+        if (account.get("canTrade") is not True or not isinstance(account.get("balances"), list)
+                or type(update) is not int or not 0 <= update <= int(completed.timestamp() * 1000) + 15_000):
+            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ACCOUNT_UNPROVEN")
+        balances = {}
+        relevant = set(base_assets) | {scope["quoteCurrency"]}
+        for balance in account["balances"]:
+            asset = balance.get("asset")
+            if asset in relevant:
+                if asset in balances:
+                    raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ASSET_AMBIGUOUS")
+                balances[asset] = decimal_value(balance.get("free"), "exchange free balance")
+        if not 0 <= (completed - started).total_seconds() <= 15 or self.scope() != scope:
+            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_OBSERVATION_STALE")
+        return account, balances, completed
+
+    def shared_cash_display_projection(self, observation, *, now=None):
+        """Refresh a display checkpoint from the settled local ledger and a signed balance GET."""
+        started = now or datetime.now(timezone.utc)
+        scope, specs = self._shared_scope(observation)
+        base_assets = {key: sizing_from_artifact(spec.artifact)["quantityContract"]["baseCurrency"]
+                       for key, spec in specs.items()}
+        owned = self.store.project(scope, {})
+        account, balances, completed = self._shared_cash_signed_balances(scope, base_assets.values(), started, now)
+        quote = scope["quoteCurrency"]
+        cash = decimal_value(owned["ownedCash"], "settled owned cash")
+        if (quote not in balances or balances[quote] < cash
+                or any(balances.get(asset, Decimal(0)) < decimal_value(owned["ownedPositions"][key], "owned position")
+                       for key, asset in base_assets.items())
+                or self.store.project(scope, {}) != owned):
+            raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_NOT_AVAILABLE")
+        return {**owned, "deploymentId": self.deployment_id, "portfolioHash": observation.portfolio_hash,
+                "quoteCurrency": quote, "accountFingerprint": scope["accountFingerprint"],
+                "accountKnown": True, "accountFresh": True, "reconciliationRequired": False,
+                "asOf": completed.isoformat(), "availableCash": str(cash),
+                "accountUpdateMilliseconds": account["updateTime"]}
 
     def context(self,spec,side,price,specs,boundary):
         try:
