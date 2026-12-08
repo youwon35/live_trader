@@ -364,9 +364,9 @@ const PANEL_SIZE_STORAGE_KEY = "live-trader.panelSizes.v1";
 const PANEL_POSITION_STORAGE_KEY = "live-trader.panelPositions.v1";
 const LAYOUT_MODE_STORAGE_KEY = "live-trader.layoutMode.v1";
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "live-trader.sidebarCollapsed.v1";
-const APPEARANCE_STORAGE_KEY = "live-trader.appearance.v1";
+// The previous key also cached startup's dark default. Saved desktop settings still restore separately.
+const APPEARANCE_STORAGE_KEY = "live-trader.appearance.v2";
 const NOTIFICATION_ACK_STORAGE_KEY = "live-trader.notifications.ack.v1";
-const LEGACY_THEME_STORAGE_KEY = "live-trader.ui-theme.v1";
 const STRATEGY_SAVED_SEARCHES_KEY = "live-trader.strategySavedSearches.v1";
 const LAYOUT_RESET_EVENT = "live-trader-layout-reset";
 const LAYOUT_RESTORE_EVENT = "live-trader-layout-restore";
@@ -823,11 +823,7 @@ function settingsBooleanValue(value, fallback = false) {
 
 function readAppearance() {
   try {
-    const raw = window.localStorage.getItem(APPEARANCE_STORAGE_KEY);
-    const storedAppearance = raw
-      ? JSON.parse(raw)
-      : { theme: window.localStorage.getItem(LEGACY_THEME_STORAGE_KEY) };
-    return normalizeAppearance(storedAppearance);
+    return normalizeAppearance(JSON.parse(window.localStorage.getItem(APPEARANCE_STORAGE_KEY) || "{}"));
   } catch {
     return normalizeAppearance();
   }
