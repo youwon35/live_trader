@@ -290,7 +290,7 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
   const setupTone = preparing ? "" : tossIssueTone(state) || (state === "RUNNING" && snapshot?.running === true ? "good" : "");
   return <section className="panel toss-cash-panel live-grid-full" aria-label="토스 현금 운용">
     <div className="toss-cash-heading"><div><span className="eyebrow">TOSS · 한국주식 / 미국주식</span><h2>토스 현금 운용</h2></div><strong className={setupTone ? `toss-cash-${setupTone}` : "muted"}>{preparing ? labels.PREPARING : labels[state] || state}</strong></div>
-    <p className="muted">선택한 주식 전략을 토스 계좌에서 실행합니다. 완성봉 판단 후 새 호가의 지정가로 주문하며, 기존 보유 주식은 매도하지 않습니다.</p>
+    <p className="muted">완성봉 판단 후 새 호가로 지정가 주문을 냅니다. 기존 보유 주식은 매도하지 않습니다.</p>
     {preparing ? <p role="status">선택한 범위의 자료와 계좌를 확인하고 있습니다.</p> : <TossOperationReason state={state} reason={snapshot?.reason && snapshot.reason !== error ? snapshot.reason : undefined} />}
     {!preparing && (active || unresolved.length > 0 || snapshot?.ledger) && <div className="toss-cash-stats">
       <span>봉 평가 <b>{snapshot?.evaluations || 0}</b></span><span>주문 접수 <b>{snapshot?.ordersSubmitted || 0}</b></span>

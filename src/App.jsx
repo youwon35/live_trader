@@ -3101,7 +3101,7 @@ function LiveWorkProgress({ snapshot, preparationViews, doctorProgress }) {
 
   return <section className="panel live-work-progress" aria-label="시간이 걸리는 작업">
     <PanelHeader title="현재 작업" />
-    {!connected && <p role="status">서버 연결을 확인하지 못했습니다. 거래와 서버 작업의 현재 상태는 미확인입니다.</p>}
+    {!connected && <p role="status">서버 연결 미확인 · 현재 거래와 작업 상태를 확인할 수 없습니다.</p>}
     {(connected || doctorProgress || preparations.length > 0) && <div className="live-progress-table-wrap">
       <table className="live-progress-table" aria-label="시간이 걸리는 작업">
         <thead><tr><th scope="col">작업</th><th scope="col">상태</th><th scope="col">진행 상황</th></tr></thead>
@@ -5371,7 +5371,7 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
       {settingsReady && confirmationRequired && (
         <div {...semanticSurfaceProps("warning", "live-assistant-provisional-note")} role="note">
           <strong>공식 기본표 참고 임시값 · 본인 적용 수수료 확인 필요</strong>
-          <p>본인 계좌의 요율을 확인한 뒤 ‘KIS 시험 비용 상세’에 입력하세요. 임시값을 저장해도 요율 확인은 완료되지 않습니다.</p>
+          <p>‘KIS 시험 비용 상세’에 실제 요율과 확인 근거를 입력하세요.</p>
         </div>
       )}
       {settingsReady && diagnostic && (
@@ -5486,6 +5486,7 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
 
 function TelegramConnectionPanel() {
   const [connection, setConnection] = useState({ status: "checking" });
+  const [expanded, setExpanded] = useState(true);
   const requestPending = useRef(false);
   const checking = connection.status === "checking";
 
@@ -5539,7 +5540,9 @@ function TelegramConnectionPanel() {
     <TelegramSettingsPanel
       id="live-telegram-settings"
       collapsible
-      summary={[statusLabel, notificationLabel].filter(Boolean).join(" · ")}
+      open={expanded}
+      onOpenChange={setExpanded}
+      summary={expanded ? undefined : [statusLabel, notificationLabel].filter(Boolean).join(" · ")}
       icon={<Bell size={18} aria-hidden="true" />}
       status={(
         <>
