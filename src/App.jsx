@@ -6704,7 +6704,7 @@ function SavedStrategySearchManager({ presets, busy, onDelete }) {
     header.current.indeterminate = activeIds.length > 0 && !allChecked;
   }, [activeIds.length, allChecked]);
 
-  return <details className="saved-strategy-search-manager">
+  return <details className="ts-disclosure saved-strategy-search-manager">
     <summary>저장 검색 관리 · {presets.length}개</summary>
     <fieldset disabled={busy} aria-label="저장 검색 삭제 대상">
       <div className="saved-strategy-search-actions">
