@@ -211,3 +211,7 @@
 :root[data-program="live-trader"] .settings-page-layout .ts-appearance-settings__grid {
   padding: 0 !important;
 }
+
+:root[data-program="live-trader"] .ts-layout-edit-hud[hidden] {
+  display: none;
+}
