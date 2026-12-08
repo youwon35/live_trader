@@ -5371,7 +5371,7 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
       {settingsReady && confirmationRequired && (
         <div {...semanticSurfaceProps("warning", "live-assistant-provisional-note")} role="note">
           <strong>공식 기본표 참고 임시값 · 본인 적용 수수료 확인 필요</strong>
-          <p>‘KIS 시험 비용 상세’에 실제 요율과 확인 근거를 입력하세요.</p>
+          <p>‘KIS 시험 비용 상세’에 실제 요율과 확인 근거를 입력하세요. 임시값을 저장해도 요율 확인은 완료되지 않습니다.</p>
         </div>
       )}
       {settingsReady && diagnostic && (
