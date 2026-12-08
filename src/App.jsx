@@ -808,7 +808,7 @@ function applyLayoutMode(mode) {
 }
 
 function normalizeAppearance(appearance) {
-  return { theme: appearance?.theme === "light" ? "light" : "dark" };
+  return { theme: appearance?.theme === "dark" ? "dark" : "light" };
 }
 
 function settingsBooleanValue(value, fallback = false) {
