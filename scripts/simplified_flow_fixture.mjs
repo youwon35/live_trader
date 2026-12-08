@@ -6,6 +6,7 @@ import { probeRestoredUi, inspectRestoredTabs } from './font_restore_probe.mjs';
 const fontReview=process.env.FONT_RESTORE_REVIEW==='1';
 const settingsReview = process.env.LIVE_SETTINGS_REVIEW === '1';
 const orderLayoutReview = process.argv.includes('--order-layout');
+const savedSearchReview = process.argv.includes('--saved-search-cleanup');
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -192,7 +193,7 @@ try {
       { viewport: { width: 1280, height: 800 }, theme: 'light' },
       { viewport: { width: 1920, height: 1080 }, theme: settingsReview ? 'dark' : 'light' },
     ];
-  if (orderLayoutReview) {
+  if (orderLayoutReview || savedSearchReview) {
     configurations.splice(0, configurations.length, ...[[1600, 1], [1280, 1.25], [1180, 1.5]].map(([width, deviceScaleFactor]) => ({ viewport: { width, height: 850 }, theme: 'dark', deviceScaleFactor })));
   } else if (settingsReview && process.env.LIVE_SETTINGS_NARROW === '1') {
     configurations.splice(0, configurations.length, { viewport: { width: 1180, height: 760 }, theme: 'dark' });
@@ -208,6 +209,11 @@ try {
     let directRegistrations = 0;
     let tossCredentialSaves = 0;
     let tossSavedAccount = '1';
+    let presets = savedSearchReview ? Array.from({ length: 10 }, (_, index) => ({
+      id: `fixture-search-${index + 1}`, name: `시험 검색 ${index + 1}`, entity: 'strategy', sourceApp: 'fixture',
+      filters: { query: `query-${index + 1}` }, updatedAt: new Date(Date.UTC(2026, 11, 8, 0, index)).toISOString(),
+    })).concat({ id: 'fixture-portfolio', name: '포트폴리오 검색 보존', entity: 'portfolio' }) : [];
+    const deleteRequests = [];
     const tossSettings = () => ({
       groups: [{ id: 'kis', label: '주식/ETF' }, { id: 'toss', label: '토스증권' }],
       fields: [
@@ -259,7 +265,19 @@ try {
         body = { ok: true, name: '화면 검증용 애플', market: 'US', openOrderCount: 0, accounts: [] };
       }
       else if (url.pathname === '/api/functional-test') body = EMPTY_FUNCTIONAL_TEST_WORKSPACE;
-      else if (url.pathname === '/api/search-presets') body = { schemaVersion: 1, presets: [] };
+      else if (url.pathname === '/api/search-presets') {
+        body = { schemaVersion: 1, presets, updatedAt: savedSearchReview ? '2026-12-08T01:00:00Z' : '' };
+        if (savedSearchReview && request.method() === 'POST') {
+          const { removeIds } = request.postDataJSON();
+          assert.deepEqual(removeIds, ['fixture-search-2', 'fixture-search-4', 'fixture-search-6', 'fixture-search-8', 'fixture-search-10']);
+          deleteRequests.push(removeIds);
+          if (deleteRequests.length === 1) body = { ok: false, error: '모의 저장 실패 · 다시 시도하세요.' };
+          else {
+            presets = presets.filter(preset => !removeIds.includes(preset.id));
+            body = { ...body, presets, removedCount: 5, missingCount: 0 };
+          }
+        }
+      }
       else if (url.pathname === '/api/artifact-metadata') body = { items: {} };
       else if (url.pathname === '/api/env-settings') {
         if (request.method() === 'POST') {
@@ -325,6 +343,50 @@ try {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     });
     await page.goto(origin);
+    if (savedSearchReview) {
+      await page.locator('.nav-list').getByRole('button', { name: '운용 전략', exact: true }).click();
+      await page.getByRole('button', { name: /다른 전략 찾기/ }).click();
+      const manager = page.locator('.saved-strategy-search-manager');
+      await manager.locator('summary').click();
+      const boxes = manager.locator('li input[type=checkbox]');
+      assert.equal(await boxes.count(), 10);
+      assert.equal(await manager.getByText('포트폴리오 검색 보존', { exact: false }).count(), 0);
+      const apply = page.getByRole('combobox', { name: '저장된 전략 검색' });
+      const query = page.locator('.strategy-discovery-search input');
+      await apply.selectOption('fixture-search-1');
+      assert.equal(await query.inputValue(), 'query-1');
+      for (const index of [1, 3, 5, 7, 9]) await boxes.nth(index).check();
+      const header = manager.getByRole('checkbox', { name: '전체 선택' });
+      assert.equal(await header.evaluate(input => input.indeterminate), true);
+      const submit = manager.getByRole('button', { name: '선택 5개 삭제' });
+      let confirmations = 0;
+      page.on('dialog', async dialog => {
+        assert.match(dialog.message(), /5개/);
+        confirmations++;
+        if (confirmations === 1) await dialog.dismiss();
+        else await dialog.accept();
+      });
+      await submit.click();
+      assert.equal(deleteRequests.length, 0);
+      await submit.click();
+      await page.getByRole('alert').filter({ hasText: '모의 저장 실패' }).waitFor();
+      assert.equal(await boxes.count(), 10);
+      assert.equal(await manager.locator('li input:checked').count(), 5);
+      await submit.focus();
+      await page.screenshot({ path: resolve(output, `saved-search-retry-${viewport.width}.png`) });
+      await submit.click();
+      await page.getByRole('status').filter({ hasText: '5개 삭제 · 5개 남음' }).waitFor();
+      assert.equal(await boxes.count(), 5);
+      assert.deepEqual(await apply.locator('option').evaluateAll(options => options.map(option => option.value)),
+        ['', 'fixture-search-1', 'fixture-search-3', 'fixture-search-5', 'fixture-search-7', 'fixture-search-9']);
+      assert.equal(await query.inputValue(), 'query-1');
+      assert.ok(presets.some(preset => preset.id === 'fixture-portfolio'));
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+      assert.deepEqual(errors, []);
+      report.views.push({ viewport: viewport.width, deviceScaleFactor, label: '저장 검색 정리', confirmations, deleteRequests: deleteRequests.length, portfolioPreserved: true });
+      await context.close();
+      continue;
+    }
     if (orderLayoutReview) {
       await page.locator('.nav-list').getByRole('button', { name: '주문·체결', exact: true }).click();
       const investigation = page.getByRole('button', { name: '주문 조사 내역 · 마지막 대조' });
@@ -771,7 +833,7 @@ try {
     await context.close();
   }
   const tossCalls = report.apiRequests.filter(({ path }) => path.startsWith('/api/toss/') && !path.startsWith('/api/toss/operation/') );
-  if (!orderLayoutReview && process.env.CARD_ACCENT_ONLY !== '1') {
+  if (!orderLayoutReview && !savedSearchReview && process.env.CARD_ACCENT_ONLY !== '1') {
     assert.equal(tossCalls.length, configurations.length * 3);
     assert.ok(tossCalls.every(({ method, path }) => method === 'POST' && ['/api/toss/accounts', '/api/toss/prepare'].includes(path)));
   }
@@ -781,7 +843,7 @@ try {
 } finally {
   await browser.close();
   await new Promise((done) => server.close(done));
-  const fileName = orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
+  const fileName = savedSearchReview ? 'saved-search-report.json' : orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
   await writeFile(resolve(output, fileName), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
 }

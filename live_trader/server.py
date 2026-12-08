@@ -8,6 +8,7 @@ import mimetypes
 import os
 import socket
 import sqlite3
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +28,7 @@ from trading_runtime.http_mutation import MutationRequestError, read_mutation_ob
 from trading_runtime.order_coordination import CoordinationError, OrderCoordinator
 from trading_runtime.shared_fx import read_shared_fx
 from trading_runtime.telegram_notifications import save_shared_telegram_settings, verify_telegram_connection
+from trading_runtime.toss_coordination import TossCoordinationError, process_lock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -444,6 +446,20 @@ def read_strategy_search_presets() -> dict[str, object]:
     }
 
 
+def _store_strategy_search_preset_document(document: dict[str, object]) -> None:
+    directory = STRATEGY_SEARCH_PRESETS_FILE.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+            temp_path = Path(stream.name)
+            json.dump(document, stream, ensure_ascii=False, indent=2)
+        temp_path.replace(STRATEGY_SEARCH_PRESETS_FILE)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
 def write_strategy_search_presets(payload: dict[str, object]) -> dict[str, object]:
     presets = payload.get("presets")
     if not isinstance(presets, list):
@@ -453,11 +469,74 @@ def write_strategy_search_presets(payload: dict[str, object]) -> dict[str, objec
         "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "presets": [item for item in presets if isinstance(item, dict)][-STRATEGY_SEARCH_PRESET_LIMIT:],
     }
-    STRATEGY_SEARCH_PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = STRATEGY_SEARCH_PRESETS_FILE.with_suffix(".tmp")
-    temp_path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp_path.replace(STRATEGY_SEARCH_PRESETS_FILE)
+    with process_lock(STRATEGY_SEARCH_PRESETS_FILE.with_suffix(".lock"), timeout=3):
+        if payload.get("migrationOnly") and STRATEGY_SEARCH_PRESETS_FILE.exists():
+            return read_strategy_search_presets()
+        _store_strategy_search_preset_document(document)
     return {**document, "path": str(STRATEGY_SEARCH_PRESETS_FILE)}
+
+
+def _read_strategy_search_preset_document() -> dict[str, object]:
+    try:
+        document = json.loads(STRATEGY_SEARCH_PRESETS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"schemaVersion": STRATEGY_SEARCH_PRESET_SCHEMA, "presets": []}
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError("저장 검색 파일 형식을 확인할 수 없어 변경을 중단했습니다.") from exc
+    if not isinstance(document, dict) or not isinstance(document.get("presets"), list):
+        raise ValueError("저장 검색 파일 형식을 확인할 수 없어 변경을 중단했습니다.")
+    return document
+
+
+def _strategy_preset_entity(preset: dict[str, object]) -> str:
+    context = preset.get("context") if isinstance(preset.get("context"), dict) else {}
+    entity = preset.get("entity") or preset.get("tab") or context.get("entity") or "strategy"
+    return "portfolio" if str(entity).lower().startswith("portfolio") else "strategy"
+
+
+def upsert_strategy_search_preset(payload: dict[str, object]) -> dict[str, object]:
+    preset = payload.get("upsertPreset")
+    if not isinstance(preset, dict) or not isinstance(preset.get("id"), str) or not preset["id"].strip():
+        raise ValueError("저장할 검색 조건을 확인하세요.")
+    with process_lock(STRATEGY_SEARCH_PRESETS_FILE.with_suffix(".lock"), timeout=3):
+        document = _read_strategy_search_preset_document()
+        remaining = [item for item in document["presets"] if not isinstance(item, dict) or item.get("id") != preset["id"]]
+        document["presets"] = [*remaining, preset][-STRATEGY_SEARCH_PRESET_LIMIT:]
+        document["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        _store_strategy_search_preset_document(document)
+        return {**document, "path": str(STRATEGY_SEARCH_PRESETS_FILE)}
+
+
+def remove_strategy_search_presets(payload: dict[str, object]) -> dict[str, object]:
+    ids = payload.get("removeIds")
+    if not isinstance(ids, list) or not (0 < len(ids) <= STRATEGY_SEARCH_PRESET_LIMIT) or any(
+        not isinstance(item, str) or not item.strip() for item in ids
+    ):
+        raise ValueError("삭제할 저장 검색 ID를 확인하세요.")
+    wanted = set(ids)
+    with process_lock(STRATEGY_SEARCH_PRESETS_FILE.with_suffix(".lock"), timeout=3):
+        document = _read_strategy_search_preset_document()
+        removed = set()
+        remaining = []
+        for preset in document["presets"]:
+            if isinstance(preset, dict):
+                preset_id = preset.get("id")
+                if _strategy_preset_entity(preset) == "strategy" and isinstance(preset_id, str) and preset_id in wanted:
+                    removed.add(preset_id)
+                    continue
+            remaining.append(preset)
+        if removed:
+            document["presets"] = remaining
+            document["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            _store_strategy_search_preset_document(document)
+        return {
+            "schemaVersion": STRATEGY_SEARCH_PRESET_SCHEMA,
+            "updatedAt": str(document.get("updatedAt") or ""),
+            "presets": [item for item in remaining if isinstance(item, dict)][-STRATEGY_SEARCH_PRESET_LIMIT:],
+            "path": str(STRATEGY_SEARCH_PRESETS_FILE),
+            "removedCount": len(removed),
+            "missingCount": len(wanted - removed),
+        }
 
 
 class LiveTraderHandler(BaseHTTPRequestHandler):
@@ -1217,9 +1296,16 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/search-presets":
             try:
-                self.send_json(write_strategy_search_presets(payload))
+                if "removeIds" in payload:
+                    self.send_json(remove_strategy_search_presets(payload))
+                elif "upsertPreset" in payload:
+                    self.send_json(upsert_strategy_search_preset(payload))
+                else:
+                    self.send_json(write_strategy_search_presets(payload))
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)})
+            except (OSError, TossCoordinationError):
+                self.send_json({"ok": False, "error": "저장 검색 파일을 갱신하지 못했습니다. 잠시 후 다시 시도하세요."})
             return
         if parsed.path == "/api/artifact-metadata":
             artifact_id = str(payload.get("artifactId") or "").strip()

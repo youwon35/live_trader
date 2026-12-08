@@ -2005,6 +2005,19 @@ button {
   padding-inline: 0;
 }
 
+.saved-strategy-search-manager {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.saved-strategy-search-manager summary { cursor: pointer; font-weight: 600; }
+.saved-strategy-search-manager fieldset { min-inline-size: 0; margin: 10px 0 0; padding: 0; border: 0; }
+.saved-strategy-search-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.saved-strategy-search-manager label { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.saved-strategy-search-manager label input[type=checkbox] { flex: none; margin: 0; }
+.saved-strategy-search-manager ul { display: grid; gap: 8px; margin: 10px 0 0; padding: 0; list-style: none; }
+.saved-strategy-search-result { margin: 0; }
+
 .strategy-discovery-summary {
   display: flex;
   align-items: center;

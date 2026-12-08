@@ -101,7 +101,9 @@ import {
   setRetryPolicy,
   setRiskSetting,
   saveUiSettings,
-  saveSharedSearchPresets,
+  migrateSharedSearchPresets,
+  saveSharedSearchPreset,
+  removeSharedSearchPresets,
   updateArtifactMetadata,
   saveEnvSettings,
   submitTestIntent,
@@ -3740,6 +3742,8 @@ function LivePreparationPanel({
   });
   const [savedSearchId, setSavedSearchId] = useState("");
   const [savedSearchName, setSavedSearchName] = useState("");
+  const [searchPresetBusy, setSearchPresetBusy] = useState(true);
+  const [searchPresetResult, setSearchPresetResult] = useState(null);
   const [artifactMetadata, setArtifactMetadata] = useState({});
   const initialSavedSearches = useRef(savedSearches);
   const isStock = assetTab === "stock";
@@ -3817,18 +3821,18 @@ function LivePreparationPanel({
   useEffect(() => {
     let active = true;
     loadSharedSearchPresets()
-      .then((document) => {
-        if (!active) return;
-        const shared = normalizeStrategySearchPresetDocument(document, "shared").presets;
-        const merged = mergeStrategySearchPresets(shared, initialSavedSearches.current);
-        setSavedSearches(merged);
-        window.localStorage.setItem(STRATEGY_SAVED_SEARCHES_KEY, JSON.stringify(merged));
-        if (merged.length !== shared.length) {
-          return saveSharedSearchPresets(merged);
+      .then(async (document) => {
+        let current = document;
+        if (active && !document.updatedAt && initialSavedSearches.current.length) {
+          current = await migrateSharedSearchPresets(mergeStrategySearchPresets(document.presets, initialSavedSearches.current));
         }
-        return null;
+        if (!active || current.ok === false || !Array.isArray(current.presets)) return;
+        const shared = normalizeStrategySearchPresetDocument(current, "shared").presets;
+        setSavedSearches(shared);
+        window.localStorage.setItem(STRATEGY_SAVED_SEARCHES_KEY, JSON.stringify(shared));
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => { if (active) setSearchPresetBusy(false); });
     return () => {
       active = false;
     };
@@ -3861,9 +3865,9 @@ function LivePreparationPanel({
     setSavedSearchId("");
   }
 
-  function saveCurrentSearch() {
+  async function saveCurrentSearch() {
     const name = savedSearchName.trim();
-    if (!name) return;
+    if (!name || searchPresetBusy) return;
     const existing = savedSearches.find((item) => item.entity === "strategy" && String(item.name).toLocaleLowerCase() === name.toLocaleLowerCase());
     const saved = createStrategySearchPreset({
       id: existing?.id,
@@ -3882,11 +3886,22 @@ function LivePreparationPanel({
     });
     saved.filters.failure = discoveryFilters.failure;
     saved.filters.quick = discoveryFilters.quick;
-    const next = mergeStrategySearchPresets(savedSearches.filter((item) => item.id !== existing?.id), saved);
-    setSavedSearches(next);
-    setSavedSearchId(saved.id);
-    window.localStorage.setItem(STRATEGY_SAVED_SEARCHES_KEY, JSON.stringify(next.slice(-30)));
-    saveSharedSearchPresets(next).catch(() => undefined);
+    setSearchPresetResult(null);
+    setSearchPresetBusy(true);
+    try {
+      const response = await saveSharedSearchPreset(saved);
+      if (response.ok === false || !Array.isArray(response.presets)) {
+        throw new Error(response.error || "검색 조건 저장 결과를 확인할 수 없습니다.");
+      }
+      const next = normalizeStrategySearchPresetDocument(response, "shared").presets;
+      setSavedSearches(next);
+      setSavedSearchId(saved.id);
+      window.localStorage.setItem(STRATEGY_SAVED_SEARCHES_KEY, JSON.stringify(next));
+    } catch (error) {
+      setSearchPresetResult({ message: error.message, error: true });
+    } finally {
+      setSearchPresetBusy(false);
+    }
   }
 
   function applySavedSearch(id) {
@@ -3908,13 +3923,33 @@ function LivePreparationPanel({
     setSavedSearchName(saved.name);
   }
 
-  function deleteCurrentSavedSearch() {
-    if (!savedSearchId) return;
-    const next = savedSearches.filter((item) => item.id !== savedSearchId);
-    setSavedSearches(next);
-    setSavedSearchId("");
-    window.localStorage.setItem(STRATEGY_SAVED_SEARCHES_KEY, JSON.stringify(next));
-    saveSharedSearchPresets(next).catch(() => undefined);
+  async function deleteSavedSearches(ids) {
+    const selected = strategySearchPresets.filter(item => ids.includes(item.id));
+    if (searchPresetBusy || !selected.length || !window.confirm(`저장한 전략 검색 조건 ${selected.length}개를 삭제할까요?`)) return;
+    const removeIds = selected.map(item => item.id);
+    setSearchPresetBusy(true);
+    setSearchPresetResult(null);
+    try {
+      const response = await removeSharedSearchPresets(removeIds);
+      if (response.ok === false || !Array.isArray(response.presets) || !Number.isInteger(response.removedCount)) {
+        throw new Error(response.error || "저장 검색 삭제 결과를 확인할 수 없습니다.");
+      }
+      const next = normalizeStrategySearchPresetDocument(response, "shared").presets;
+      setSavedSearches(next);
+      setSavedSearchId(current => removeIds.includes(current) ? "" : current);
+      const missing = response.missingCount ? ` · 공유 목록에 없던 ${response.missingCount}개 정리` : "";
+      const message = `${response.removedCount}개 삭제${missing} · ${next.filter(item => item.entity === "strategy").length}개 남음`;
+      setSearchPresetResult({ message });
+      try {
+        window.localStorage.setItem(STRATEGY_SAVED_SEARCHES_KEY, JSON.stringify(next));
+      } catch {
+        setSearchPresetResult({ message: `${message} · 이 창의 검색 캐시 저장에 실패했습니다.`, error: true });
+      }
+    } catch (error) {
+      setSearchPresetResult({ message: error.message, error: true });
+    } finally {
+      setSearchPresetBusy(false);
+    }
   }
 
   return (
@@ -3960,7 +3995,9 @@ function LivePreparationPanel({
               onSavedSearchNameChange={setSavedSearchName}
               onSavedSearchApply={applySavedSearch}
               onSavedSearchSave={saveCurrentSearch}
-              onSavedSearchDelete={deleteCurrentSavedSearch}
+              onSavedSearchDelete={deleteSavedSearches}
+              searchPresetBusy={searchPresetBusy}
+              searchPresetResult={searchPresetResult}
               onReset={() => {
                 setDiscoveryFilters(DEFAULT_STRATEGY_DISCOVERY_FILTERS);
                 setSavedSearchId("");
@@ -6585,6 +6622,8 @@ function StrategyDiscoveryToolbar({
   onSavedSearchApply,
   onSavedSearchSave,
   onSavedSearchDelete,
+  searchPresetBusy,
+  searchPresetResult,
   onReset,
 }) {
   const activeLabels = [
@@ -6619,9 +6658,12 @@ function StrategyDiscoveryToolbar({
           {savedSearches.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.sourceApp}</option>)}
         </select>
         <input aria-label="검색 조건 이름" value={savedSearchName} onChange={(event) => onSavedSearchNameChange(event.target.value)} placeholder="검색 조건 이름" />
-        <button className="secondary-button compact-button" type="button" disabled={!savedSearchName.trim()} onClick={onSavedSearchSave}><Save size={15} />조건 저장</button>
-        <button className="secondary-button compact-button icon-only trash-icon-button" type="button" disabled={!savedSearchId} onClick={onSavedSearchDelete} aria-label="저장 검색 삭제"><Trash2 size={15} /></button>
+        <button className="secondary-button compact-button" type="button" disabled={searchPresetBusy || !savedSearchName.trim()} onClick={onSavedSearchSave}><Save size={15} />조건 저장</button>
+        <button className="secondary-button compact-button icon-only trash-icon-button" type="button" disabled={searchPresetBusy || !savedSearchId}
+          onClick={() => onSavedSearchDelete([savedSearchId])} aria-label="저장 검색 삭제"><Trash2 size={15} /></button>
       </div>
+      {!!savedSearches.length && <SavedStrategySearchManager presets={savedSearches} busy={searchPresetBusy} onDelete={onSavedSearchDelete} />}
+      {searchPresetResult && <p className="saved-strategy-search-result" role={searchPresetResult.error ? "alert" : "status"}>{searchPresetResult.message}</p>}
       <div className="artifact-quick-filters">
         {[
           ["all", "전체"],
@@ -6647,6 +6689,42 @@ function StrategyDiscoveryToolbar({
       </div>
     </section>
   );
+}
+
+function SavedStrategySearchManager({ presets, busy, onDelete }) {
+  const [checkedIds, setCheckedIds] = useState([]);
+  const header = useRef(null);
+  const activeIds = presets.map(item => item.id).filter(id => checkedIds.includes(id));
+  const allChecked = activeIds.length === presets.length;
+  useEffect(() => {
+    setCheckedIds(current => current.every(id => presets.some(item => item.id === id))
+      ? current : current.filter(id => presets.some(item => item.id === id)));
+  }, [presets]);
+  useEffect(() => {
+    header.current.indeterminate = activeIds.length > 0 && !allChecked;
+  }, [activeIds.length, allChecked]);
+
+  return <details className="saved-strategy-search-manager">
+    <summary>저장 검색 관리 · {presets.length}개</summary>
+    <fieldset disabled={busy} aria-label="저장 검색 삭제 대상">
+      <div className="saved-strategy-search-actions">
+        <label><input ref={header} type="checkbox" checked={allChecked}
+          onChange={event => setCheckedIds(event.target.checked ? presets.map(item => item.id) : [])} />전체 선택</label>
+        <span role="status">{activeIds.length}개 선택됨</span>
+        <button className="secondary-button compact-button" type="button" disabled={!activeIds.length}
+          onClick={() => onDelete(activeIds)}>선택 {activeIds.length}개 삭제</button>
+        <button className="secondary-button compact-button" type="button" disabled={!activeIds.length}
+          onClick={() => setCheckedIds([])}>선택 해제</button>
+      </div>
+      <ul>{presets.map(item => <li key={item.id}><label>
+        <input type="checkbox" checked={checkedIds.includes(item.id)} onChange={event => {
+          const isChecked = event.target.checked;
+          setCheckedIds(current => isChecked ? [...current, item.id] : current.filter(id => id !== item.id));
+        }} />
+        <span>{item.name} · {item.sourceApp}</span>
+      </label></li>)}</ul>
+    </fieldset>
+  </details>;
 }
 
 function artifactMetadataKey(artifactId, artifactType = "strategy") {

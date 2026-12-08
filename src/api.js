@@ -328,8 +328,16 @@ export async function loadSharedSearchPresets() {
   return request("/api/search-presets");
 }
 
-export async function saveSharedSearchPresets(presets) {
-  return request("/api/search-presets", { method: "POST", body: { presets } });
+export async function migrateSharedSearchPresets(presets) {
+  return request("/api/search-presets", { method: "POST", body: { presets, migrationOnly: true } });
+}
+
+export async function saveSharedSearchPreset(upsertPreset) {
+  return request("/api/search-presets", { method: "POST", body: { upsertPreset } });
+}
+
+export async function removeSharedSearchPresets(removeIds) {
+  return request("/api/search-presets", { method: "POST", body: { removeIds } });
 }
 
 export async function loadArtifactMetadata() {
