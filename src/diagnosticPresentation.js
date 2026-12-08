@@ -96,9 +96,9 @@ export function ordinarySafetyPresentation(snapshot = {}) {
   const known = snapshot.api_connected === true;
   const blocked = snapshot.new_entries_blocked;
   return { context, rows: [
-    { label: '실제 주문 동의', status: 'na', detail: '주문 연결 시험은 시작 화면에서 한 번 확인합니다. 일반 운용의 단계 승인과 호환 제어는 아래 고급 영역에서 별도로 확인합니다.' },
-    { label: '일반 운용 엔진', status: context.ordinaryActive ? 'pass' : context.runtimeKnown ? 'na' : 'warn', detail: context.ordinaryActive ? '실행 중입니다. 아래 내부 안전 상태와 실제 주문·체결을 별도로 확인하세요.' : context.runtimeKnown ? '현재 일반 운용은 대기 중입니다. 주문 연결 시험은 해당 탭의 실행 범위를 사용합니다.' : '현재 실행 상태를 확인하지 못했습니다.' },
-    { label: '엔진의 새 주문 보류', status: !known || typeof blocked !== 'boolean' ? 'warn' : blocked && (context.ordinaryActive || context.safetyHold !== false) ? 'warn' : 'na', detail: !known || typeof blocked !== 'boolean' ? '보류 상태 미확인' : blocked ? '내부 상태는 보류입니다. 일반 운용의 실행 전 대기와 장애·위험 보호에 사용합니다. 주문 연결 시험과 별개이며, 실제 차단 원인과 고급 제어를 확인한 뒤 해당 범위의 시작 검사를 다시 거칩니다.' : '보류 신호는 꺼져 있습니다. 이것만으로 주문 권한을 부여하지 않습니다.' },
+    { label: '실제 주문 동의', status: 'na', detail: '시험 시작 화면에서 한 번 확인 · 일반 운용은 고급 제어' },
+    { label: '일반 운용 엔진', status: context.ordinaryActive ? 'pass' : context.runtimeKnown ? 'na' : 'warn', detail: context.ordinaryActive ? '실행 중 · 안전 상태와 주문·체결 확인' : context.runtimeKnown ? '일반 운용 대기' : '현재 실행 상태를 확인하지 못했습니다.' },
+    { label: '엔진의 새 주문 보류', status: !known || typeof blocked !== 'boolean' ? 'warn' : blocked && (context.ordinaryActive || context.safetyHold !== false) ? 'warn' : 'na', detail: !known || typeof blocked !== 'boolean' ? '보류 상태 미확인' : blocked ? '신규 주문 보류 · 원인 확인 후 시작 점검을 다시 실행하세요.' : '보류 신호 해제 · 주문 권한은 별도 확인' },
     { label: '전체 긴급 정지', status: !known || typeof snapshot.kill_switch !== 'boolean' ? 'warn' : snapshot.kill_switch ? 'fail' : 'pass', detail: !known || typeof snapshot.kill_switch !== 'boolean' ? '긴급 정지 상태 미확인' : snapshot.kill_switch ? '작동 중입니다. 원인과 진행 중 주문을 확인해야 합니다.' : '긴급 정지 신호가 없습니다.' },
   ] };
 }

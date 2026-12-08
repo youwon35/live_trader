@@ -221,7 +221,14 @@ const pageProfiles = {
     title: "운용 전략",
     summary: "Backtester 저장본과 계좌를 연결하고, 선택한 배포의 실거래 시작 점검을 실행하세요.",
   },
-  monitor: { title: "실시간 감시" },
+  monitor: {
+    title: "실시간 감시",
+    summary: "최근 신호·주문과 계좌 관측을 확인합니다.",
+    details: [
+      "계좌 평가는 거래 경로의 통화로 표시합니다. 입출금이 반영될 수 있으며 전략 확정 수익과 구분합니다. 관측 공백은 그래프에서 선을 끊어 표시합니다.",
+      "판단 · 주문 상세 로그에서 평가에 사용한 봉, 판단 근거와 차단 사유를 확인할 수 있습니다.",
+    ],
+  },
   "functional-test": {
     title: "주문 연결 시험",
     summary: "증권사·거래소의 실제 주문 연결을 별도로 시험합니다. 최초 연결이나 주문 경로 변경 때 사용하며, 실제 자금과 별도 시작 승인이 필요합니다.",
@@ -232,9 +239,17 @@ const pageProfiles = {
       "5~7시간 시험에서는 여러 번의 봉 평가를 관찰합니다. 전략 조건이 충족되어야 주문이 나오며, 수익성이나 장기 운용 검증은 별도로 확인합니다.",
     ],
   },
-  accounts: { title: "계좌·잔고" },
+  accounts: {
+    title: "계좌·잔고",
+    summary: "계좌별 잔고와 대사 결과를 확인합니다.",
+    details: ["REST 조회 성공과 체결·원장 대사는 별도입니다. 확인하지 못한 잔고나 보유 종목은 0으로 집계하지 않습니다."],
+  },
   orders: { title: "주문·체결" },
-  risk: { title: "한도·안전장치" },
+  risk: {
+    title: "한도·안전장치",
+    summary: "신규 주문 차단과 일반 운용의 위험 한도를 확인합니다.",
+    details: ["주문 연결 시험은 해당 시험의 시작 승인을 사용합니다. 일반 운용의 단계 승인과 호환 제어는 고급 영역에서 확인하세요."],
+  },
   automation: {
     title: "실거래 운용",
     summary: "실행 전 ‘한도·안전장치’에서 주문 차단과 위험 한도를 확인하세요. 전략과 연결된 계좌의 자산군이 같아야 실행할 수 있습니다.",
@@ -3347,7 +3362,6 @@ function ThreeWayReconciliationPanel({ snapshot = {}, accountRefreshState = init
         {rows.map(row => <AccountObservationLine key={row.label} label={row.label} value={row.value} detail={row.detail} tone={row.status === "info" ? "info" : statusTone(row.status)} />)}
       </div>
       <ReconciliationChanges issues={issues} onReview={onReview} />
-      <p className="workflow-copy">REST 조회 성공과 체결·원장 대조 결과는 구분합니다.</p>
       <ReconciliationEvidence snapshot={snapshot} />
     </section>
   );
@@ -4602,7 +4616,6 @@ function OperationalSafeguardsPanel({ snapshot = {}, showSharedOrderHalt = false
   const view = ordinarySafetyPresentation(snapshot);
   return <section className="panel operational-safeguards-panel">
     <PanelHeader title="실행 확인 · 일반 운용 안전 상태" />
-    <p className="diagnostic-explanation">주문 연결 시험은 해당 시작 화면의 동의를 사용합니다. 아래는 일반 운용 엔진의 상태이며, 일반 운용의 단계 승인·호환 제어는 고급 영역에 별도로 있습니다.</p>
     <div className="status-list">{view.rows.map(row => <StatusRow key={row.label} label={row.label} status={row.status} detail={row.detail} />)}</div>
     {showSharedOrderHalt && <SharedOrderHaltControls />}
     <CompactDisclosure title="일반 운용 호환 제어 · 고급" description="주문 연결 시험과 별개입니다. 일반 운용의 단계 승인·기존 운영 경로가 실제로 사용하는 제어를 보존합니다. 시세 오류를 이곳의 토글로 해결하지 마세요.">
@@ -6366,7 +6379,7 @@ function UnifiedBrokerAccountPanel({
         onRefresh={onRefresh} refreshDisabled={refreshDisabled}
         updatedAt={reconciledAt ?? executionEvents?.last_poll ?? "미조회"} />
         : <section className="panel account-values-unavailable"><PanelHeader title="내 실계좌 구성" />
-          <p>연결 응답이 없어 현재 자산과 보유 건수를 확인할 수 없습니다. 잔고 0 또는 보유 없음으로 간주하지 않습니다.</p>
+          <p>연결 응답 없음 · 현재 잔고와 보유 종목 미확인</p>
         </section>}
       <div className="live-shared-fx">
         <SharedFxReferencePanel snapshot={sharedFxReference} balances={observedCash} title="공유 환율·원화 참고 환산"

@@ -107,7 +107,7 @@ export default function ContinuousMonitor({snapshot={}, onOpenExecution, visible
             <td><span className={'tower-chip monitor-tone-'+tone(row.signal)}>{watchSignal(row.signal)}</span>{row.decisionAt&&<small>{at(row.decisionAt)}</small>}</td>
             <td className={'monitor-tone-'+(row.issue?'warning':row.tone)}>{row.issue?'최근 처리 확인 필요':row.runtimeState}</td>
           </tr>)}</tbody>
-        </table></div> : <p className="tower-empty">일반 운용을 시작하면 전략이 감시하는 종목과 최근 신호가 표시됩니다.</p>}
+        </table></div> : <p className="tower-empty">감시 종목·신호 없음 · 운용 상태를 확인하세요.</p>}
       </section>
       <section className="tower-panel" aria-label="계좌 변동">
         <div className="tower-heading"><h3>계좌 변동</h3><span>일일 기준 대비</span></div>
@@ -115,14 +115,14 @@ export default function ContinuousMonitor({snapshot={}, onOpenExecution, visible
           <div><strong>{routeName(row.broker)} · {row.currency}</strong><small>{row.current?'계좌 관측':'마지막 관측'} {at(row.at)}</small></div>
           <div><strong className={'monitor-tone-'+(row.change>0?'success':row.change<0?'danger':'neutral')}>{row.percent===null?'—':percent.format(row.percent)+'%'}</strong><small>{fmt(row.change)} {row.currency}</small></div>
           <AccountTrend points={observations[row.broker+':'+row.currency]} account={row}/>
-        </li>)}</ul> : <p className="tower-empty">감시 경로의 계좌 기준값과 관측값이 확인되면 표시됩니다.</p>}
+        </li>)}</ul> : <p className="tower-empty">계좌 기준값·관측값 미확인</p>}
         <p className="monitor-chart-note">입출금이 반영될 수 있는 계좌 기준입니다.</p>
       </section>
     </div>
     <div className="tower-grid">
       <section className="tower-panel" aria-label="최근 신호와 주문">
         <div className="tower-heading"><h3>최근 신호 · 주문</h3>{view.recent.length>0&&<span>최근 {view.recent.length}건</span>}</div>
-        {view.recent.length ? <EventList events={view.recent}/> : <p className="tower-empty">최근 매수·매도 신호나 주문 기록이 없습니다.</p>}
+        {view.recent.length ? <EventList events={view.recent}/> : <p className="tower-empty">최근 매매 신호·주문 없음</p>}
       </section>
       <section className="tower-panel" aria-label="경로별 수신">
         <div className="tower-heading"><h3>경로별 수신</h3></div>
@@ -133,7 +133,7 @@ export default function ContinuousMonitor({snapshot={}, onOpenExecution, visible
       </section>
     </div>
     <details className="tower-diagnostics" onToggle={event=>setDetailsOpen(event.currentTarget.open)}>
-      <summary>판단 · 주문 상세 로그 <span>평가에 사용한 봉, 판단 근거와 차단 사유</span></summary>
+      <summary>판단 · 주문 상세 로그</summary>
       {detailsOpen && <>
         {view.visibleRows.some(row=>row.issue) && <ul className="tower-issues">{view.visibleRows.filter(row=>row.issue).map((row,index)=><li key={row.runtimeId||index}>{row.brokerLabel} · {String(row.issue)}</li>)}</ul>}
         {view.details.length ? <EventList events={view.details} details/> : <p className="tower-empty">아직 기록된 상세 근거가 없습니다.</p>}

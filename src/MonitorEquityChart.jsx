@@ -32,6 +32,6 @@ export default function MonitorEquityChart({history=[], routes=[]}) {
       <circle cx={xy(last)[0]} cy={xy(last)[1]} r="4"/>
       <text x="56" y="248">{time(start)}</text><text x="694" y="248" textAnchor="end">{time(end)}</text>
     </svg>}
-    <p className="monitor-chart-note">경로별 원래 통화로 표시합니다. 계좌 평가 변화에는 외부 자금 변동이 포함될 수 있으며 전략 확정 수익과 다릅니다. 관측 공백은 선을 끊어 표시합니다.</p>
+    <p className="monitor-chart-note">거래 경로 통화 기준 · 입출금 반영 가능</p>
   </section>;
 }
