@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { probeRestoredUi, inspectRestoredTabs } from './font_restore_probe.mjs';
 const fontReview=process.env.FONT_RESTORE_REVIEW==='1';
 const settingsReview = process.env.LIVE_SETTINGS_REVIEW === '1';
+const orderLayoutReview = process.argv.includes('--order-layout');
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -23,6 +24,11 @@ const fallbackLiteral = appSource.match(/const fallbackSnapshot = (\{[\s\S]*?\n\
 assert.ok(fallbackLiteral, 'the fail-closed fixture base must be an explicit static literal');
 const snapshot = JSON.parse(JSON.stringify(runInNewContext(`(${fallbackLiteral[1]})`, {}, { timeout: 500 })));
 snapshot.api_connected = true;
+if (orderLayoutReview) snapshot.orders = [{
+  order_id: 'offline-layout-order', client_order_id: 'offline-layout-client', broker_id: 'kis',
+  symbol: 'FIXTURE-LONG-INSTRUMENT-NAME', quantity: 3, executed_quantity: 1, side: 'BUY',
+  state: 'PARTIALLY_FILLED', updated_at: '2026-12-01T00:00:00Z',
+}];
 if (settingsReview) {
   snapshot.brokers = [{
     broker_id: 'toss', name: '토스증권', status: 'missing_credentials',
@@ -186,12 +192,14 @@ try {
       { viewport: { width: 1280, height: 800 }, theme: 'light' },
       { viewport: { width: 1920, height: 1080 }, theme: settingsReview ? 'dark' : 'light' },
     ];
-  if (settingsReview && process.env.LIVE_SETTINGS_NARROW === '1') {
+  if (orderLayoutReview) {
+    configurations.splice(0, configurations.length, ...[[1600, 1], [1280, 1.25], [1180, 1.5]].map(([width, deviceScaleFactor]) => ({ viewport: { width, height: 850 }, theme: 'dark', deviceScaleFactor })));
+  } else if (settingsReview && process.env.LIVE_SETTINGS_NARROW === '1') {
     configurations.splice(0, configurations.length, { viewport: { width: 1180, height: 760 }, theme: 'dark' });
   }
-  for (const {viewport,theme} of configurations) {
+  for (const {viewport,theme,deviceScaleFactor=1} of configurations) {
     snapshot.strategies = [originalStrategy];
-    const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
+    const context = await browser.newContext({ viewport, deviceScaleFactor, serviceWorkers: 'block' });
     await context.addInitScript(()=>{window.pywebview={api:{functional_http_session:async()=>({ok:true,available:true,csrfHeader:'X-LiveTrader-CSRF',csrfToken:'fixture-csrf-'.repeat(4)})}};});
     const page = await context.newPage();
     const errors = [];
@@ -317,6 +325,25 @@ try {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     });
     await page.goto(origin);
+    if (orderLayoutReview) {
+      await page.locator('.nav-list').getByRole('button', { name: '주문·체결', exact: true }).click();
+      const investigation = page.getByRole('button', { name: '주문 조사 내역 · 마지막 대조' });
+      await investigation.scrollIntoViewIfNeeded();
+      await investigation.focus();
+      const spacing = await investigation.evaluate(button => {
+        const pane = button.closest('.order-workspace-detail').getBoundingClientRect();
+        const control = button.getBoundingClientRect();
+        return [control.left - pane.left, pane.right - control.right];
+      });
+      assert.ok(spacing.every(inset => inset >= 8), `order investigation focus must clear both edges: ${spacing}`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+      await investigation.press('Enter');
+      assert.equal(await investigation.getAttribute('aria-expanded'), 'false');
+      assert.deepEqual(errors, [], 'no runtime errors');
+      report.views.push({ viewport: viewport.width, deviceScaleFactor, label: '주문 조사 내역', spacing });
+      await context.close();
+      continue;
+    }
     await page.getByRole('heading', { name: '시작 점검', exact: true }).waitFor();
     const startupPanel = page.getByRole('region', { name: '시작 점검', exact: true });
     await page.getByRole('heading', { name: '설정·진단', exact: true }).waitFor();
@@ -744,7 +771,7 @@ try {
     await context.close();
   }
   const tossCalls = report.apiRequests.filter(({ path }) => path.startsWith('/api/toss/') && !path.startsWith('/api/toss/operation/') );
-  if (process.env.CARD_ACCENT_ONLY !== '1') {
+  if (!orderLayoutReview && process.env.CARD_ACCENT_ONLY !== '1') {
     assert.equal(tossCalls.length, configurations.length * 3);
     assert.ok(tossCalls.every(({ method, path }) => method === 'POST' && ['/api/toss/accounts', '/api/toss/prepare'].includes(path)));
   }
@@ -754,6 +781,7 @@ try {
 } finally {
   await browser.close();
   await new Promise((done) => server.close(done));
-  await writeFile(resolve(output, process.env.CARD_ACCENT_ONLY==='1'?'selected-card-report.json':'report.json'), JSON.stringify(report, null, 2));
+  const fileName = orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
+  await writeFile(resolve(output, fileName), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
 }

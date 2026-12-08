@@ -8262,6 +8262,11 @@ body {
 
 .order-ledger-workspace .order-workspace-detail {
   padding: 0;
+  scroll-padding-block: 8px;
+}
+
+.order-workspace-detail > .operator-insights {
+  margin-inline: 12px;
 }
 
 .order-workspace-detail .live-activity-table {
