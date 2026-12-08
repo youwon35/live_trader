@@ -256,13 +256,7 @@ try {
         assert.ok(tossCredentialSaves > 0);
         const accounts = tossCredentialSaves === 1 ? ['1', '2'] : ['3'];
         body = { ok: true, detail: '모의 계좌 목록', accounts: accounts.map(accountSeq =>
-          ({ accountSeq, label: `화면 검증용 토스 계좌 ${accountSeq}`, selected: tossSavedAccount === accountSeq })) };
-      }
-      else if (url.pathname === '/api/toss/prepare') {
-        assert.equal(request.method(), 'POST');
-        assert.equal(tossSavedAccount, '2');
-        assert.deepEqual(request.postDataJSON(), { symbol: 'AAPL', marketCountry: 'US' });
-        body = { ok: true, name: '화면 검증용 애플', market: 'US', openOrderCount: 0, accounts: [] };
+          ({ accountSeq, label: `토스증권 · ••••${accountSeq.repeat(4)}`, selected: tossSavedAccount === accountSeq })) };
       }
       else if (url.pathname === '/api/functional-test') body = EMPTY_FUNCTIONAL_TEST_WORKSPACE;
       else if (url.pathname === '/api/search-presets') {
@@ -295,7 +289,7 @@ try {
             tossCredentialSaves++;
           }
         }
-        body = { ok: true, settings: tossSettings() };
+        body = { ok: true, settings: { ...tossSettings(), tossAccountDisplay: tossCredentialSaves === 1 && tossSavedAccount === '2' ? '••••2222' : '' } };
       }
       else if (url.pathname === '/api/direct-strategies') {
         assert.equal(request.method(), 'GET');
@@ -563,53 +557,50 @@ try {
           await overview.getByText('인증정보 미설정', { exact: true }).waitFor();
           assert.doesNotMatch(await overview.innerText(), /missing_credentials/);
         }
-        const toss = settings.getByRole('region', { name: '토스증권 계좌·종목 확인' });
+        const toss = settings.getByRole('region', { name: '사용할 계좌', exact: true });
         assert.equal(await toss.count(), 1);
-        const readAccounts = toss.getByRole('button', { name: '계좌 목록 조회 (주문 없음)', exact: true });
-        const inspect = toss.getByRole('button', { name: '계좌·종목 확인 (주문 없음)', exact: true });
+        const readAccounts = toss.getByRole('button', { name: '변경', exact: true });
         const accountSelect = toss.getByLabel('토스에서 사용할 계좌');
         const saveCredentials = settings.getByRole('button', { name: '연결 설정 저장', exact: true });
         const clientId = settings.locator('label').filter({ hasText: '토스증권 Client ID' }).locator('input');
         const secret = settings.locator('label').filter({ hasText: '토스증권 Client Secret' }).locator('input');
         await toss.getByText('Client ID와 Secret을 먼저 저장하세요.', { exact: true }).waitFor();
         assert.equal(await readAccounts.isDisabled(), true);
+        await settings.locator('.live-connection-fields-disclosure > summary').click();
         await clientId.fill('fixture-id');
         await secret.fill('fixture-secret');
         await toss.getByText(/변경한 Client ID·Secret을 저장한 뒤/).waitFor();
         assert.equal(await readAccounts.isDisabled(), true);
         await saveCredentials.click();
-        await settings.getByText(/아래에서 계좌 목록을 조회하세요/).waitFor();
-        assert.equal(await inspect.isDisabled(), true);
+        await settings.getByText(/‘사용할 계좌’에서 계좌를 확인하세요/).waitFor();
         await readAccounts.click();
-        await accountSelect.locator('option[value="2"]').waitFor({ state: 'attached' });
-        assert.equal(await accountSelect.inputValue(), '1');
-        await accountSelect.selectOption('2');
-        assert.equal(await inspect.isDisabled(), true);
+        await accountSelect.locator('option[value="1"]').waitFor({ state: 'attached' });
+        assert.equal(await accountSelect.inputValue(), '');
+        await accountSelect.selectOption('1');
         await toss.getByRole('button', { name: '선택한 계좌 저장', exact: true }).click();
-        await toss.getByText(/선택한 계좌를 저장했습니다/).waitFor();
-        await toss.getByLabel('시장', { exact: true }).selectOption('US');
-        assert.equal(await toss.getByLabel('종목', { exact: true }).inputValue(), 'AAPL');
-        await inspect.click();
-        await toss.getByText('화면 검증용 애플 · US · 미체결 0건', { exact: true }).waitFor();
+        await toss.getByText('••••2222', { exact: true }).waitFor();
+        assert.equal(await toss.getByLabel('종목', { exact: true }).count(), 0);
+        await readAccounts.click();
+        await accountSelect.waitFor();
         await secret.fill('fixture-new-secret');
         assert.equal(await accountSelect.isDisabled(), true);
-        assert.equal(await inspect.isDisabled(), true);
+        await secret.fill('');
+        await toss.getByRole('button', { name: '취소', exact: true }).click();
+        await secret.fill('fixture-new-secret');
         await saveCredentials.click();
+        await settings.getByText(/‘사용할 계좌’에서 계좌를 확인하세요/).waitFor();
         await accountSelect.waitFor({ state: 'detached' });
         await readAccounts.click();
-        await accountSelect.locator('option[value="3"]').waitFor({ state: 'attached' });
-        assert.equal(await accountSelect.locator('option[value="2"]').count(), 0);
+        await accountSelect.locator('option[value="0"]').waitFor({ state: 'attached' });
+        assert.equal(await accountSelect.locator('option[value="1"]').count(), 0);
         assert.equal(await accountSelect.inputValue(), '');
-        assert.equal(await inspect.isDisabled(), true);
         const requests = report.apiRequests.filter(request => request.viewport === viewport.width &&
           ['/api/toss/accounts', '/api/toss/prepare'].includes(request.path));
-        assert.deepEqual(requests.map(request => request.path), ['/api/toss/accounts', '/api/toss/prepare', '/api/toss/accounts']);
-        report.tossSettings.push({ viewport: viewport.width, accountReads: 2, accountSaved: tossSavedAccount === '2',
-          symbolChecks: 1, staleAccountsCleared: true, credentialSaves: tossCredentialSaves });
+        assert.deepEqual(requests.map(request => request.path), Array(3).fill('/api/toss/accounts'));
+        report.tossSettings.push({ viewport: viewport.width, accountReads: 3, accountSaved: tossSavedAccount === '2',
+          symbolChecks: 0, staleAccountsCleared: true, credentialSaves: tossCredentialSaves });
         await page.screenshot({ path: resolve(output, `toss-settings-${viewport.width}.png`) });
-        assert.equal(telegramChecks, 0, 'checking starts when the Telegram settings open');
         assert.equal(await page.getByRole('button', { name: /^화면·레이아웃/ }).count(), 1);
-        await page.getByRole('button', { name: /^텔레그램\s/ }).click();
         if (settingsReview) assert.equal(await page.locator('html').getAttribute('data-ui-theme'), theme);
         const telegram = page.locator('#live-telegram-settings');
         await telegram.getByRole('heading', { name: '텔레그램 알림', exact: true }).waitFor();
@@ -617,7 +608,7 @@ try {
         await telegram.getByRole('heading', { name: '알림 범위', exact: true }).waitFor();
         await telegram.getByText('실주문 체결 · 주문 대조 문제 · 긴급 정지', { exact: true }).waitFor();
         await telegram.getByText('연결 설정 필요', { exact: true }).waitFor();
-        await telegram.getByText('공용 연결 설정은 허브 센터에서 관리합니다.', { exact: true }).waitFor();
+        await telegram.getByText('Hub Center에서 관리', { exact: true }).waitFor();
         const check = telegram.getByRole('button', { name: '연결 확인', exact: true });
         await check.click();
         await telegram.getByText('연결 정상', { exact: true }).waitFor();
@@ -637,7 +628,7 @@ try {
         await telegram.getByText('연결 정상', { exact: true }).waitFor();
         assert.equal(telegramChecks, 4, 'a recovered network performs one status refresh');
         assert.equal(await telegram.locator('input').count(), 0);
-        assert.equal(await telegram.getByRole('button').count(), 1, 'this client only checks the shared connection');
+        assert.equal(await telegram.getByRole('button').count(), 2, 'this client only checks and expands the shared connection');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
         const panelOverflow = await telegram.evaluate(panel => panel.scrollWidth - panel.clientWidth);
         assert.ok(panelOverflow <= 1, 'Telegram settings fit the panel width');

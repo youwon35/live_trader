@@ -6,10 +6,45 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from live_trader import env_loader, env_settings
+from live_trader import env_loader, env_settings, toss_account_display, toss_adapter
 
 
 class EnvSettingsSafetyTests(unittest.TestCase):
+    def test_toss_account_label_survives_restart_and_tracks_the_saved_context(self) -> None:
+        class FixtureStore(dict):
+            def set(self, key, value):
+                self[key] = value
+
+        class FixtureToss:
+            def accounts(self):
+                return [
+                    {"accountType": "BROKERAGE", "accountSeq": 928005, "accountNo": "999001111"},
+                    {"accountType": "BROKERAGE", "accountSeq": 928006, "accountNo": "999002222"},
+                ]
+
+        store = FixtureStore()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True), \
+                patch.object(env_settings, "ENV_PATH", Path(tmp) / ".env"), \
+                patch.object(env_settings, "live_secret_store", return_value=store):
+            credentials = {"TOSS_CLIENT_ID": "fixture-id", "TOSS_CLIENT_SECRET": "fixture-secret"}
+            env_settings.save_env_settings(credentials)
+            choices = toss_adapter.account_choices(api=FixtureToss())
+            self.assertFalse(any(row["selected"] for row in choices["accounts"]))
+            self.assertEqual(choices["ordersSubmitted"], 0)
+            self.assertEqual(env_settings.env_settings_snapshot()["tossAccountDisplay"], "")
+            result = env_settings.save_env_settings({"TOSS_ACCOUNT_SEQ": "928006"})
+            self.assertEqual(result["tossAccountDisplay"], "••••2222")
+            self.assertNotIn("999002222", repr(result))
+            self.assertNotIn("928006", repr(result))
+            with patch.dict(os.environ, {}, clear=True), patch.object(toss_account_display, "_latest_lookup", ("", 0, {})):
+                self.assertEqual(env_settings.env_settings_snapshot()["tossAccountDisplay"], "••••2222")
+                result = env_settings.save_env_settings({"TOSS_CLIENT_SECRET": "fixture-changed"})
+                self.assertEqual(result["tossAccountDisplay"], "")
+                result = env_settings.save_env_settings({"TOSS_ACCOUNT_SEQ": "928005"})
+                self.assertEqual(result["tossAccountDisplay"], "")
+                field = next(field for field in result["fields"] if field["key"] == "TOSS_ACCOUNT_SEQ")
+                self.assertTrue(field["configured"])
+
     def test_obsolete_order_permission_is_not_a_setting_or_an_activation_path(self) -> None:
         self.assertNotIn("LIVE_TRADER_ENABLE_REAL_ORDERS", {field.key for field in env_settings.ENV_SETTING_FIELDS})
         with patch.object(env_settings, "read_env_file") as read:

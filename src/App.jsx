@@ -2,7 +2,7 @@ import appIcon from "../assets/app-icon.svg";
 import { runDoctorChecks, DOCTOR_CHECK_LABELS, doctorCategorySummary, doctorHistoryPresentation, launchConditionPresentation, deploymentMetadataLabel, diagnosticSafetyContext, preflightCheckPresentation, ordinarySafetyPresentation } from "./diagnosticPresentation.js";
 import RuntimeBatchLauncher from "./RuntimeBatchLauncher.jsx";
 import { FeatureHelp } from "./FeatureHelp.jsx";
-import TossConnectionCheck from "./TossConnectionCheck.jsx";
+import TossAccountSelection from "./TossAccountSelection.jsx";
 import { StockSessionGuide } from "./components/StockSessionGuide.jsx";
 import TossCashOperationPanel from "./TossCashOperationPanel.jsx";
 import ReconciliationChanges from "./ReconciliationChanges.jsx";
@@ -143,7 +143,7 @@ import { createActionButton } from "../../../packages/design/action-button.js";
 import { createAllocationWorkspace } from "../../../packages/design/allocation-workspace.js";
 import { createSharedFxReferencePanel } from "../../../packages/design/shared-fx-reference.js";
 import { liveAllocationAccounts } from "./accountAllocation.js";
-import { createAppearanceSettingsPanel } from "../../../packages/design/appearance-settings-panel.js";
+import { createAppearanceSettingsSection } from "../../../packages/design/settings-section.js";
 import {
   formatBarCountdown,
   nextClosedBarSummary,
@@ -186,7 +186,7 @@ import {
 } from "../../../packages/trading-contracts/src/index.js";
 
 const ActionButton = createActionButton(React);
-const AppearanceSettingsPanel = createAppearanceSettingsPanel(React);
+const AppearanceSettingsSection = createAppearanceSettingsSection(React);
 const AllocationWorkspace = createAllocationWorkspace(React);
 const SharedFxReferencePanel = createSharedFxReferencePanel(React);
 const MasterDetailLog = createMasterDetailLog(React);
@@ -1131,6 +1131,11 @@ function normalizePanelKey(value) {
 
 function panelLayoutKey(panel) {
   if (panel.dataset.layoutKey) return panel.dataset.layoutKey;
+  if (panel.matches(".ts-settings-section__body > .ts-appearance-settings")) {
+    // The shared section owns the visible heading. Keep the saved layout key.
+    panel.dataset.layoutKey = "settings-panel.appearance-settings-panel.ts-appearance-settings.appearance-panel-화면-테마";
+    return panel.dataset.layoutKey;
+  }
   const title = panel.querySelector(".panel-header h2")?.textContent ?? "panel";
   const stableClasses = Array.from(panel.classList)
     .filter((name) => !["panel", "resizable-panel", "dragging-panel"].includes(name))
@@ -2552,7 +2557,7 @@ function App() {
           searchQuery={searchQuery}
           pageContext={(
             <>
-              {["functional-test", "monitor", "progress", LIVE_STARTUP_ROUTE].includes(selectedNav) ? null : (
+              {["functional-test", "monitor", "progress", "settings", LIVE_STARTUP_ROUTE].includes(selectedNav) ? null : (
                 <LiveEnvironmentBar
                   context={deploymentContext}
                   deploymentOptions={deploymentOptions}
@@ -3055,22 +3060,16 @@ function WorkspaceContent({
 
   if (selectedNav === "settings") {
     return renderPage(
-      <section className="settings-page-layout ts-layout-stack">
+      <section className="settings-page-layout ts-settings-stack">
+        <AppearanceControlPanel
+          appearance={appearance}
+          updateAppearance={updateAppearance}
+          layoutMode={layoutMode}
+          changeLayoutMode={changeLayoutMode}
+          resetWorkspaceLayout={resetWorkspaceLayout}
+        />
+        <TelegramConnectionPanel />
         <BrokerConnectionAssistant brokers={snapshot.brokers} diagnostics={snapshot.broker_diagnostics} runtimeSnapshot={snapshot} onSave={onEnvSettings} />
-        <CompactDisclosure title="화면·레이아웃">
-          <div className="settings-summary-grid ts-panel-grid ts-panel-grid--two">
-            <AppearanceControlPanel
-              appearance={appearance}
-              updateAppearance={updateAppearance}
-              layoutMode={layoutMode}
-              changeLayoutMode={changeLayoutMode}
-              resetWorkspaceLayout={resetWorkspaceLayout}
-            />
-          </div>
-        </CompactDisclosure>
-        <CompactDisclosure title="텔레그램">
-          <TelegramConnectionPanel />
-        </CompactDisclosure>
       </section>,
     );
   }
@@ -5100,7 +5099,7 @@ function AppearanceControlPanel({ appearance, updateAppearance, layoutMode, chan
   const isLayoutEditing = layoutMode === "edit";
 
   return (
-    <AppearanceSettingsPanel
+    <AppearanceSettingsSection
       className="appearance-panel"
       headerIcon={Palette}
       layoutEditIcon={Unlock}
@@ -5311,7 +5310,7 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
       if (tossCredentials.some((field) => Object.hasOwn(values, field.key))) {
         setTossCredentialRevision((revision) => revision + 1);
       }
-      const nextStep = activeGroup === "toss" ? " 아래에서 계좌 목록을 조회하세요."
+      const nextStep = activeGroup === "toss" ? " ‘사용할 계좌’에서 계좌를 확인하세요."
         : confirmationRequired ? " 임시 수수료는 계속 확인이 필요합니다." : "";
       setMessage(`${Object.keys(values).length}개 설정을 저장했습니다.${nextStep}`);
     } catch (error) {
@@ -5322,6 +5321,16 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
       saveInFlight.current = false;
       setSaving(false);
     }
+  }
+
+  async function handleTossAccountSave(accountSeq) {
+    const result = await onSave({ TOSS_ACCOUNT_SEQ: accountSeq }, false);
+    const saved = responseSettings(result);
+    if (!saved?.fields.some(field => field.key === "TOSS_ACCOUNT_SEQ" && field.configured === true)) {
+      return { ok: false, reason: result?.reason };
+    }
+    setSettings(saved);
+    return { ok: true };
   }
 
   return (
@@ -5378,10 +5387,16 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
           설정 다시 확인
         </button>
       )}
-      <details className="ts-disclosure live-connection-fields-disclosure" key={activeGroup} open={activeGroup === "toss" || undefined}>
+      {activeGroup === "toss" && (
+        <TossAccountSelection key={`${loadAttempt}:${tossCredentialRevision}`}
+          onSave={handleTossAccountSave} onBusyChange={setTossCheckBusy} settingsSaving={saving} blocker={tossCheckBlocker}
+          saved={fields.some(field => field.key === "TOSS_ACCOUNT_SEQ" && field.configured === true)}
+          display={settings?.tossAccountDisplay} />
+      )}
+      <details className="ts-disclosure live-connection-fields-disclosure" key={activeGroup}>
         <summary className="ts-disclosure-summary">
           <span className="ts-disclosure-copy">
-            <strong className="ts-disclosure-title">{activeGroup === "toss" ? "API 연결 설정" : "API·계좌 설정 더보기"}</strong>
+            <strong className="ts-disclosure-title">연결 설정</strong>
             <span className="ts-disclosure-hint">{settingsStatus === "error" ? (settings ? "저장 결과를 다시 확인하세요." : "설정을 읽지 못했습니다. 다시 확인하세요.")
                 : settingsReady ? `${visibleFields.length}개 설정 · ${checkCount ? `확인 필요 ${checkCount}개` : "저장됨"}${dirtyCount ? ` · 미저장 ${dirtyCount}개` : ""}` : "설정 정보를 기다리는 중입니다."}</span>
           </span>
@@ -5465,11 +5480,6 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
       </div>
         </div>
       </details>
-      {activeGroup === "toss" && (
-        <TossConnectionCheck key={`${loadAttempt}:${tossCredentialRevision}`}
-          onSave={onSave} onBusyChange={setTossCheckBusy} settingsSaving={saving} blocker={tossCheckBlocker}
-          requireListedAccount={tossCredentialRevision > 0} />
-      )}
     </section>
   );
 }
@@ -5523,9 +5533,13 @@ function TelegramConnectionPanel() {
     : connection.status === "not_configured" ? "연결 설정 필요" : "연결 확인 실패";
   const tone = checking ? "info" : connected ? "success" : connection.status === "error" ? "danger" : "warning";
   const checkedAt = Date.parse(connection.checkedAt);
+  const notificationLabel = typeof connection.notificationsEnabled === "boolean"
+    ? `알림 ${connection.notificationsEnabled ? "켜짐" : "꺼짐"}` : "";
   return (
     <TelegramSettingsPanel
       id="live-telegram-settings"
+      collapsible
+      summary={[statusLabel, notificationLabel].filter(Boolean).join(" · ")}
       icon={<Bell size={18} aria-hidden="true" />}
       status={(
         <>
@@ -5535,9 +5549,7 @@ function TelegramConnectionPanel() {
             checkedAt={Number.isFinite(checkedAt) ? connection.checkedAt : undefined}
             checkedAtLabel={Number.isFinite(checkedAt) ? `최근 확인 ${accountObservationTime(connection.checkedAt)}` : undefined}
           >
-            {typeof connection.notificationsEnabled === "boolean" && (
-              <span>알림 {connection.notificationsEnabled ? "켜짐" : "꺼짐"}</span>
-            )}
+            {notificationLabel && <span>{notificationLabel}</span>}
           </TelegramConnectionSummary>
           {connection.status === "error" && connection.detail && (
             <p className="live-telegram-error" role="alert">{connection.detail}</p>
@@ -5552,7 +5564,7 @@ function TelegramConnectionPanel() {
     >
       <TelegramSettingsGroup id="live-telegram-connection" title="연결 정보">
         <dl className="ts-telegram-values">
-          <div><dt>공용 연결</dt><dd>공용 연결 설정은 허브 센터에서 관리합니다.</dd></div>
+          <div><dt>공용 연결</dt><dd>Hub Center에서 관리</dd></div>
           {connected && connection.detail && <div><dt>연결 대상</dt><dd>{connection.detail}</dd></div>}
         </dl>
       </TelegramSettingsGroup>

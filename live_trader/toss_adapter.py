@@ -11,6 +11,8 @@ import os
 import re
 import time
 
+from .toss_account_display import remember_toss_account_choices
+
 
 class TossAdapterError(ValueError):
     pass
@@ -114,8 +116,8 @@ def verified_account(api, settings=None):
 
 def account_choices(api=None, settings=None):
     """Only explicit account discovery; never selects or persists an account."""
-    settings = os.environ if settings is None else settings
-    api = api or client(read_only=True)
+    settings = dict(os.environ if settings is None else settings)
+    api = api or client(read_only=True, settings=settings)
     rows = api.accounts()
     if not isinstance(rows, list):
         raise TossAdapterError("TOSS_ACCOUNT_RESPONSE_INVALID")
@@ -129,8 +131,10 @@ def account_choices(api=None, settings=None):
         if not re.fullmatch(r"[1-9][0-9]{0,18}", seq) or not account or seq in seen:
             raise TossAdapterError("TOSS_ACCOUNT_RESPONSE_INVALID")
         seen.add(seq)
-        choices.append({"accountSeq": seq, "label": "토스증권 · ••••" + account[-4:],
+        label = "토스증권 · ••••" + account[-4:] if re.search(r"[0-9]{4}$", account) else "토스증권 · 끝자리 확인 불가"
+        choices.append({"accountSeq": seq, "label": label,
                         "selected": seq == str(settings.get("TOSS_ACCOUNT_SEQ") or "")})
+    remember_toss_account_choices(settings, choices)
     return {"accounts": choices, "readOnly": True, "ordersSubmitted": 0,
             "detail": "공식 API 계좌 목록입니다. 사용할 계좌를 직접 선택해 저장하세요. 일반 계좌번호를 입력하지 않습니다."}
 

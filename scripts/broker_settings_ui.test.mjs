@@ -22,7 +22,7 @@ function functionSource(name) {
 const isolatedSource = `
 import React, { useEffect, useRef, useState } from "react";
 import { getEnvSettings } from "./api";
-import { PanelHeader, StatusPill, NestedTabs, ToggleSwitch, Save, TossConnectionCheck, semanticSurfaceProps } from "test-presentation";
+import { PanelHeader, StatusPill, NestedTabs, ToggleSwitch, Save, TossAccountSelection, semanticSurfaceProps } from "test-presentation";
 ${["settingsBooleanValue", "isProvisionalKisFeeField", "assistantFieldStatus", "clearSecretDrafts", "BrokerConnectionAssistant"].map(functionSource).join("\n")}
 export default BrokerConnectionAssistant;
 `;
@@ -38,7 +38,7 @@ const presentation = {
     type: "checkbox", checked, "aria-label": label, onChange,
   }),
   Save: () => React.createElement("svg"),
-  TossConnectionCheck: ({ blocker }) => React.createElement("div", { "data-toss-query": true }, blocker),
+  TossAccountSelection: ({ blocker }) => React.createElement("div", { "data-toss-query": true }, blocker),
   semanticSurfaceProps: (tone, className) => ({ className, "data-tone": tone }),
 };
 const oldWindow = globalThis.window;

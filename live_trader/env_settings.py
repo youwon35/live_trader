@@ -16,6 +16,7 @@ from .kis_overseas_funding import DEFAULT_MODE, MODE_KEY, resolve_funding_mode
 from .kis_provisional_fees import (
     FEE_SETTING_DEFAULTS, fee_setting_metadata, validate_fee_setting_value,
 )
+from .toss_account_display import read_toss_account_display, save_toss_account_display
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +39,7 @@ class EnvSettingField:
 ENV_SETTING_FIELDS = (
     EnvSettingField("TOSS_CLIENT_ID", "토스증권 Client ID", "토스증권 Open API에서 발급한 Client ID입니다.", "toss", "secret", required=True),
     EnvSettingField("TOSS_CLIENT_SECRET", "토스증권 Client Secret", "Windows 보안 저장소에 보관합니다. 화면에 다시 표시하지 않습니다.", "toss", "secret", required=True),
-    EnvSettingField("TOSS_ACCOUNT_SEQ", "토스 공식 API 계좌 식별값 (Account Seq)", "일반 계좌번호가 아닙니다. Client ID와 Secret만 먼저 저장한 뒤 아래 토스증권 연결 확인에서 계좌 목록을 조회해 선택하세요.", "toss", "secret"),
+    EnvSettingField("TOSS_ACCOUNT_SEQ", "토스 공식 API 계좌 식별값 (Account Seq)", "Client ID와 Secret을 저장한 뒤 연결 카드의 ‘사용할 계좌’에서 선택하세요.", "toss", "secret"),
     EnvSettingField("DEFAULT_STOCK_BROKER", "새 주식 연결의 기본 증권사", "새 연결을 만들 때만 제안합니다. 저장된 KIS 전략이나 실행 중인 계좌는 바뀌지 않습니다.", "toss", "select", "toss", True, (("toss", "토스증권"), ("kis", "한국투자증권"))),
     EnvSettingField("SHORT_LIVE_KIS_COST_CONFIRMED", "짧은 시험: 본인 KIS 비용 확인", "본인 계좌의 실제 적용 수수료와 매도세율을 확인한 경우에만 켜세요. 공개 임시 요율을 실제 요율로 취급하지 않습니다.", "kis", "bool", "false"),
     EnvSettingField("SHORT_LIVE_KIS_COST_SOURCE", "짧은 시험: KIS 비용 확인 근거", "본인 계좌 요율을 확인한 문서·상담·조회 근거를 적습니다. 계좌번호나 인증정보는 넣지 마세요.", "kis", "text"),
@@ -86,6 +87,7 @@ def env_settings_snapshot() -> dict[str, Any]:
     file_values = read_env_file()
     store = live_secret_store()
     fields: list[dict[str, Any]] = []
+    toss_settings = {}
     for field in ENV_SETTING_FIELDS:
         if field.kind == "secret":
             value = (
@@ -104,6 +106,8 @@ def env_settings_snapshot() -> dict[str, Any]:
         else:
             value = os.getenv(field.key, "")
         configured = bool(str(value).strip())
+        if field.group == "toss" and field.kind == "secret":
+            toss_settings[field.key] = value
         fields.append(
             {
                 "key": field.key,
@@ -123,6 +127,7 @@ def env_settings_snapshot() -> dict[str, Any]:
     return {
         "envPath": str(ENV_PATH),
         "fields": fields,
+        "tossAccountDisplay": read_toss_account_display(toss_settings, store),
         "groups": [
             {"id": "toss", "label": "토스증권", "detail": "국내·미국 현금 주식 · 기본 계좌 후보"},
             {"id": "kis", "label": "주식/ETF", "detail": "한국투자증권 Open API"},
@@ -181,6 +186,8 @@ def save_env_settings(raw_values: dict[str, Any]) -> dict[str, Any]:
     write_env_file(next_values, field_map)
     for key, value in next_values.items():
         os.environ[key] = value
+    if str(raw_values.get("TOSS_ACCOUNT_SEQ") or "").strip():
+        save_toss_account_display(next_values, store)
     return env_settings_snapshot()
 
 

@@ -201,3 +201,13 @@
   justify-self: start;
   white-space: nowrap;
 }
+:root[data-program="live-trader"] .settings-page-layout .ts-settings-section__body > .ts-appearance-settings {
+  padding: 0 !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+}
+
+:root[data-program="live-trader"] .settings-page-layout .ts-appearance-settings__grid {
+  padding: 0 !important;
+}

@@ -16,6 +16,7 @@ import "./surface-polish.css";
 import "../../../packages/design/moa-theme.css";
 import "./moa-surfaces.css";
 import "../../../packages/design/telegram-settings-panel.css";
+import "../../../packages/design/settings-section.css";
 import { installLayoutEditingSupport } from "../../../packages/design/layout-editing.js";
 
 installLayoutEditingSupport({ program: "live-trader" });
