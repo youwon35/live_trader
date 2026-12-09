@@ -120,19 +120,15 @@ try {
       await page.getByRole("tab", { name: "연결·설정", exact: true }).click();
     };
     const selectBroker = (name) => page.getByRole("tab", { name, exact: true }).click();
-    const credentialsPanel = page.locator(".live-connection-fields-disclosure");
+    const credentialsPanel = page.locator(baseline ? ".live-connection-fields-disclosure" : ".ts-provider-connection");
     const telegramPanel = page.locator("#live-telegram-settings");
     const appearance = page.getByRole("button", { name: /^화면·레이아웃/ });
     const account = page.getByRole("region", { name: "사용할 계좌", exact: true });
     const pickAccount = account.getByLabel("토스에서 사용할 계좌");
     const saveAccount = account.getByRole("button", { name: "선택한 계좌 저장", exact: true });
-    const showCredentials = async () => {
-      if (!(await credentialsPanel.evaluate(node => node.open))) await credentialsPanel.locator("summary").first().click();
-    };
     const saveCredentials = async () => {
-      await showCredentials();
-      await page.getByLabel(/토스증권 Client ID/).fill("fixture-id");
-      await page.getByLabel(/토스증권 Client Secret/).fill("fixture-secret");
+      await credentialsPanel.getByLabel("Client ID", { exact: true }).fill("fixture-id");
+      await credentialsPanel.getByLabel("Client Secret", { exact: true }).fill("fixture-secret");
       await page.getByRole("button", { name: "연결 설정 저장", exact: true }).click();
       await page.getByText(/2개 설정을 저장했습니다/).waitFor();
     };
@@ -145,14 +141,13 @@ try {
       await telegramPanel.getByText("연결 설정 필요", { exact: true }).waitFor();
       await page.getByRole("region", { name: "토스증권 계좌·종목 확인" }).waitFor();
     } else {
-      await account.getByText("Client ID와 Secret을 먼저 저장하세요.").waitFor();
+      await account.getByText("Client ID와 Client Secret을 먼저 저장하세요.").waitFor();
       assert.equal(await account.getByRole("button", { name: "계좌 선택", exact: true }).isDisabled(), true);
       assert.equal(await page.getByLabel("종목", { exact: true }).count(), 0);
       assert.equal(await page.getByRole("region", { name: "토스증권 계좌·종목 확인" }).count(), 0);
       assert.deepEqual(await page.locator(".ts-settings-stack > *").evaluateAll(nodes => nodes.map(node =>
-        node.id || node.querySelector("h2")?.textContent?.trim())), ["appearance-settings", "live-telegram-settings", "브로커 실계좌 연결"]);
-      assert.equal(await credentialsPanel.evaluate(node => node.open), false);
-      await showCredentials();
+        node.id || node.querySelector("h2")?.textContent?.trim())), ["연결 설정", "live-telegram-settings", "appearance-settings"]);
+      await credentialsPanel.getByRole("heading", { name: "인증정보", exact: true }).waitFor();
       const section = page.locator("#appearance-settings");
       await appearance.focus();
       await page.keyboard.press("Enter");
@@ -177,7 +172,7 @@ try {
       for (const broker of ["한국투자증권", "Binance", "Upbit"]) {
         await selectBroker(broker);
         assert.equal(await page.getByRole("region", { name: "사용할 계좌", exact: true }).count(), 0);
-        assert.equal(await credentialsPanel.evaluate(node => node.open), false);
+        await credentialsPanel.getByRole("heading", { name: broker, exact: true }).waitFor();
       }
       await selectBroker("토스증권");
       await saveCredentials();

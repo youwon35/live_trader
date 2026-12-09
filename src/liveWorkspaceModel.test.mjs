@@ -132,10 +132,17 @@ const runtimeModel = buildRuntimeComponentModel({
   ...deploymentSnapshot,
   new_entries_blocked: true,
   continuous_runtime: {
-    running: true,
-    phase: "RUNNING",
-    deploymentId: "deploy-two",
-    engine: { lastCycleAt: "2026-08-01T10:00:00+09:00" },
+    runtimes: {
+      "runtime-two": {
+        profileId: "crypto",
+        brokerId: "binance-futures",
+        deploymentId: "deploy-two",
+        mode: "SMALL_LIVE",
+        running: true,
+        phase: "RUNNING",
+        engine: { lastCycleAt: "2026-08-01T10:00:00+09:00" },
+      },
+    },
   },
   execution_streams: { running: false, errors: [] },
   watchdog: { status: "warn", last_action: "heartbeat 지연", last_run: "2026-08-01T10:00:01+09:00" },

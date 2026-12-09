@@ -104,10 +104,11 @@ try {
   assert.deepEqual(calls[0].body,{profile_id:"stock",runtime_id:"stock-monitor",deployment_id:""});
   assert.equal(Object.hasOwn(calls[0].body,"cleanup_requested"),false);
 
-  setup();globalThis.window={setTimeout,clearTimeout};
+  setup();
   await api.stopContinuousRuntime("crypto",{runtimeId:"crypto-scope",deploymentId:"crypto-deployment"});
   assert.deepEqual(calls.map(x=>x.path),["/api/runtime/stop"]);
-  assert.equal(Object.hasOwn(calls[0].headers,"X-LiveTrader-CSRF"),false);
+  assert.deepEqual(calls[0].body,{profile_id:"crypto",runtime_id:"crypto-scope",deployment_id:"crypto-deployment"});
+  assert.equal(calls[0].headers["X-LiveTrader-CSRF"],"c".repeat(48));
   console.log("KIS manual-start and exact STOP UI workflow: 14 cases PASS; mocked transports only.");
 } catch (error) {
   console.error(error.name + ": " + error.message);
