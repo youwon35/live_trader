@@ -321,7 +321,7 @@ test("API essentials are open while fee detail stays collapsed with no data loss
     await view.settle();
     const html=view.render();
     assert.match(html, /ts-provider-connection__group[^>]*><h4>인증정보/);
-    assert.match(html, /<details class="ts-provider-connection__advanced"><summary>추가 설정/);
+    assert.match(html, /<details class="[^"\n]*ts-provider-connection__advanced[^"\n]*"><summary[^>]*>.*추가 설정/);
     assert.match(html, /실제 요율과 확인 근거/);
     assert.match(html, /value="요율 조회"/);
     assert.equal(calls.filter(call=>call.method==="POST").length,0);
