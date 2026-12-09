@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { request } from './api';
 import { amount, stamp, preflightDelta, noOrderReasons, stopEffects, reconciliationEvidence, feeEvidence, capitalAllowance, deploymentChanges, orderInvestigation } from './operatorInsights';
 import './OperatorInsights.css';
@@ -238,27 +238,38 @@ export function DeploymentChanges({ snapshot, scope }) {
 }
 export function OrderInvestigation({ snapshot, order }) {
   const view = orderInvestigation(snapshot, order);
+  const orderId = order.order_id;
   const [history, setHistory] = useState({ events: [], nextOffset: null, total: null });
   const [historyError, setHistoryError] = useState('');
-  const [historyBusy, setHistoryBusy] = useState(false);
-  useEffect(() => {
-    let active = true;
-    setHistory({ events: [], nextOffset: null, total: null }); setHistoryError('');
-    if (!order.order_id) return;
-    request(`/api/operator-order-history?order_id=${encodeURIComponent(order.order_id)}`).then(value => {
-      if (active) { if (value.ok === true && Array.isArray(value.events)) setHistory(value); else setHistoryError(value.reason || '조사 기록 응답 미확인'); }
-    }).catch(error => { if(active) setHistoryError(error.message); });
-    return () => { active = false; };
-  }, [order.order_id, order.updated_at]);
-  async function loadOlder() {
-    if (history.nextOffset == null || historyBusy) return;
-    setHistoryBusy(true); setHistoryError('');
+  const [historyBusy, setHistoryBusy] = useState(Boolean(orderId));
+  const latestRead = useRef(0);
+  const readHistory = useCallback(async (offset = 0) => {
+    if (!orderId) return;
+    const read = ++latestRead.current;
+    const params = new URLSearchParams({ order_id: orderId });
+    if (offset) params.set('offset', String(offset));
+    setHistoryBusy(true);
+    setHistoryError('');
     try {
-      const value = await request(`/api/operator-order-history?order_id=${encodeURIComponent(order.order_id)}&offset=${history.nextOffset}`);
+      const value = await request(`/api/operator-order-history?${params}`);
       if (value.ok !== true || !Array.isArray(value.events)) throw new Error(value.reason || '조사 기록 응답 미확인');
-      setHistory(current => ({ ...value, events: [...current.events, ...value.events] }));
-    } catch(error) { setHistoryError(error.message); } finally { setHistoryBusy(false); }
-  }
+      if (read === latestRead.current) {
+        setHistory(current => {
+          if (!offset) return value;
+          const loadedIds = new Set(current.events.map(row => row.event_id).filter(Boolean));
+          return { ...value, events: [...current.events, ...value.events.filter(row => !loadedIds.has(row.event_id))] };
+        });
+      }
+    } catch (error) {
+      if (read === latestRead.current) setHistoryError(error.message);
+    } finally {
+      if (read === latestRead.current) setHistoryBusy(false);
+    }
+  }, [orderId]);
+  useEffect(() => {
+    void readHistory();
+    return () => { latestRead.current += 1; };
+  }, [readHistory]);
   const audit = history.total == null ? view.audit : history.events;
   return <InlineDisclosure className="operator-insights" open><summary>주문 조사 내역 · 마지막 대조</summary><p>{view.reason}</p><dl><div><dt>주문 기록 갱신</dt><dd>{stamp(view.lastUpdated)}</dd></div><div><dt>이 주문의 마지막 체결 이벤트</dt><dd>{stamp(view.lastExecution)}</dd></div><div><dt>전체 계좌 마지막 대조</dt><dd>{stamp(view.lastAccountReconciliation)} · 이 주문의 접수·취소 확정과는 별개</dd></div><div><dt>다음 재시도 기록</dt><dd>{view.nextRetry && view.nextRetry !== '-' ? stamp(view.nextRetry) : '예약 근거 없음'}</dd></div></dl>{audit.length ? <div className="operator-table-scroll" role="region" aria-label="저장 조사 기록 스크롤" tabIndex={0}>
     <table aria-label="저장 조사 기록"><thead><tr><th scope="col">시각</th><th scope="col">조사 내용</th></tr></thead>
@@ -266,7 +277,16 @@ export function OrderInvestigation({ snapshot, order }) {
         <td>{stamp(row.timestamp || row.occurred_at)}</td><td>{row.message || row.detail || row.reason}</td>
       </tr>)}</tbody>
     </table>
-  </div> : <p>이 주문 번호에 직접 연결된 저장 조사 기록이 없습니다.</p>}{history.total != null && <small>저장 조사 기록 {audit.length}/{history.total}건</small>}{history.nextOffset != null && <button type="button" className="secondary-button" disabled={historyBusy} onClick={loadOlder}>이전 조사 기록 더 보기</button>}{historyError && <p>{historyError}</p>}<small>미확정 결과는 새 주문으로 재전송하지 말고 기존 상태 대조 절차로 확인하세요.</small></InlineDisclosure>;
+  </div> : history.total === 0 ? <p>이 주문 번호에 직접 연결된 저장 조사 기록이 없습니다.</p> : !orderId && <p>저장 조사 기록을 찾을 주문 번호가 없습니다.</p>}
+    {history.total != null && <small>저장 조사 기록 {audit.length}/{history.total}건</small>}
+    {historyBusy && <p role="status">조사 기록을 읽는 중입니다.</p>}
+    {historyError && <p role="alert">저장 조사 기록을 읽지 못했습니다. {historyError}</p>}
+    {orderId && <div className="operator-note-actions">
+      {history.nextOffset != null && <button type="button" className="secondary-button" disabled={historyBusy} onClick={() => readHistory(history.nextOffset)}>이전 조사 기록 더 보기</button>}
+      <button type="button" className="secondary-button" disabled={historyBusy} onClick={() => readHistory()}>{history.total == null && historyError ? '조사 기록 다시 읽기' : '조사 기록 새로 읽기'}</button>
+    </div>}
+    <small>미확정 결과는 새 주문으로 재전송하지 말고 기존 상태 대조 절차로 확인하세요.</small>
+  </InlineDisclosure>;
 }
 export function OperatorNoteEditor({ recordKey }) {
   const [note,setNote] = useState(null), [text,setText] = useState(''), [message,setMessage] = useState(''), [busy,setBusy] = useState(false);

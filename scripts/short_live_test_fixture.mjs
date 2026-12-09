@@ -93,6 +93,7 @@ try {
   await hourly.check();
   const readsBeforeNavigation=await page.evaluate(() => window.__shortLiveFixture.catalogReads());
   await page.getByRole('button',{name:'실시간 감시 열기',exact:true}).click();
+  await page.getByRole('tab',{name:'주문 연결 시험',exact:true}).click();
   await page.getByRole('button',{name:'시험 설정·시작·중지',exact:true}).click();
   assert.equal(await hourly.isChecked(),true);
   assert.equal(await page.evaluate(() => window.__shortLiveFixture.catalogReads()),readsBeforeNavigation);
@@ -109,7 +110,27 @@ try {
   await page.getByRole("button", { name: "선택 해제 소액 배정금 100% 기능시험 · BTCUSDT · 1h", exact: true }).click();
   assert.deepEqual(await page.evaluate(() => window.__shortLiveFixture.calls), []);
   report.checks.push("hourly bounded shortcut is filter-only; hidden selections remain visible and removable");
-  await page.getByRole("checkbox", { name: "시험 대상 화면검사 전용 전략", exact: true }).check();
+  const daily = page.getByRole("checkbox", { name: "시험 대상 화면검사 전용 전략", exact: true });
+  const prepare = page.getByRole("button", { name: "자료·계좌 준비 검사 (주문 없음)", exact: true });
+  await daily.check();
+  await page.evaluate(() => {
+    const source = window.__shortLiveFixture.state().catalog.candidates;
+    window.__removedFixtureCandidate = source.shift();
+  });
+  await page.getByRole("button", { name: "전략 목록 새로 확인", exact: true }).click();
+  await page.getByText("선택 원본 미확인", { exact: true }).waitFor();
+  assert.equal(await prepare.isDisabled(), true, "Missing selection must disable preparation before clicking");
+  assert.equal(await page.getByText(/필터 밖에 있는 선택도 준비 검사에 포함됩니다/).count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.__shortLiveFixture.calls), []);
+  await page.screenshot({ path: join(output, "missing-selection.png"), fullPage: true });
+  report.screenshots.push("missing-selection.png");
+  await page.getByRole("button", { name: "선택 해제 미확인 원본", exact: true }).click();
+  await page.evaluate(() => {
+    window.__shortLiveFixture.state().catalog.candidates.unshift(window.__removedFixtureCandidate);
+  });
+  await page.getByRole("button", { name: "전략 목록 새로 확인", exact: true }).click();
+  await daily.check();
+  report.checks.push("a removed strategy remains visible for cleanup and blocks preparation until resolved");
   await page.evaluate(() => window.__shortLiveFixture.holdNextSnapshot());
   await page.getByRole("button", { name: "실행 상태 새로 확인", exact: true }).click();
   await page.waitForFunction(() => window.__shortLiveFixture.snapshotHeld());

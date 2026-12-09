@@ -118,7 +118,10 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
   const selectedCandidates = snapshot.catalog.filter((row) => selection.includes(row.selectionKey));
   const hasFutures = selectedCandidates.some((row) => row.routes.includes("BINANCE_USDM_FUTURES"));
   const futuresPolicyValid = !hasFutures || normalizeShortLiveFuturesPolicy(futuresPolicy) !== null;
-  const hiddenSelectionCount = selection.filter((key) => !visibleCandidates.some((row) => row.selectionKey === key)).length;
+  const unresolvedSelections = new Set(selection.filter((key) => selectedCandidates.filter((row) => row.selectionKey === key).length !== 1));
+  const hiddenSelectionCount = selection.filter((key) => !unresolvedSelections.has(key)
+    && !visibleCandidates.some((row) => row.selectionKey === key)).length;
+  const canPrepare = !locked && fresh && catalogReady && selection.length > 0 && !unresolvedSelections.size && futuresPolicyValid;
   const visiblePreparation = busy === "prepare" ? null : snapshot.prepared;
   const preparationWindow = shortLivePreparationWindow(snapshot.prepared, now);
   const preparationValid = preparationWindow.status === "VALID";
@@ -236,11 +239,11 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
     setFuturesLeverage(String(previousSelection.futuresPolicy?.leverage ?? 1));
     setFuturesStopLossPercent(previousSelection.futuresPolicy ? String(previousSelection.futuresPolicy.stopLossPercent) : "");
     setPreparedSelection(""); setPreparedAuthority(""); setError("");
-    setMessage("이전 전략·시간·선물 설정을 다시 선택했습니다. 계좌·시세 새로 확인을 눌러 현재 조건을 검사해 주세요.");
+    setMessage("이전 설정을 다시 선택했습니다. 자료·계좌 준비 검사로 현재 조건을 확인해 주세요.");
   }
 
   async function prepare() {
-    if (locked || !fresh || !catalogReady || mutationPending.current) return;
+    if (!canPrepare || mutationPending.current) return;
     let body;
     try { body = buildShortLivePrepare(snapshot.catalog, selection, { ...SHORT_LIVE_DEFAULTS, durationHours, futuresPolicy }); }
     catch (failure) { setError(failure.message); return; }
@@ -411,6 +414,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
           const row = matches.length === 1 ? matches[0] : null;
           return <li key={key}><span><strong>{row?.label || "선택 원본 미확인"}</strong><span className="short-live-meta">{row ? `${row.timeframes.join(" · ")} · ${kindLabel(row.kind)} · ${row.symbols.join(" · ")}` : "원본을 정확히 하나로 확인하지 못했습니다. 해제 후 다시 선택해 주세요."}</span></span><button type="button" className="secondary-button" disabled={locked} onClick={() => changeSelection(key)} aria-label={`선택 해제 ${row?.label || "미확인 원본"}`}>해제</button></li>;
         })}</ul>}
+        {catalogReady && unresolvedSelections.size > 0 && <p className="short-live-error" role="status">준비 검사 전에 확인할 수 없는 선택 {unresolvedSelections.size}개를 해제하세요.</p>}
         {hiddenSelectionCount > 0 && <p className="short-live-meta">필터 밖에 있는 선택도 준비 검사에 포함됩니다. 목록을 바꿔도 선택은 유지됩니다.</p>}
       </div>
       {catalogReady && <details className="short-live-details"><summary>전체 24조합의 후보·연결 현황</summary><div className="short-live-table-wrap"><table><thead><tr><th>경로</th><th>시간봉</th><th>유형</th><th>후보 / 준비 가능</th><th>현재 차단 사유</th></tr></thead><tbody>{coverage.map((row) => <tr key={`${row.route}:${row.timeframe}:${row.kind}`}><td>{row.routeLabel}</td><td>{row.timeframe}</td><td>{kindLabel(row.kind)}</td><td>{row.count} / {row.availableCount}</td><td>{row.blockers.length ? [...new Set(row.blockers.map(shortLiveBlockerLabel))].join(" · ") : "선택 후 현재 잔고·주문 조건 재검사"}</td></tr>)}</tbody></table></div></details>}
@@ -432,7 +436,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
         {!futuresPolicyValid && <p className="short-live-error" role="status">레버리지와 보호 손절 가격 거리를 입력해 주세요. 손절 거리는 0%보다 크고 100÷레버리지%보다 작아야 하며, 실제 청산가·증거금 조건은 서버가 추가 검사합니다. 기존 50% 손절은 2배·10배에서 사용할 수 없으며 자동으로 다른 값으로 바꾸지 않습니다.</p>}
       </fieldset>}
       <p>선택 {selection.length}개 · {durationHours}시간 · 자동 재시도 없음</p>
-      <button type="button" className="primary-button" onClick={prepare} disabled={locked || !fresh || !catalogReady || selection.length === 0 || !futuresPolicyValid}>{busy === "prepare" ? "과거 자료·계좌·시세 준비 중…" : "자료·계좌 준비 검사 (주문 없음)"}</button>
+      <button type="button" className="primary-button" onClick={prepare} disabled={!canPrepare}>{busy === "prepare" ? "과거 자료·계좌·시세 준비 중…" : "자료·계좌 준비 검사 (주문 없음)"}</button>
       {visiblePreparation?.historyPreparation && <details className="ts-disclosure"><summary className="ts-disclosure-summary">과거 자료 준비 · {visiblePreparation.historyPreparation.ready ? '완료' : '확인 필요'}</summary><div className="ts-disclosure-body"><ul>{visiblePreparation.historyPreparation.streams?.map(row => <li key={`${row.provider}:${row.symbol}:${row.timeframe}`}>{row.symbol} · {row.timeframe} · {row.observedBars}/{row.requiredBars}봉 · {row.status === 'COMPLETE' ? '준비됨' : '자료 부족'}</li>)}</ul><p className="short-live-meta">공유 자료를 먼저 사용하고 부족한 구간만 수집합니다. 과거 자료를 실시간 평가 횟수로 계산하지 않습니다.</p></div></details>}
       <p className="short-live-meta">선택한 거래소 API에서 현재 잔고·보유 자산·미체결·시세를 다시 읽습니다. 주문이나 자금 이동은 하지 않습니다.</p>
       {visiblePreparation && !preparedScopeMatches && <p className="short-live-meta" role="status">아래는 마지막 준비 범위의 결과입니다. 현재 선택과 다르므로, 이전 설정을 다시 선택하거나 현재 범위로 새로 검사해 주세요.</p>}

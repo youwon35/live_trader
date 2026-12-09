@@ -16,6 +16,16 @@ export function runtimeForDeployment(runtime = {}, context = {}) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+export function runtimeActionInProgress(actions, scope, kind) {
+  return actions.some((action) => {
+    if ((kind && action.kind !== kind) || action.profileId !== scope.profileId) return false;
+    if (action.runtimeId && scope.runtimeId) return action.runtimeId === scope.runtimeId;
+    if (action.deploymentId && scope.deploymentId) return action.deploymentId === scope.deploymentId;
+    // A profile-wide action may resolve to any deployment in that profile.
+    return true;
+  });
+}
+
 export function runningDeploymentIds(runtime = {}) {
   return [...new Set(runtimeRows(runtime).filter((row) => row.running === true)
     .map((row) => row.deploymentId).filter(Boolean))];

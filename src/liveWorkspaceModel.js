@@ -688,14 +688,14 @@ export function classifyRetryRequest(request = {}) {
   return { ...RETRY_MATRIX.find((row) => row.id === id), request: { operation, outcome, phase, method } };
 }
 
-function identifierSet(value) {
+function localOrderIdentifiers(value) {
   return new Set([
     firstText(value, ["orderId", "order_id"]),
     firstText(value, ["omsOrderId", "oms_order_id"]),
-    firstText(value, ["brokerOrderId", "broker_order_id"]),
+    firstText(value, ["clientOrderId", "client_order_id"]),
     firstText(value, ["traceId", "trace_id"]),
     firstText(value, ["idempotencyKey", "idempotency_key"]),
-  ].filter(Boolean));
+  ].filter((id) => id && !["-", "—", "--"].includes(id)));
 }
 
 function timelineStage(value) {
@@ -727,10 +727,36 @@ function timelineEntry(value, index, synthetic = false) {
   };
 }
 
-function eventMatchesOrder(event, orderIdentifiers) {
-  if (!orderIdentifiers.size) return true;
-  const eventIdentifiers = identifierSet(event);
-  return [...eventIdentifiers].some((identifier) => orderIdentifiers.has(identifier));
+function executionSymbol(value, broker) {
+  const symbol = firstText(value, ["symbol"]).toUpperCase();
+  return broker === "kis" ? symbol.replace(/^(\d{6})\.(KS|KQ)$/, "$1") : symbol;
+}
+
+export function orderExecutionEvents(order, events) {
+  const broker = firstText(order, ["brokerId", "broker_id"]).toLowerCase();
+  const symbol = executionSymbol(order, broker);
+  const localIds = localOrderIdentifiers(order);
+  const brokerOrderId = firstText(order, ["brokerOrderId", "broker_order_id"]);
+  const brokerOrderKey = firstText(order, ["brokerOrderKey", "broker_order_key"]);
+  return asArray(events).filter((event) => {
+    const eventBroker = firstText(event, ["brokerId", "broker_id"]).toLowerCase();
+    const eventSymbol = executionSymbol(event, eventBroker || broker);
+    if ((broker && eventBroker && broker !== eventBroker) || (symbol && eventSymbol && symbol !== eventSymbol)) return false;
+    const eventOrderKey = firstText(event, ["brokerOrderKey", "broker_order_key"], firstText(event?.raw, ["broker_order_key"]));
+    if (brokerOrderKey && eventOrderKey && brokerOrderKey !== eventOrderKey) return false;
+    if ([...localOrderIdentifiers(event)].some((id) => localIds.has(id))) return true;
+    if (!broker || broker !== eventBroker || !symbol || symbol !== eventSymbol) return false;
+    // KIS order numbers repeat across trading days and branches.
+    if (broker === "kis") return Boolean(brokerOrderKey && eventOrderKey === brokerOrderKey);
+    return Boolean(brokerOrderId && !["-", "—", "--"].includes(brokerOrderId)
+      && brokerOrderId === firstText(event, ["brokerOrderId", "broker_order_id"]));
+  });
+}
+
+export function isOrderFillEvent(event) {
+  const state = normalizedToken(firstText(event, ["state", "status"]));
+  const quantity = Number(event?.quantity);
+  return ["filled", "partially_filled", "trade"].includes(state) && Number.isFinite(quantity) && quantity > 0;
 }
 
 function orderHasBrokerSubmission(order) {
@@ -745,10 +771,8 @@ function unknownSubmitResult(order) {
 }
 
 export function projectOrderTimeline(order = {}, events = []) {
-  const identifiers = identifierSet(order);
-  const rows = asArray(events)
-    .filter((event) => eventMatchesOrder(event, identifiers))
-    .map((event, index) => timelineEntry(event, index));
+  const orderEvents = orderExecutionEvents(order, events);
+  const rows = orderEvents.map((event, index) => timelineEntry(event, index));
   const createdAt = firstText(order, ["createdAt", "created_at", "time"]);
   rows.push(timelineEntry({ stage: "ORDER_CREATED", time: createdAt, reason: firstText(order, ["reason"]) }, rows.length, true));
   if (order?.risk_report || order?.riskReport || ["risk_blocked", "adapter_blocked"].includes(normalizedToken(order?.state))) {
@@ -778,6 +802,7 @@ export function projectOrderTimeline(order = {}, events = []) {
     unknownSubmitResult: unknownSubmitResult(order),
     directRetryAllowed: !unknownSubmitResult(order) && order?.retryable === true,
     timeline: unique.map(({ index, ...row }) => row),
+    fillEvents: orderEvents.filter(isOrderFillEvent),
   };
 }
 

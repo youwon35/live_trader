@@ -23,7 +23,7 @@ import { createSnapshotResponseGate, createSnapshotReadCoordinator, initialAccou
 import { environmentStatus, ordinaryEntryStatus, ordinaryRuntimeActive, ordinaryRuntimeKnown, activeOrderCountLabel, brokerAccountObservation } from "./statusTruth.js";
 import { RunningSelection, PreflightChanges, NoOrderExplanation, StopEffects, ReconciliationEvidence, CapitalAllowance, DeploymentChanges, OrderInvestigation, OperatorNoteEditor } from "./OperatorInsights.jsx";
 import DirectStrategyPanel from "./DirectStrategyPanel";
-import { runtimeRows, runtimeForDeployment, runtimeModeForDeployment, runningDeploymentIds, artifactIsRunning } from "./runtimeSelection.js";
+import { runtimeRows, runtimeForDeployment, runtimeModeForDeployment, runningDeploymentIds, artifactIsRunning, runtimeActionInProgress } from "./runtimeSelection.js";
 import { kisStopCleanupView, kisCleanupBlocksStart, kisManualStartPathSupported } from "./kisStopCleanup.js";
 import { KIS_PREPARATION_LABELS, kisSessionStatusMessage } from "./kisNativePreparation.js";
 import KisNativePreparationPanel from "./KisNativePreparationPanel.jsx";
@@ -134,6 +134,7 @@ import {
   buildRetryMatrix,
   projectAccountReconciliation,
   projectExecutionQuality,
+  isOrderFillEvent,
   projectOrderTimeline,
 } from "./liveWorkspaceModel";
 import {
@@ -1675,6 +1676,8 @@ function App() {
   const [safetyConfirmation, setSafetyConfirmation] = useState(null);
   const [kisPreparationViews, setKisPreparationViews] = useState({});
   const [marketGapViews, setMarketGapViews] = useState({});
+  const [runtimeActions, setRuntimeActions] = useState([]);
+  const [runtimeActionFailures, setRuntimeActionFailures] = useState([]);
   const [kisInitializationMethod, setKisInitializationMethod] = useState("REVIEWED_REST");
   const [kisInitializationCutoff, setKisInitializationCutoff] = useState("");
   const [appearance, setAppearance] = useState(readAppearance);
@@ -1700,6 +1703,7 @@ function App() {
   const startupAccountReadRef = useRef(null);
   if (!startupAccountReadRef.current) startupAccountReadRef.current = createStartupAccountRead();
   const snapshotSafetyEpochRef = useRef(0);
+  const runtimeActionsRef = useRef([]);
   const accountSwitchInFlightRef = useRef(false);
   const emergencyActionInFlightRef = useRef("");
   const emergencyStopButtonRef = useRef(null);
@@ -2049,10 +2053,40 @@ function App() {
     }
   }
 
-  async function runRuntimeStart(profileId, mode, selectionContext = deploymentContext, batchContext = null) {
-    const result = await performRuntimeStart(profileId, mode, selectionContext, batchContext);
-    setNotificationState(current => recordLiveStartResult(current, result, { ...selectionContext, mode }));
-    return result;
+  async function runRuntimeAction(kind, scope, action) {
+    if (runtimeActionInProgress(runtimeActionsRef.current, scope, kind === "stop" ? "stop" : undefined)) {
+      return { ok: false, busy: true, reason: "같은 운용의 요청을 확인 중입니다." };
+    }
+    setRuntimeActionFailures((current) => current.filter((failure) => !runtimeActionInProgress([failure], scope)));
+    const pending = { ...scope, kind };
+    runtimeActionsRef.current = [...runtimeActionsRef.current, pending];
+    setRuntimeActions(runtimeActionsRef.current);
+    try {
+      const result = await action();
+      if (result?.ok === false && !result.cancelled) {
+        const reason = result.reason || (kind === "start" ? "시작 결과를 확인하지 못했습니다." : "중지 결과를 확인하지 못했습니다.");
+        setRuntimeActionFailures((current) => [...current, { ...pending, reason }]);
+      }
+      return result;
+    } finally {
+      runtimeActionsRef.current = runtimeActionsRef.current.filter((row) => row !== pending);
+      setRuntimeActions(runtimeActionsRef.current);
+    }
+  }
+
+  function runRuntimeStart(profileId, mode, selectionContext = deploymentContext, batchContext = null) {
+    return runRuntimeAction("start", { profileId, deploymentId: selectionContext.id }, async () => {
+      const result = await performRuntimeStart(profileId, mode, selectionContext, batchContext);
+      setNotificationState(current => recordLiveStartResult(current, result, { ...selectionContext, mode }));
+      return result;
+    });
+  }
+
+  function runRuntimeStop(profileId, runtimeId = "", deploymentId = "", brokerId = "") {
+    return runRuntimeAction("stop", { profileId, runtimeId, deploymentId }, () =>
+      runAction(() => stopContinuousRuntime(profileId, { runtimeId, deploymentId, brokerId }),
+        { preserveSnapshotWithoutPayload: true }),
+    );
   }
 
   async function performRuntimeStart(profileId, mode, selectionContext, batchContext) {
@@ -2060,7 +2094,7 @@ function App() {
     const args = [profileId, mode, selectionContext.portfolioId, selectionContext.id, selectionContext.strategyId];
     const brokerId = String(selectionContext.brokerId || "").toLowerCase();
     if (profileId === "crypto" && mode === "MONITOR" && args.slice(2).every((value) => value === "") && !batchContext) {
-      return runAction(() => startContinuousRuntime(...args));
+      return runAction(() => startContinuousRuntime(...args), { preserveSnapshotWithoutPayload: true });
     }
     if (profileId === "crypto") {
       try {
@@ -2068,7 +2102,7 @@ function App() {
           portfolio_id: args[2], deployment_id: args[3], strategy_id: args[4] }, {
           accountKey: selectionContext.accountId || selectionContext.id,
           label: selectionContext.portfolioName || selectionContext.name || "선택한 코인 구성",
-          continueStart: (marketGapPreparationId) => runAction(() => startContinuousRuntime(...args, { marketGapPreparationId, batchContext }), { preserveSnapshotWithoutPayload: Boolean(batchContext) }),
+          continueStart: (marketGapPreparationId) => runAction(() => startContinuousRuntime(...args, { marketGapPreparationId, batchContext }), { preserveSnapshotWithoutPayload: true }),
         });
       } catch (err) {
         const cancelled = err?.code === "MARKET_GAP_CANCELLED";
@@ -2077,7 +2111,7 @@ function App() {
 
       }
     }
-    if (profileId !== "stock" || brokerId === "toss" || !["SMALL_LIVE", "FULL_LIVE"].includes(mode)) return runAction(() => startContinuousRuntime(...args, { batchContext, brokerId }), { preserveSnapshotWithoutPayload: Boolean(batchContext) });
+    if (profileId !== "stock" || brokerId === "toss" || !["SMALL_LIVE", "FULL_LIVE"].includes(mode)) return runAction(() => startContinuousRuntime(...args, { batchContext, brokerId }), { preserveSnapshotWithoutPayload: true });
     if (emergencyActionInFlightRef.current) return { ok: false, reason: "emergency-action-in-progress" };
     const safetyEpoch = snapshotSafetyEpochRef.current;
     const responseToken = snapshotResponseGateRef.current.begin();
@@ -2643,7 +2677,9 @@ function App() {
           onChecklistChange={(key, value) => runAction(() => setChecklistItem(key, value))}
           onValidationEvaluate={(candidateId) => runAction(() => evaluateValidationSmallLive(candidateId))}
           onRuntimeStart={runRuntimeStart}
-          onRuntimeStop={(profileId, runtimeId = "", deploymentId = "", brokerId = "") => runAction(() => stopContinuousRuntime(profileId, { runtimeId, deploymentId, brokerId }))}
+          onRuntimeStop={runRuntimeStop}
+          runtimeActions={runtimeActions}
+          runtimeActionFailures={runtimeActionFailures}
           onStrategyLifecycle={(strategy, action) => runAction(() => setStrategyLifecycle(strategy, action))}
           onWatchdog={() => runAction(runWatchdog)}
           onTestIntent={() => runAction(submitTestIntent)}
@@ -2751,12 +2787,13 @@ function dateStamp(date = new Date()) {
   return date.toISOString().replace(/[-:]/g, "").slice(0, 15);
 }
 
-function ExecutionEventTable({ events, label }) {
+function ExecutionEventTable({ events, label, showBroker = false }) {
   return <div className="live-activity-table tower-activity-table" role="region" aria-label={label + " 스크롤"} tabIndex={0}>
     <table aria-label={label}>
-      <thead><tr><th scope="col">시각</th><th scope="col">종목 · 방향</th><th scope="col">수량 · 가격</th><th scope="col">상태</th></tr></thead>
+      <thead><tr><th scope="col">시각</th>{showBroker && <th scope="col">거래소</th>}<th scope="col">종목 · 방향</th><th scope="col">수량 · 가격</th><th scope="col">상태</th></tr></thead>
       <tbody>{events.slice(0, 30).map((event, index) => <tr key={event.event_id || index}>
         <td>{formatAuditTime({ timestamp: event.occurred_at })}</td>
+        {showBroker && <td>{event.broker_id || "—"}</td>}
         <td>{event.symbol || "—"} · {event.side || "—"}</td>
         <td>{event.quantity ?? "—"} @ {event.price ?? "—"}</td>
         <td><StatusPill tone={orderStateTone(event.state)}>{orderStateLabel(event.state)}</StatusPill></td>
@@ -2827,6 +2864,8 @@ function WorkspaceContent({
   onValidationEvaluate,
   onRuntimeStart,
   onRuntimeStop,
+  runtimeActions,
+  runtimeActionFailures,
   onStrategyLifecycle,
   onWatchdog,
   onTestIntent,
@@ -2898,6 +2937,8 @@ function WorkspaceContent({
           onRuntimeStart={onRuntimeStart}
           kisPreparationViews={kisPreparationViews}
           onRuntimeStop={onRuntimeStop}
+          runtimeActions={runtimeActions}
+          runtimeActionFailures={runtimeActionFailures}
           onOpenReconciliation={() => {
             setOpenAccountReconciliation(true);
             onNavigate("accounts");
@@ -3437,13 +3478,8 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
   const quality = projectExecutionQuality(orders, events, calibration);
   const orderRows = useMemo(
     () => orders.map((order, index) => ({
-      key: String(
-        order.order_id
-        || order.client_order_id
-        || order.idempotency_key
-        || order.broker_order_id
-        || "order-" + index,
-      ),
+      key: [order.broker_id, order.symbol, order.order_id || order.client_order_id
+        || order.idempotency_key || order.broker_order_key || order.broker_order_id || "order-" + index].join("|"),
       order,
     })),
     [orders],
@@ -3478,19 +3514,7 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
   }, [brokerFilter, context.id, orderRows, query, stateFilter]);
   const selectedRow = visibleOrderRows.find((row) => row.key === selectedOrderKey) || visibleOrderRows[0] || null;
   const selected = selectedRow?.order || null;
-  const selectedEvents = useMemo(() => {
-    if (!selected) return [];
-    const selectedIds = new Set(
-      [selected.order_id, selected.broker_order_id, selected.client_order_id]
-        .map((value) => String(value || ""))
-        .filter(Boolean),
-    );
-    return events.filter((event) => (
-      [event.order_id, event.broker_order_id, event.client_order_id]
-        .map((value) => String(value || ""))
-        .some((value) => value && selectedIds.has(value))
-    ));
-  }, [events, selected]);
+  const recentFills = events.filter(isOrderFillEvent);
   const handleExportOrders = () => {
     const exportRows = buildOrderCsvRows(visibleOrderRows, context.id, formatAuditTime);
     downloadCsv(ORDER_CSV_COLUMNS, exportRows, `live-trader-orders-${dateStamp()}.csv`);
@@ -3507,7 +3531,7 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
       </tr>
     </thead>
   );
-  const recentEventsTitle = orders.length ? "최근 체결 이벤트" : "주문과 연결되지 않은 체결 이벤트";
+  const recentEventsTitle = "전체 최근 체결 이벤트";
   return (
     <section className="order-execution-layout ts-layout-stack">
       <section className="panel order-ledger-panel">
@@ -3539,9 +3563,9 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
           items={visibleOrderRows}
           listAriaLabel="주문 상태 원장 목록"
           onSelectedKeyChange={(key) => setSelectedOrderKey(String(key))}
-          renderDetail={({ order }) => {
+          renderDetail={({ order, key }) => {
             const timelineProjection = projectOrderTimeline(order, events);
-            const orderEvents = selectedEvents;
+            const orderEvents = timelineProjection.fillEvents;
             return (
               <>
                 <section className="order-detail-summary" aria-label="주문 식별 정보">
@@ -3556,7 +3580,7 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
                     <div><dt>위험</dt><dd>{order.risk_report?.can_submit === true ? "승인" : order.risk_report?.can_submit === false ? "차단" : "미확인"}</dd></div>
                   </dl>
                 </section>
-                <OrderInvestigation key={`${order.broker_id}:${order.order_id}:${order.updated_at || ""}`} snapshot={snapshot} order={order} />
+                <OrderInvestigation key={key} snapshot={snapshot} order={order} />
                 <section className="order-detail-section order-timeline-section">
                   <header><h4>주문 타임라인</h4><span>{timelineProjection.timeline.length}건</span></header>
                   {timelineProjection.timeline.length ? (
@@ -3577,7 +3601,7 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
                   <header><h4>체결 원장</h4><span>{orderEvents.length}건</span></header>
                   {orderEvents.length
                     ? <ExecutionEventTable events={orderEvents} label="선택한 주문의 체결 원장" />
-                    : <EmptyRow text="선택한 주문에 연결된 체결이 없습니다." />}
+                    : <EmptyRow text="최근 기록에서 이 주문에 연결된 체결이 없습니다." />}
                 </section>
               </>
             );
@@ -3628,9 +3652,9 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
           )}
           toolbarAriaLabel="주문 검색 및 필터"
         />
-        {!selected && events.length > 0 && (
-          <CompactDisclosure title={recentEventsTitle} badge={`${events.length}건`}>
-            <ExecutionEventTable events={events} label={recentEventsTitle} />
+        {recentFills.length > 0 && (
+          <CompactDisclosure title={recentEventsTitle} badge={`${recentFills.length}건`}>
+            <ExecutionEventTable events={recentFills} label={recentEventsTitle} showBroker />
           </CompactDisclosure>
         )}
       </section>
@@ -5706,6 +5730,8 @@ function AutomationLauncherPanel({
   onRuntimeStart,
   kisPreparationViews = {},
   onRuntimeStop,
+  runtimeActions = [],
+  runtimeActionFailures = [],
   runtime,
   soakReport,
 }) {
@@ -5813,6 +5839,15 @@ function AutomationLauncherPanel({
   const profileRuntime = runtimeForDeployment(runtime, deploymentContext) || {};
   const runtimeForProfile = profileRuntime?.profileId === activeProfile.id;
   const runtimeRunning = Boolean(profileRuntime?.running && runtimeForProfile);
+  const selectedRuntimeScope = {
+    profileId: activeProfile.id, runtimeId: profileRuntime.runtimeId, deploymentId: deploymentContext?.id,
+  };
+  const starting = runtimeActionInProgress(runtimeActions, selectedRuntimeScope, "start");
+  const stopping = runtimeActionInProgress(runtimeActions, selectedRuntimeScope, "stop");
+  const quickStartPending = runtimeActionInProgress(runtimeActions, { profileId: "crypto" });
+  const relevantFailures = runtimeActionFailures.filter((failure) =>
+    runtimeActionInProgress([failure], selectedRuntimeScope)
+    || accountRuntimes.some((row) => runtimeActionInProgress([failure], row)));
   const runtimeTone = runtimeRunning
     ? profileRuntime.phase === "DEGRADED" ? "warning" : "success"
     : profileRuntime?.phase === "FAILED" ? "danger" : "neutral";
@@ -5844,20 +5879,30 @@ function AutomationLauncherPanel({
   return (
     <section className={`panel automation-panel ${className}`.trim()}>
       <PanelHeader title="계좌별 포트폴리오 자동화" />
+      {relevantFailures.map((failure) => (
+        <div key={`${failure.kind}:${failure.profileId}:${failure.deploymentId}:${failure.runtimeId}`}
+          {...semanticSurfaceProps("danger", "continuous-runtime-status")} role="alert">
+          <strong>{failure.kind === "start" ? "운용 시작 확인 실패" : "운용 중지 확인 실패"}</strong>
+          {failure.deploymentId && failure.deploymentId !== selectedRuntimeScope.deploymentId && <span>{failure.deploymentId}</span>}
+          <span>{failure.reason}</span>
+        </div>
+      ))}
       {accountRuntimes.length > 0 && (
         <div className="runtime-account-list" aria-label="실행 중인 계좌별 포트폴리오">
-          {accountRuntimes.map((row) => (
-            <div className="runtime-deployment-binding" key={row.runtimeId || row.deploymentId || row.profileId}>
+          {accountRuntimes.map((row) => {
+            const stopPending = runtimeActionInProgress(runtimeActions, row, "stop");
+            return <div className="runtime-deployment-binding" key={row.runtimeId || row.deploymentId || row.profileId}>
               <strong>{row.brokerId || row.profileId} · {row.portfolioId || row.requestedStrategyId || "관찰"}</strong>
               <StatusPill tone={row.phase === "DEGRADED" ? "warning" : "success"}>{liveRuntimeModeLabel(row.mode)} · {row.phase}</StatusPill>
               <RuntimeSharedCashStatus observation={row.sharedCashRebalance} />
               <RuntimeSharedCashExecution execution={row.sharedCashExecution} onOpenReconciliation={onOpenReconciliation} />
               <button className="ts-action-button" type="button"
+                disabled={stopPending} aria-busy={stopPending}
                 onClick={() => onRuntimeStop(row.profileId, row.runtimeId || "", row.deploymentId || "", row.brokerId || "")}>
-                <CircleStop size={16} /><span>이 실행 중지</span>
+                <CircleStop size={16} /><span>{stopPending ? "중지 확인 중" : "이 실행 중지"}</span>
               </button>
-            </div>
-          ))}
+            </div>;
+          })}
         </div>
       )}
       {runtimeForProfile && !runtimeRunning && (
@@ -5897,8 +5942,9 @@ function AutomationLauncherPanel({
       {activeProfile.id === "crypto" && executionAvailability?.monitorSupported === true
         && !accountRuntimes.some((row) => row.profileId === "crypto") && (
           <button className="ts-action-button" type="button"
+            disabled={quickStartPending} aria-busy={quickStartPending}
             onClick={() => onRuntimeStart("crypto", "MONITOR", { portfolioId: "", id: "", strategyId: "" })}>
-            <Power size={16} /><span>최근 적격 코인 포트폴리오 관찰</span>
+            <Power size={16} /><span>{quickStartPending ? "관찰 상태 확인 중" : "최근 적격 코인 포트폴리오 관찰"}</span>
           </button>
       )}
       <div
@@ -5961,7 +6007,7 @@ function AutomationLauncherPanel({
                 className={`mode-button ts-action-button ${active ? "active" : ""}`}
                 data-action-status={active ? "success" : undefined}
                 aria-pressed={active}
-                disabled={runtimeRunning}
+                disabled={runtimeRunning || starting || stopping}
                 type="button"
                 key={mode.id}
                 onClick={() => setRequestedModes((current) => ({
@@ -5988,22 +6034,24 @@ function AutomationLauncherPanel({
           <button
             className="ts-action-button"
             type="button"
-            disabled={profileRuntime?.running || runtimeBindingBlocked || modeUnavailable || cleanupStartBlocked || preparingKis}
+            disabled={profileRuntime?.running || runtimeBindingBlocked || modeUnavailable || cleanupStartBlocked || preparingKis || starting || stopping}
+            aria-busy={Boolean(preparingKis || starting)}
             title={cleanupStartBlocked ? cleanupView.detail : modeUnavailable ? executionAvailability?.detail
               : kisManualStartPath ? "시작 조건을 모두 점검한 뒤 Windows 확인창에서 실행을 승인합니다." : undefined}
             onClick={() => onRuntimeStart(activeProfile.id, requestedMode)}
           >
             <Play size={16} />
-            <span>{preparingKis ? KIS_PREPARATION_LABELS[preparation.status] : `${liveRuntimeModeLabel(requestedMode)} 시작`}</span>
+            <span>{preparingKis ? KIS_PREPARATION_LABELS[preparation.status] : starting ? "시작 확인 중" : `${liveRuntimeModeLabel(requestedMode)} 시작`}</span>
           </button>
           <button
             className="ts-action-button"
             type="button"
-            disabled={!profileRuntime?.running}
+            disabled={!profileRuntime?.running || stopping}
+            aria-busy={stopping}
             onClick={() => onRuntimeStop(activeProfile.id, profileRuntime.runtimeId || "", profileRuntime.deploymentId || "", profileRuntime.brokerId || deploymentContext?.brokerId || "")}
           >
             <CircleStop size={16} />
-            <span>실행 중지</span>
+            <span>{stopping ? "중지 확인 중" : "실행 중지"}</span>
           </button>
         </div>
         <div className="automation-metrics">

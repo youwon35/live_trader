@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {runtimeRows, runtimeForDeployment, runtimeModeForDeployment, runningDeploymentIds, artifactIsRunning} from "../src/runtimeSelection.js";
+import {runtimeRows, runtimeForDeployment, runtimeModeForDeployment, runningDeploymentIds, artifactIsRunning, runtimeActionInProgress} from "../src/runtimeSelection.js";
 
 const binance = {running: true, profileId: "crypto", brokerId: "binance", deploymentId: "binance-equal", portfolioId: "portfolio-b", strategyIds: ["strategy-b"], mode: "SMALL_LIVE"};
 const upbit = {running: true, profileId: "crypto", brokerId: "upbit", deploymentId: "upbit-equal", portfolioId: "portfolio-u", strategyIds: ["strategy-u"], mode: "MONITOR"};
@@ -29,6 +29,19 @@ test("stopped or substring artifact identities are never marked running", () => 
 test("legacy snapshots remain exact and ambiguous aggregates are ignored", () => {
   assert.equal(runtimeForDeployment({profiles: {crypto: binance}}, {id: "binance-equal"}).brokerId, "binance");
   assert.deepEqual(runtimeRows({profiles: {crypto: {running: true, ambiguous: true}}}), []);
+});
+
+test("both stop buttons share one runtime request without blocking other accounts", () => {
+  const stop = {kind: "stop", profileId: "stock", deploymentId: "d-a", runtimeId: "runtime-a"};
+  const start = {kind: "start", profileId: "crypto", deploymentId: "d-b"};
+  const pending = [stop, start];
+  assert.equal(runtimeActionInProgress(pending, {...stop}, "stop"), true);
+  assert.equal(runtimeActionInProgress(pending, {profileId: "stock", deploymentId: "d-a"}, "stop"), true);
+  assert.equal(runtimeActionInProgress(pending, {...stop, runtimeId: "runtime-c"}, "stop"), false);
+  assert.equal(runtimeActionInProgress(pending, {profileId: "stock", deploymentId: "other"}, "stop"), false);
+  assert.equal(runtimeActionInProgress(pending, {...start}, "stop"), false);
+  assert.equal(runtimeActionInProgress(pending, {profileId: "crypto"}), true);
+  assert.equal(runtimeActionInProgress([start], {profileId: "crypto", deploymentId: "other"}), false);
 });
 
 test("environment header uses selected account mode/session and global MONITOR wins", async () => {

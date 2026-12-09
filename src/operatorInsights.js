@@ -1,3 +1,5 @@
+import { isOrderFillEvent, orderExecutionEvents } from './liveWorkspaceModel.js';
+
 // Display-only projections. No function here grants authority or dispatches an order.
 export const numberOrNull = value => value == null || value === '' || typeof value === 'boolean' || !Number.isFinite(Number(value)) ? null : Number(value);
 export const amount = value => numberOrNull(value) == null ? '미확인' : Number(value).toLocaleString('ko-KR', { maximumFractionDigits: 10 });
@@ -108,6 +110,6 @@ export function deploymentChanges(document = {}) {
 export function orderInvestigation(snapshot, order) {
   const matches = row => Boolean(order.order_id && (row.order_id === order.order_id || row.orderId === order.order_id)) && (!row.broker_id || row.broker_id === order.broker_id);
   const audit = array(snapshot.durable_audit).filter(matches);
-  const events = array(snapshot.execution_events?.recent).filter(matches);
+  const events = orderExecutionEvents(order, snapshot.execution_events?.recent ?? snapshot.program_ledger?.execution_events).filter(isOrderFillEvent);
   return { audit, events, lastExecution: events.map(row => row.occurred_at).filter(Boolean).sort().at(-1), lastAccountReconciliation: snapshot.reconciliation?.summary?.last_run, reason: order.reconciliation_warning || order.cancel_reconciliation || order.reason || '조사 사유 미기록', nextRetry: order.next_retry_at, lastUpdated: order.updated_at };
 }

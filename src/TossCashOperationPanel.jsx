@@ -193,6 +193,8 @@ function TossCashMonitor({ snapshot, state, error, now }) {
 
 export default function TossCashOperationPanel({ monitorOnly = false, progressOnly = false }) {
   const [items, setItems] = useState([]);
+  const [catalogState, setCatalogState] = useState({ status: "loading" });
+  const [catalogRevision, setCatalogRevision] = useState(0);
   const [selected, setSelected] = useState([]);
   const [budgets, setBudgets] = useState({ KR: 300000, US: 300000 });
   const [hours, setHours] = useState(6);
@@ -200,6 +202,7 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
   const [consent, setConsent] = useState(false);
   const [closeConsent, setCloseConsent] = useState(false);
   const [snapshot, setSnapshot] = useState(null);
+  const [preferencesLoading, setPreferencesLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busyAction, setBusyAction] = useState("");
@@ -216,7 +219,12 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
   const unresolved = snapshot?.unfinishedOwners || [];
   const locked = busy || active || preparing || unresolved.length > 0;
   const preparation = snapshot?.preparation;
-  const ready = state === "PREPARED" && preparation && preparation.expiresAt * 1000 > now && preparedRevision.current === scopeRevision.current;
+  const catalogReady = catalogState.status === "ready";
+  const selectedItems = items.filter(item => selected.includes(item.key));
+  const unresolvedSelections = selected.filter(key => selectedItems.filter(item => item.key === key).length !== 1);
+  const canPrepare = !locked && catalogReady && !preferencesLoading && selected.length > 0 && !unresolvedSelections.length && binding;
+  const ready = catalogReady && !unresolvedSelections.length && state === "PREPARED" && preparation
+    && preparation.expiresAt * 1000 > now && preparedRevision.current === scopeRevision.current;
   const invalidate = () => { scopeRevision.current += 1; preparedRevision.current = -1; setConsent(false); setNotice(""); };
 
   useEffect(() => {
@@ -245,15 +253,33 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
   useEffect(() => {
     if (monitorOnly) return undefined;
     let canceled = false;
-    Promise.allSettled([request(base + "catalog"), request(base + "preferences")]).then(results => {
+    request(base + "catalog").then(catalog => {
+      if (!catalog.ok || !Array.isArray(catalog.items)) throw new Error(catalog.reason || "전략 목록 응답을 확인할 수 없습니다.");
       if (canceled) return;
-      const [catalog, preferences] = results;
-      if (catalog.status === "fulfilled" && catalog.value.ok) setItems(catalog.value.items || []);
-      else setError(catalog.status === "rejected" ? catalog.reason.message : catalog.value.reason);
-      if (preferences.status === "fulfilled" && preferences.value.ok) { setBudgets(preferences.value.budgetKrwByMarket); setHours(preferences.value.durationHours); }
+      setItems(catalog.items);
+      setCatalogState({ status: "ready" });
+    }).catch(err => {
+      if (!canceled) setCatalogState({ status: "error", error: err.message });
+    });
+    return () => { canceled = true; };
+  }, [monitorOnly, catalogRevision]);
+
+  useEffect(() => {
+    if (monitorOnly) return undefined;
+    let canceled = false;
+    setPreferencesLoading(true);
+    request(base + "preferences").then(preferences => {
+      if (!canceled && preferences.ok) { setBudgets(preferences.budgetKrwByMarket); setHours(preferences.durationHours); }
+    }).catch(() => {}).finally(() => {
+      if (!canceled) setPreferencesLoading(false);
     });
     return () => { canceled = true; };
   }, [monitorOnly]);
+
+  function refreshCatalog() {
+    setCatalogState({ status: "loading" });
+    setCatalogRevision(revision => revision + 1);
+  }
 
   async function act(action, body) {
     if (submitted.current) return;
@@ -301,20 +327,27 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
       <details className="ts-disclosure toss-cash-options" open={!active && !preparing && !preparation}>
         <summary>전략·예산 설정 <span className="muted"> · {selected.length}개 선택 · {hours}시간</span></summary>
         <div className="toss-cash-fields">
-          <label>국내 운용 상한 (원)<input type="number" min="1" max="1000000000" value={budgets.KR} disabled={locked} onChange={e => { invalidate(); setBudgets({ ...budgets, KR: e.target.value }); }} /></label>
-          <label>미국 운용 상한 (원 상당)<input type="number" min="1" max="1000000000" value={budgets.US} disabled={locked} onChange={e => { invalidate(); setBudgets({ ...budgets, US: e.target.value }); }} /></label>
-          <label>운용 시간<input type="number" min="0.1" max="24" step="0.5" value={hours} disabled={locked} onChange={e => { invalidate(); setHours(e.target.value); }} /></label>
+          <label>국내 운용 상한 (원)<input type="number" min="1" max="1000000000" value={budgets.KR} disabled={locked || preferencesLoading} onChange={e => { invalidate(); setBudgets({ ...budgets, KR: e.target.value }); }} /></label>
+          <label>미국 운용 상한 (원 상당)<input type="number" min="1" max="1000000000" value={budgets.US} disabled={locked || preferencesLoading} onChange={e => { invalidate(); setBudgets({ ...budgets, US: e.target.value }); }} /></label>
+          <label>운용 시간<input type="number" min="0.1" max="24" step="0.5" value={hours} disabled={locked || preferencesLoading} onChange={e => { invalidate(); setHours(e.target.value); }} /></label>
         </div>
         <p className="muted">미국 예산은 준비할 때 실제 환율로 달러 상한을 고정합니다. 자동 환전은 하지 않습니다. Live·GPT가 같은 계좌·통화 예산을 중복 사용하지 않습니다.</p>
-        <button disabled={busy} onClick={() => act("preferences", { budgetKrwByMarket: budgets, durationHours: hours })}>다음 운용 예산 저장</button>
+        <button disabled={busy || preferencesLoading} onClick={() => act("preferences", { budgetKrwByMarket: budgets, durationHours: hours })}>다음 운용 예산 저장</button>
         <div className="toss-cash-targets" aria-label="주식 전략 선택">
-          {!items.length && <p className="muted">연결 가능한 주식 전략 인스턴스가 없습니다. Backtester에서 저장한 주식 전략 또는 주식 전용 포트폴리오를 확인하세요.</p>}
-          {items.map(item => <label className="toss-cash-check" key={item.key}><input type="checkbox" checked={selected.includes(item.key)} disabled={locked} onChange={e => { invalidate(); setSelected(e.target.checked ? [...selected, item.key] : selected.filter(k => k !== item.key)); }} /><span>{item.label}</span></label>)}
+          <button type="button" disabled={locked || catalogState.status === "loading"} onClick={refreshCatalog}>전략 목록 새로 확인</button>
+          {catalogState.status === "loading" && <p className="muted" role="status">전략 목록을 읽고 있습니다.</p>}
+          {catalogState.status === "error" && <p className="toss-cash-error" role="alert">전략 목록 조회: {message(catalogState.error)}</p>}
+          {catalogReady && !items.length && <p className="muted">연결 가능한 주식 전략 인스턴스가 없습니다. Backtester에서 저장한 주식 전략 또는 주식 전용 포트폴리오를 확인하세요.</p>}
+          {items.map(item => <label className="toss-cash-check" key={item.key}><input type="checkbox" checked={selected.includes(item.key)} disabled={locked || !catalogReady} onChange={e => { invalidate(); setSelected(e.target.checked ? [...selected, item.key] : selected.filter(k => k !== item.key)); }} /><span>{item.label}</span></label>)}
+          {catalogReady && unresolvedSelections.length > 0 && <div className="toss-cash-warning">
+            <p role="status">목록에서 확인할 수 없는 선택 {unresolvedSelections.length}개가 남아 있습니다.</p>
+            <button type="button" disabled={locked} onClick={() => { invalidate(); setSelected(values => values.filter(key => !unresolvedSelections.includes(key))); }}>확인할 수 없는 선택 해제</button>
+          </div>}
         </div>
         <label className="toss-cash-check"><input type="checkbox" checked={binding} disabled={locked} onChange={e => { invalidate(); setBinding(e.target.checked); }} /><span>선택한 주식 전략을 이번 운용에서는 토스 계좌에 연결합니다.</span></label>
       </details>
       <div className="toss-cash-actions">
-        <button disabled={locked || !selected.length || !binding} onClick={() => act("prepare", { targets: items.filter(i => selected.includes(i.key)).map(i => i.target), tossBindingConfirmed: binding, budgetKrwByMarket: budgets, durationHours: hours })}>{preparing ? "자료·계좌 준비 중…" : "자료·계좌 준비 검사 (주문 없음)"}</button>
+        <button disabled={!canPrepare} onClick={() => act("prepare", { targets: selectedItems.map(i => i.target), tossBindingConfirmed: binding, budgetKrwByMarket: budgets, durationHours: hours })}>{preparing ? "자료·계좌 준비 중…" : "자료·계좌 준비 검사 (주문 없음)"}</button>
         {active && <button disabled={busy} onClick={() => act("stop", { ownerId: snapshot.ownerId })}>운용 중단·소유 미체결 정리</button>}
       </div>
       {!preparing && preparation && !active && !unresolved.length && <div className="toss-cash-start">
