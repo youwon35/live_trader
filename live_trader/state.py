@@ -11698,6 +11698,8 @@ def short_live_status_snapshot():
 
 
 def snapshot() -> dict[str, Any]:
+    from .toss_account_display import toss_allocation_accounts, toss_scoped_display_positions
+
     account_configuration_revision = STATE["account_configuration_revision"]
     brokers = [broker.to_dict() for broker in broker_readiness()]
     portfolios = portfolio_rows()
@@ -11762,6 +11764,17 @@ def snapshot() -> dict[str, Any]:
     durable_audit = durable_audit_rows()
     emergency = emergency_stop_status()
     effective_kill_switch = bool(STATE["kill_switch"]) or emergency.get("active") is True
+    toss_accounts = []
+    display_positions = reconciliation["positions"]
+    with ACCOUNT_OBSERVATION_LOCK:
+        if account_configuration_revision == STATE["account_configuration_revision"]:
+            broker_cache = STATE.get("broker_reconciliation", {})
+            toss_accounts = toss_allocation_accounts(
+                broker_cache, os.environ, maximum_age_seconds=PREFLIGHT_RECONCILIATION_MAX_AGE_SECONDS,
+            )
+            display_positions = toss_scoped_display_positions(
+                display_positions, broker_cache.get("positions", []), toss_accounts,
+            )
     payload = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "account_configuration_revision": account_configuration_revision,
@@ -11852,8 +11865,8 @@ def snapshot() -> dict[str, Any]:
         "restart_recovery_plan": restart_recovery,
         "operational_readiness": operational,
         "automatic_promotion": dict(STATE.get("automatic_promotion", {})),
-        "accounts": reconciliation["accounts"],
-        "positions": reconciliation["positions"],
+        "accounts": [*reconciliation["accounts"], *toss_accounts],
+        "positions": display_positions,
         "portfolioManagement": PORTFOLIO_MANAGEMENT_READS.snapshot(
             accounts=reconciliation["accounts"],
             positions=STATE.get("broker_reconciliation", {}).get("positions", []),

@@ -33,7 +33,8 @@ const require = createRequire(import.meta.url);
 const presentation = {
   PanelHeader: ({ title, subtitle, suffix }) => React.createElement("header", null, title, subtitle, suffix),
   StatusPill: ({ tone, children }) => React.createElement("span", { "data-tone": tone }, children),
-  NestedTabs: () => React.createElement("nav"),
+  NestedTabs: ({ options }) => React.createElement("nav", null,
+    options.map(option => React.createElement("button", { key: option.id, role: "tab" }, option.label))),
   ToggleSwitch: ({ checked, label, onChange }) => React.createElement("input", {
     type: "checkbox", checked, "aria-label": label, onChange,
   }),
@@ -249,6 +250,16 @@ test("only the Toss settings group displays account lookup and opening it submit
     assert.match(view.group("toss"), /data-toss-query/);
     assert.doesNotMatch(view.group("kis"), /data-toss-query/);
     assert.equal(calls.filter(call => call.method === "POST").length, 0);
+  } finally { view.unmount(); }
+});
+
+test("broker connection tabs use provider names with the legacy KIS label", async () => {
+  setup();
+  const view = harness();
+  try {
+    const html = await view.settle();
+    assert.match(html, /<button role="tab">토스증권<\/button><button role="tab">한국투자증권<\/button>/);
+    assert.doesNotMatch(html, /<button role="tab">(?:토스증권 연결|주식\/ETF)<\/button>/);
   } finally { view.unmount(); }
 });
 

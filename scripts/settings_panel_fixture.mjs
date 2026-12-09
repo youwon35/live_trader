@@ -16,7 +16,7 @@ const output = resolve(process.env.LIVE_OFFLINE_OUTPUT || "output/playwright/set
 const baseline = process.argv.includes("--before");
 const mime = { ".css": "text/css", ".js": "application/javascript", ".html": "text/html", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 const group = (id, label) => ({ id, label, detail: "" });
-const groups = [group("kis", "주식/ETF"), group("toss", "토스증권"), group("binance", "Binance"), group("upbit", "Upbit")];
+const groups = [group("toss", "토스증권"), group("kis", "한국투자증권"), group("binance", "Binance"), group("upbit", "Upbit")];
 const field = (key, label, group, configured) => ({ key, label, group, configured, detail: "", kind: "secret", required: key !== "TOSS_ACCOUNT_SEQ" });
 const profiles = [{ accountSeq: "928005", label: "토스증권 · ••••1111" }, { accountSeq: "928006", label: "토스증권 · ••••2222" }];
 const target = { portfolioId: "fixture-final", deploymentId: "fixture-deployment" };
@@ -138,7 +138,7 @@ try {
     };
     await page.goto(origin);
     await showSettings();
-    await selectBroker("토스증권 연결");
+    await selectBroker("토스증권");
     if (baseline) {
       await appearance.click();
       await page.getByRole("button", { name: /^텔레그램\s/ }).click();
@@ -174,12 +174,12 @@ try {
     await page.screenshot({ path: resolve(output, `toss-${width}.png`) });
     if (!baseline) {
       assert.equal(requests.filter(request => request.endsWith("/api/toss/accounts")).length, 0);
-      for (const broker of ["주식/ETF", "Binance", "Upbit"]) {
+      for (const broker of ["한국투자증권", "Binance", "Upbit"]) {
         await selectBroker(broker);
         assert.equal(await page.getByRole("region", { name: "사용할 계좌", exact: true }).count(), 0);
         assert.equal(await credentialsPanel.evaluate(node => node.open), false);
       }
-      await selectBroker("토스증권 연결");
+      await selectBroker("토스증권");
       await saveCredentials();
       lookupError = true;
       await account.getByRole("button", { name: "계좌 선택", exact: true }).click();
@@ -208,7 +208,7 @@ try {
       assert.equal(await page.locator("body").innerText().then(text => text.includes(profiles[1].accountSeq)), false);
       await page.reload();
       await showSettings();
-      await selectBroker("토스증권 연결");
+      await selectBroker("토스증권");
       await account.getByText("••••2222", { exact: true }).waitFor();
       await account.scrollIntoViewIfNeeded();
       await page.screenshot({ path: resolve(output, `saved-${width}.png`) });
@@ -225,7 +225,7 @@ try {
       };
       await prepare();
       await showSettings();
-      await selectBroker("토스증권 연결");
+      await selectBroker("토스증권");
       await account.getByRole("button", { name: "변경", exact: true }).click();
       await pickAccount.selectOption({ label: profiles[0].label });
       await saveAccount.click();

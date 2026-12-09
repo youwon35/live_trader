@@ -124,3 +124,53 @@ test("Live observed_at remains account source time; attempts and global refresh 
  const accounts=[{broker_id:"kis",currency:"KRW",broker_cash_value:10,broker_equity_value:10,observed_at:"2026-10-28T03:00:00Z",lookup_status:"stale"},{broker_id:"upbit",currency:"KRW",broker_cash_value:20,broker_equity_value:20,last_attempt_at:"2026-10-29T03:00:00Z",last_success_at:"2026-10-29T03:00:00Z",lookup_status:"error"}];
  const normalized=liveAllocationAccounts(accounts,[],{nowMs:valuationNow});assert.equal(normalized[0].observedAt,accounts[0].observed_at);assert.equal(normalized[0].lookupStatus,"stale");assert.equal(normalized[1].observedAt,null);assert.equal(normalized[1].ready,false);assert.equal(normalized[1].lookupStatus,"error");const view=allocationView(normalized,{groupBy:"account"});assert.equal(view.groups.find(g=>g.accountId==="upbit").observedAt,null);
 });
+
+test("Toss verified accounts show the correct market, holdings and buying power without equity or weights", () => {
+  const shared = {
+    broker_id: "toss", account: "토스증권 ••••1234", account_identity_verified: true,
+    toss_holdings_observed: true, lookup_status: "success", observed_at: "2026-10-28T03:00:00Z",
+    valuation_basis: "buying_power_only", broker_cash_value: 999, broker_equity_value: 999,
+  };
+  const accounts = [
+    { ...shared, currency: "KRW", broker_available_cash_value: 1200, detail: "보유 주식을 조회했습니다. 예수금 미확인." },
+    { ...shared, currency: "USD", broker_available_cash_value: 0, detail: "보유 주식을 조회했습니다. 예수금 미확인." },
+  ];
+  const positions = [
+    { broker_id: "toss", account: shared.account, currency: "USD", symbol: "AAPL", broker_qty_value: 2, current_price: 200, valuation_basis: "market_value" },
+    { broker_id: "toss", account: shared.account, currency: "KRW", symbol: "005930", broker_qty_value: 1, current_price: 100, valuation_basis: "market_value" },
+  ];
+  const normalized = liveAllocationAccounts(accounts, positions);
+  const view = allocationView(normalized, { groupBy: "account" });
+  assert.deepEqual(normalized.map(account => account.label), ["토스증권 국내 · ••••1234", "토스증권 미국 · ••••1234"]);
+  assert.deepEqual(normalized.map(account => account.positions.map(position => position.symbol)), [["005930"], ["AAPL"]]);
+  assert.match(normalized[0].reason, /주문 가능 금액 1,200원/);
+  assert.match(normalized[1].reason, /주문 가능 금액 0 USD/);
+  assert.equal(view.holdingsComplete, true);
+  assert.ok(normalized.every(account => account.cash === null && account.equity === null));
+  assert.ok(view.groups.every(group => group.total === null && group.observedAt === shared.observed_at));
+  assert.ok(view.rows.every(row => row.percent === null));
+});
+
+test("Toss unverified or expired accounts use safe lookup guidance and never expose an amount", () => {
+  const accounts = [
+    { broker_id: "toss", currency: "KRW", account_identity_verified: false, lookup_status: "error",
+      valuation_basis: "buying_power_only", broker_available_cash_value: 1200, detail: "계좌 새로고침으로 다시 조회해 주세요." },
+    { broker_id: "toss", currency: "USD", account_identity_verified: true, lookup_status: "stale",
+      valuation_basis: "buying_power_only", broker_available_cash_value: 99, detail: "마지막 계좌 조회가 만료됐습니다." },
+  ];
+  const view = allocationView(liveAllocationAccounts(accounts), { groupBy: "account" });
+  assert.deepEqual(view.groups.map(group => group.observationStatus), ["error", "stale"]);
+  assert.deepEqual(view.groups.map(group => group.reason), accounts.map(account => account.detail));
+  assert.ok(view.groups.every(group => group.total === null));
+  assert.equal(view.holdingsComplete, false);
+});
+
+test("legacy Toss positions without account rows keep domestic and US markets distinct", () => {
+  const positions = [
+    { broker_id: "toss", currency: "KRW", symbol: "005930", broker_qty_value: 1 },
+    { broker_id: "toss", currency: "USD", symbol: "AAPL", broker_qty_value: 1 },
+  ];
+  const accounts = liveAllocationAccounts([], positions);
+  assert.deepEqual(accounts.map(account => account.label), ["토스증권 국내", "토스증권 미국"]);
+  assert.ok(accounts.every(account => account.ready === false));
+});

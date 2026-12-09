@@ -4426,7 +4426,7 @@ class LiveBrokerRouter:
         broker_id = broker_id.lower().strip()
         if broker_id == "toss":
             from .toss_adapter import account_snapshot
-            result = account_snapshot()
+            result = account_snapshot(allow_partial_buying_power=True)
             # Buying power is not cash; do not synthesize ledger cash or fills
             # from account observations. Exact order reads are a separate path.
             return {**result, "events": [], "execution_truth": None,

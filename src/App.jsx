@@ -5220,13 +5220,13 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
   }, [settings]);
 
   const configuredGroups = (settings?.groups?.length ? settings.groups : [
-    { id: "kis", label: "주식/ETF", detail: "한국투자증권 Open API" },
+    { id: "kis", label: "한국투자증권", detail: "한국투자증권 Open API" },
     { id: "binance", label: "Binance", detail: "코인 현물" },
     { id: "upbit", label: "Upbit", detail: "KRW 코인" },
   ]).filter(group => group.id !== "live-lock");
   const groups = configuredGroups.some(group => group.id === "toss")
     ? configuredGroups
-    : [...configuredGroups, { id: "toss", label: "토스증권", detail: "국내·미국 현금 주식" }];
+    : [{ id: "toss", label: "토스증권", detail: "국내·미국 현금 주식" }, ...configuredGroups];
   const fields = (settings?.fields ?? []).filter(field => field.group !== "live-lock");
   const visibleFields = fields.filter((field) => field.group === activeGroup && field.key !== "TOSS_ACCOUNT_SEQ");
   const fieldSections = [
@@ -5347,7 +5347,7 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
           setActiveGroup(group);
           if (settingsStatus === "ready") setMessage("");
         }}
-        options={groups.map((group) => ({ id: group.id, label: group.id === "toss" ? "토스증권 연결" : group.label, title: group.detail }))}
+        options={groups.map((group) => ({ id: group.id, label: { toss: "토스증권", kis: "한국투자증권" }[group.id] ?? group.label, title: group.detail }))}
         variant="cards"
         value={activeGroup}
       />

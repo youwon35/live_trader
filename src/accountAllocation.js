@@ -1,11 +1,28 @@
 // Adapter for read-only reconciliation snapshots. Never parses display strings as money.
-import { allocationNumber } from "../../../packages/design/allocation-model.js";
-const labels = { kis: "KIS 국내", toss: "토스증권 국내", binance: "Binance 현물", "binance-futures": "Binance 선물", upbit: "Upbit 현물" };
+import { allocationMoney, allocationNumber } from "../../../packages/design/allocation-model.js";
+const labels = { kis: "KIS 국내", binance: "Binance 현물", "binance-futures": "Binance 선물", upbit: "Upbit 현물" };
 const providerOf = row => String(row.broker_id || "unmatched").trim().toLowerCase();
 const currencyOf = value => String(value || "UNKNOWN").trim().toUpperCase();
 const accountScope = row => String(row.account_id ?? row.accountId ?? row.account ?? "").trim();
 const spotProvider = provider => ["binance", "upbit"].includes(provider);
 const cashCurrency = provider => provider === "binance" ? "USDT" : provider === "upbit" ? "KRW" : null;
+const tossMarketLabel = currency => ({ KRW: "토스증권 국내", USD: "토스증권 미국" }[currency] ?? "토스증권");
+const isTossCurrency = currency => currency === "KRW" || currency === "USD";
+function tossAccountLabel(account, currency) {
+  const label = tossMarketLabel(currency);
+  if (account.account_identity_verified !== true) return label;
+  const masked = typeof account.account === "string" ? account.account.match(/••••[0-9]{4}$/)?.[0] : null;
+  return masked ? `${label} · ${masked}` : label;
+}
+function tossPartialReason(account, currency, lookupStatus) {
+  const verified = account.account_identity_verified === true;
+  const detail = account.detail || (verified
+    ? "계좌 전체 평가에 필요한 예수금을 확인할 수 없습니다."
+    : "계좌 새로고침으로 설정에 저장한 사용 계좌를 확인하세요.");
+  const power = allocationNumber(account.broker_available_cash_value);
+  if (!verified || !isTossCurrency(currency) || lookupStatus !== "success" || power === null || power < 0) return detail;
+  return `${detail} 주문 가능 금액 ${allocationMoney(power, currency)}.`;
+}
 function cashPosition(position) {
   const currency = cashCurrency(providerOf(position));
   // A quote currency is not a held asset. BTC/USDT and KRW-BTC stay holdings.
@@ -52,15 +69,24 @@ export function liveAllocationAccounts(accounts = [], positions = [], { nowMs = 
   }
   const result = normalized.map(({ source: account, provider, scope, currency, id, positions: items, ambiguous }) => {
     const repeated = normalized.filter(other => other.provider === provider && other.currency === currency).length > 1;
-    const label = provider === "toss" && currency === "USD" ? "토스증권 미국" : provider === "kis" && currency === "USD" ? "KIS 미국" : labels[provider] || account.broker_name || provider;
-    const failed = account.ready === false || ["FAILED", "ERROR", "UNAVAILABLE"].includes(String(account.lookup_status || account.query_status || account.read_status || "").toUpperCase());
-    return { id, label: repeated ? `${label} · ${scope || "계좌 미확인"}` : label, currency: /^[A-Z]{3,5}$/.test(currency) ? currency : "UNKNOWN",
-      cash: allocationNumber(account.broker_cash_value), equity: allocationNumber(account.broker_equity_value),
+    const toss = provider === "toss";
+    const label = toss ? tossAccountLabel(account, currency) : provider === "kis" && currency === "USD" ? "KIS 미국" : labels[provider] || account.broker_name || provider;
+    const status = String(account.lookup_status || account.query_status || account.read_status || "").toLowerCase();
+    const lookupStatus = ["error", "failed", "unavailable"].includes(status) ? "error" : ["success", "stale"].includes(status) ? status : "unknown";
+    const failed = account.ready === false || lookupStatus === "error";
+    const tossPartial = toss && (account.valuation_basis === "buying_power_only" || account.valuation_complete === false);
+    const cash = tossPartial ? null : allocationNumber(account.broker_cash_value);
+    const equity = tossPartial ? null : allocationNumber(account.broker_equity_value);
+    const ready = tossPartial ? account.account_identity_verified === true && account.toss_holdings_observed === true && isTossCurrency(currency)
+      : !failed && (cash !== null || equity !== null);
+    return { id, label: repeated && !toss ? `${label} · ${scope || "계좌 미확인"}` : label, currency: /^[A-Z]{3,5}$/.test(currency) ? currency : "UNKNOWN",
+      cash, equity,
       observedAt: typeof account.observed_at === "string" ? account.observed_at : null,
-      lookupStatus: ["error","failed","unavailable"].includes(String(account.lookup_status || account.query_status || account.read_status || "").toLowerCase()) ? "error" : ["success","stale"].includes(account.lookup_status) ? account.lookup_status : "unknown",
-      cashOnly: account.valuation_basis === "cash_only", futures: provider === "binance-futures",
-      ready: !failed && !ambiguous && (allocationNumber(account.broker_cash_value) !== null || allocationNumber(account.broker_equity_value) !== null),
+      lookupStatus,
+      cashOnly: !tossPartial && account.valuation_basis === "cash_only", futures: provider === "binance-futures",
+      ready: ready && !ambiguous,
       positions: items, reason: ambiguous ? "보유 종목의 계좌 식별 정보가 없어 여러 계좌 중 어느 계좌에 속하는지 확인하지 못했습니다. 중복 배정하지 않습니다."
+        : tossPartial ? tossPartialReason(account, currency, lookupStatus)
         : failed ? "계좌 조회가 실패했거나 미확인입니다. 저장된 금액을 새 조회 결과로 간주하지 않습니다."
         : items.some(position => !position.priced) ? "현재 평가 시세가 없는 보유 종목이 있습니다. 매입 원가를 현재 평가액으로 대신하지 않습니다." : undefined };
   });
@@ -71,8 +97,10 @@ export function liveAllocationAccounts(accounts = [], positions = [], { nowMs = 
     const row = positionRow(position, currency, provider === "binance-futures", nowMs, preserveObserved);
     const group = result.find(account => account.id === id);
     if (group) { group.positions.push(row); continue; }
-    result.push({ id, label: provider === "kis" ? (currency === "USD" ? "KIS 미국" : `KIS 해외 ${currency}`) : `${labels[provider] || position.broker_name || "거래소"} · 계좌 미확인`,
-      currency, ready: false, positions: [row], reason: "보유 수량과 확인된 시세는 표시하지만 이 계좌의 현금·총평가액 또는 계좌 범위를 확인하지 못해 총액과 비중을 표시하지 않습니다." });
+    const label = provider === "toss" ? tossMarketLabel(currency) : provider === "kis" ? (currency === "USD" ? "KIS 미국" : `KIS 해외 ${currency}`) : `${labels[provider] || position.broker_name || "거래소"} · 계좌 미확인`;
+    result.push({ id, label,
+      currency, ready: false, positions: [row], reason: provider === "toss" ? "확인된 보유 주식입니다. 계좌 새로고침으로 선택한 계좌와 현금 조회 결과를 확인하세요."
+        : "보유 수량과 확인된 시세는 표시하지만 이 계좌의 현금·총평가액 또는 계좌 범위를 확인하지 못해 총액과 비중을 표시하지 않습니다." });
   }
   return result;
 }

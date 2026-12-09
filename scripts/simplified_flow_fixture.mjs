@@ -215,7 +215,7 @@ try {
     })).concat({ id: 'fixture-portfolio', name: '포트폴리오 검색 보존', entity: 'portfolio' }) : [];
     const deleteRequests = [];
     const tossSettings = () => ({
-      groups: [{ id: 'kis', label: '주식/ETF' }, { id: 'toss', label: '토스증권' }],
+      groups: [{ id: 'toss', label: '토스증권' }, { id: 'kis', label: '한국투자증권' }],
       fields: [
         { key: 'KIS_APP_KEY', label: 'KIS app key', detail: '', group: 'kis', kind: 'secret', configured: true },
         { key: 'TOSS_CLIENT_ID', label: '토스증권 Client ID', detail: '', group: 'toss', kind: 'secret', configured: tossCredentialSaves > 0 },
@@ -551,7 +551,7 @@ try {
         assert.equal(report.apiRequests.filter(request => request.viewport === viewport.width &&
           ['/api/toss/accounts', '/api/toss/prepare'].includes(request.path)).length, 0);
         const settings = page.locator('.live-connection-assistant-panel');
-        await settings.getByRole('tab', { name: '토스증권 연결', exact: true }).click();
+        await settings.getByRole('tab', { name: '토스증권', exact: true }).click();
         if (settingsReview) {
           const overview = settings.locator('.live-assistant-summary');
           await overview.getByText('인증정보 미설정', { exact: true }).waitFor();

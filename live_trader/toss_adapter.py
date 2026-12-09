@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import hashlib
+from math import isfinite
 import os
 import re
 import time
 
+from .account_profiles import account_observation_scopes
 from .toss_account_display import remember_toss_account_choices
 
 
@@ -110,8 +112,10 @@ def verified_account(api, settings=None):
     selected = [r for r in rows if isinstance(r, dict) and str(r.get("accountSeq")) == seq and r.get("accountType") == "BROKERAGE"]
     if len(selected) != 1 or not selected[0].get("accountNo"):
         raise TossAdapterError("TOSS_CONFIGURED_ACCOUNT_NOT_VERIFIED")
-    return {"accountFingerprint": hashlib.sha256(str(selected[0]["accountNo"]).encode()).hexdigest(),
-            "maskedAccount": "••••" + str(selected[0]["accountNo"])[-4:]}
+    account_number = str(selected[0]["accountNo"])
+    suffix = account_number[-4:]
+    return {"accountFingerprint": hashlib.sha256(account_number.encode()).hexdigest(),
+            "maskedAccount": "••••" + suffix if re.fullmatch(r"[0-9]{4}", suffix) else ""}
 
 
 def account_choices(api=None, settings=None):
@@ -160,19 +164,39 @@ def positions(payload):
     return result
 
 
-def account_snapshot(api=None, settings=None):
-    api = api or client()
+def account_snapshot(api=None, settings=None, *, allow_partial_buying_power=False):
+    from trading_runtime.toss_securities import TossError
+
+    settings = dict(os.environ if settings is None else settings)
+    api = api or client(read_only=True, settings=settings)
     account = verified_account(api, settings)
     holdings = positions(api.holdings())
+    account_label = "토스증권 " + (account["maskedAccount"] or "종합매매 계좌")
+    observation_scope = account_observation_scopes(settings)["toss"]
+    for holding in holdings:
+        holding["account"] = account_label
     accounts = []
-    for currency in ("KRW", "USD"):
-        power = api.buying_power(currency=currency)
-        if not isinstance(power, dict) or power.get("currency") != currency:
-            raise TossAdapterError("TOSS_BUYING_POWER_CURRENCY_MISMATCH")
-        available = number(power.get("cashBuyingPower"))
-        accounts.append({"broker_id": "toss", "broker_name": "토스증권", "account": "토스증권 " + account["maskedAccount"],
-                         **account, "currency": currency, "available_cash": float(available),
-                         "buying_power": float(available), "broker_cash": None, "broker_equity": None,
+    for currency, market_country in (("KRW", "KR"), ("USD", "US")):
+        try:
+            power = api.buying_power(currency=currency)
+            if not isinstance(power, dict) or power.get("currency") != currency:
+                raise TossAdapterError("TOSS_BUYING_POWER_CURRENCY_MISMATCH")
+            available = float(number(power.get("cashBuyingPower")))
+            if not isfinite(available):
+                raise TossAdapterError("TOSS_INVALID_AMOUNT")
+        except (TossError, TossAdapterError) as error:
+            if not allow_partial_buying_power or (
+                isinstance(error, TossError) and (error.status in {401, 403} or error.code in {
+                    "TOSS_ACCOUNT_SCOPE_CHANGED", "account-not-found", "account-header-required",
+                })
+            ):
+                raise
+            available = None
+        accounts.append({"broker_id": "toss", "broker_name": "토스증권", "account": account_label,
+                         **account, "currency": currency, "market_country": market_country,
+                         "_account_observation_scope": observation_scope,
+                         "available_cash": available, "buying_power": available,
+                         "broker_cash": None, "broker_equity": None,
                          "valuation_basis": "buying_power_only", "valuation_complete": False,
                          "detail": "주문 가능 금액입니다. 예수금·총자산으로 합산하지 않습니다."})
     return {"broker_id": "toss", "accounts": accounts, "positions": holdings,

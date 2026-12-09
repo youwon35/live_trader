@@ -130,7 +130,7 @@ def env_settings_snapshot() -> dict[str, Any]:
         "tossAccountDisplay": read_toss_account_display(toss_settings, store),
         "groups": [
             {"id": "toss", "label": "토스증권", "detail": "국내·미국 현금 주식 · 기본 계좌 후보"},
-            {"id": "kis", "label": "주식/ETF", "detail": "한국투자증권 Open API"},
+            {"id": "kis", "label": "한국투자증권", "detail": "한국투자증권 Open API"},
             {"id": "binance", "label": "Binance", "detail": "코인 현물 · USD-M 선물"},
             {"id": "upbit", "label": "Upbit", "detail": "KRW 코인"},
         ],
