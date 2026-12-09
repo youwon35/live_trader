@@ -5413,16 +5413,6 @@ function BrokerConnectionAssistant({ diagnostics = [], runtimeSnapshot = {}, onS
   return (
     <section className="panel live-connection-assistant-panel">
       <PanelHeader title="연결 설정" />
-      {defaultStockBroker && (
-        <ProviderConnectionSettings id="live-connection-defaults" title="연결 기본값"
-          authenticationLabel="새 주식 연결"
-          authentication={renderField(defaultStockBroker, settingsStatus !== "ready" || allActionsBusy)}
-          actions={<ConnectionActions busy={saving} changed={Number(fieldChanged(defaultStockBroker))}
-            disabled={settingsStatus !== "ready" || tossCheckBusy}
-            feedback={feedback?.scope === "defaults" ? feedback.text : undefined}
-            onCancel={() => resetDraft("defaults", [defaultStockBroker])}
-            onSave={() => handleSave("defaults", [defaultStockBroker])} saveLabel="기본값 저장" />} />
-      )}
       <ProviderConnectionTabs ariaLabel="실거래 연결 설정" disabled={allActionsBusy} items={groups}
         onChange={setActiveGroup} panelIdPrefix={panelPrefix} value={activeGroup} />
       {loadError && <p className="workflow-copy" role="status">{loadError}</p>}
@@ -5476,6 +5466,16 @@ function BrokerConnectionAssistant({ diagnostics = [], runtimeSnapshot = {}, onS
             onCancel={() => resetDraft(activeGroup, visibleFields)} onSave={() => handleSave(activeGroup, visibleFields)}
             onCheck={onShowAccounts} checkDisabled={allActionsBusy} checkLabel="계좌·잔고 보기" />} />
       </div>
+      {defaultStockBroker && (
+        <ProviderConnectionSettings id="live-connection-defaults" title="연결 기본값"
+          authenticationLabel="새 주식 연결"
+          authentication={renderField(defaultStockBroker, settingsStatus !== "ready" || allActionsBusy)}
+          actions={<ConnectionActions busy={saving} changed={Number(fieldChanged(defaultStockBroker))}
+            disabled={settingsStatus !== "ready" || tossCheckBusy}
+            feedback={feedback?.scope === "defaults" ? feedback.text : undefined}
+            onCancel={() => resetDraft("defaults", [defaultStockBroker])}
+            onSave={() => handleSave("defaults", [defaultStockBroker])} saveLabel="기본값 저장" />} />
+      )}
     </section>
   );
 }
