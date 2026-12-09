@@ -316,6 +316,10 @@ export async function getTelegramConnection() {
   return request("/api/telegram/connection");
 }
 
+export async function getTelegramDeliveryStatus() {
+  return request("/api/telegram");
+}
+
 export async function getUiSettings() {
   return request("/api/ui-settings");
 }

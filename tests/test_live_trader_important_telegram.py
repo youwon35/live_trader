@@ -14,12 +14,13 @@ class ImportantTelegramIntegrationTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.sent = []
-        settings = TelegramSettings("live_trader", True, "test-token", "test-chat", min_severity="critical")
+        settings = TelegramSettings("live_trader", True, "test-token", "test-chat", min_severity="warning")
         patch = mock.patch.object(TelegramDispatcher, "settings", new_callable=mock.PropertyMock, return_value=settings)
         patch.start(); self.addCleanup(patch.stop)
         self.dispatcher = TelegramDispatcher("live_trader", config_path=Path(self.tmp.name)/"telegram.json", sender=lambda settings,text:self.sent.append(text))
         patch = mock.patch.object(state, "TELEGRAM_DISPATCHER", self.dispatcher)
         patch.start(); self.addCleanup(patch.stop)
+        self.addCleanup(self.dispatcher.close)
 
     def event(self, level, detail, *, incident=True):
         with mock.patch.object(state, "persist_audit_event"), mock.patch.dict(state.STATE):
@@ -38,6 +39,15 @@ class ImportantTelegramIntegrationTests(unittest.TestCase):
         self.event("warning", "upbit timeout 2회")
         self.event("danger", "upbit timeout 3회")
         self.assertEqual(3, len(self.sent))
+
+
+    def test_critical_only_still_suppresses_warning_safety_events(self):
+        settings = TelegramSettings("live_trader", True, "test-token", "test-chat", min_severity="critical")
+        with mock.patch.object(TelegramDispatcher, "settings", new_callable=mock.PropertyMock, return_value=settings):
+            self.event("warning", "binance timeout")
+            self.assertEqual([], self.sent)
+            self.event("danger", "binance timeout")
+        self.assertEqual(1, len(self.sent))
 
 
 if __name__ == "__main__": unittest.main()

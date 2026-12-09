@@ -344,13 +344,11 @@ button {
 }
 
 .notification-panel {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 80;
+  position: fixed;
+  z-index: 130;
   display: grid;
   gap: 8px;
-  width: min(390px, calc(100vw - 24px));
+  width: min(520px, calc(100vw - 24px));
   max-height: min(620px, calc(100vh - 86px));
   padding: 14px;
   overflow: auto;
@@ -360,7 +358,6 @@ button {
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.28);
 }
 
-.notification-head,
 .search-results-head {
   display: flex;
   align-items: center;
@@ -369,27 +366,23 @@ button {
   min-height: 24px;
 }
 
-.notification-head strong,
 .search-results-head strong {
   color: var(--text);
   font-size: 13px;
   font-weight: 850;
 }
 
-.notification-head span,
 .search-results-head span {
   color: var(--text-muted);
   font-size: var(--font-size-caption);
   font-weight: 800;
 }
 
-.notification-list,
 .search-result-list {
   display: grid;
   gap: 7px;
 }
 
-.notification-row,
 .search-result-row,
 .search-empty-row {
   display: grid;
@@ -405,14 +398,11 @@ button {
   text-align: left;
 }
 
-.notification-row:hover,
 .search-result-row:hover {
   background: var(--button-hover);
   border-color: var(--primary-border);
 }
 
-.notification-row strong,
-.notification-row span,
 .search-result-row strong,
 .search-result-row span,
 .search-result-row em,
@@ -423,14 +413,12 @@ button {
   white-space: nowrap;
 }
 
-.notification-row strong,
 .search-result-row strong {
   color: var(--text);
   font-size: 13px;
   font-weight: 820;
 }
 
-.notification-row span,
 .search-result-row span,
 .search-empty-row span {
   margin-top: 2px;
@@ -4397,12 +4385,6 @@ body {
   .accent-dot-row,
   .danger-button {
     grid-column: 1 / -1;
-    width: 100%;
-  }
-
-  .notification-panel {
-    right: auto;
-    left: 0;
     width: 100%;
   }
 

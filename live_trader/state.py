@@ -11777,6 +11777,24 @@ def snapshot() -> dict[str, Any]:
             )
     payload = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "notification_observation": {
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "position_max_age_seconds": PREFLIGHT_RECONCILIATION_MAX_AGE_SECONDS,
+            "position_observed_at": {
+                key: value["observedAt"]
+                for key, value in STATE["broker_reconciliation"].get("position_observations", {}).items()
+                if isinstance(value, dict) and value.get("observedAt")
+                and key in successful_position_brokers()
+            },
+            # Reading the console is not a new provider lookup. Preserve
+            # the last recorded Watchdog results and opaque account scopes.
+            "watchdog_checks": [
+                {"label": item["label"], "status": item["status"]}
+                for item in STATE["watchdog"].get("checks", [])
+            ],
+            "account_scopes": account_observation_scopes()
+            if account_configuration_revision == STATE["account_configuration_revision"] else {},
+        },
         "account_configuration_revision": account_configuration_revision,
         "execution_availability": ordinary_execution_availability(continuous_runtime),
         "short_live_test_status": short_live_status_snapshot(),
@@ -12009,7 +12027,6 @@ def queue_live_audit_telegram(level: str, event: str, detail: str) -> bool:
                 ]
             ),
             dedupe_key=f"live-alert:{event}:{stable_state}",
-            dedupe_seconds=3600 if is_critical else 21600,
             state_key=f"live-health:{event}:{alert_broker_scope(detail)}",
             state_value=stable_state,
             severity="critical" if is_critical else "warning",

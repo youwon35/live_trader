@@ -1,3 +1,8 @@
+import { markTaskNotificationEventsRead, readTaskNotificationEvents } from "../../../packages/design/task-notifications.js";
+import { createNotificationCenter } from "../../../packages/design/notification-center.js";
+import { loadNotificationState, markNotificationEventsRead, notificationView, saveNotificationState } from "../../../packages/design/notification-state.js";
+import "../../../packages/design/notification-center.css";
+import { applyLiveNotificationSnapshot, recordLiveStartResult } from "./liveNotificationState.js";
 import appIcon from "../assets/app-icon.svg";
 import { runDoctorChecks, DOCTOR_CHECK_LABELS, doctorCategorySummary, doctorHistoryPresentation, launchConditionPresentation, deploymentMetadataLabel, diagnosticSafetyContext, preflightCheckPresentation, ordinarySafetyPresentation } from "./diagnosticPresentation.js";
 import RuntimeBatchLauncher from "./RuntimeBatchLauncher.jsx";
@@ -26,6 +31,7 @@ import MarketGapPreparationPanel from "./MarketGapPreparationPanel.jsx";
 import OperationalChecklistPanel from "./OperationalChecklistPanel";
 import { ordinaryExecutionView, recordedReconciliation, verifiedCanaryExecution } from "./executionAvailability.js";
 import * as React from "react";
+import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   BadgeCheck,
@@ -69,6 +75,7 @@ import {
   getNativeEmergencyStopStatus,
   getSnapshot,
   getTelegramConnection,
+  getTelegramDeliveryStatus,
   getUiSettings,
   getValidationSmallLive,
   isApiConnectionFailure,
@@ -368,7 +375,15 @@ const LAYOUT_MODE_STORAGE_KEY = "live-trader.layoutMode.v1";
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "live-trader.sidebarCollapsed.v1";
 // The previous key also cached startup's dark default. Saved desktop settings still restore separately.
 const APPEARANCE_STORAGE_KEY = "live-trader.appearance.v2";
-const NOTIFICATION_ACK_STORAGE_KEY = "live-trader.notifications.ack.v1";
+const NOTIFICATION_STORAGE_KEY = "live-trader.notification-center.v1";
+const NotificationCenter = createNotificationCenter(React);
+function notificationStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    return undefined;
+  }
+}
 const STRATEGY_SAVED_SEARCHES_KEY = "live-trader.strategySavedSearches.v1";
 const LAYOUT_RESET_EVENT = "live-trader-layout-reset";
 const LAYOUT_RESTORE_EVENT = "live-trader-layout-restore";
@@ -1007,121 +1022,6 @@ function buildSearchResults(snapshot, queryValue) {
   });
 
   return results;
-}
-
-function buildNotificationItems(snapshot, error) {
-  const items = [];
-  const push = (item) => {
-    if (items.length < 14) items.push(item);
-  };
-
-  if (error) {
-    const disconnected = snapshot.api_connected === false;
-    push({
-      id: disconnected ? "api-error" : "action-error",
-      tone: "danger",
-      title: disconnected ? "API 연결 오류" : "작업 거부/오류",
-      detail: error,
-      targetNav: "overview",
-    });
-  }
-  if (snapshot.kill_switch) {
-    push({ id: "kill-switch", tone: "danger", title: "긴급 차단 활성화", detail: "모든 실거래 모드가 MONITOR로 고정됩니다.", targetNav: "overview" });
-  }
-  if (snapshot.summary?.blocker_count) {
-    push({
-      id: "blockers",
-      tone: "danger",
-      title: `Readiness blocker ${snapshot.summary.blocker_count}개`,
-      detail: "실거래 주문 제출 전 hard stop을 해소해야 합니다.",
-      targetNav: "gate",
-    });
-  }
-  if (snapshot.summary?.warning_count) {
-    push({
-      id: "warnings",
-      tone: "warning",
-      title: `Warning ${snapshot.summary.warning_count}개`,
-      detail: "FULL LIVE 전환 전 수동 검토가 필요합니다.",
-      targetNav: "gate",
-    });
-  }
-  if (snapshot.watchdog?.critical_count) {
-    push({
-      id: "watchdog-critical",
-      tone: "danger",
-      title: `Watchdog critical ${snapshot.watchdog.critical_count}개`,
-      detail: snapshot.watchdog.next_actions?.slice(0, 3).join(", ") || "Watchdog 차단 조건을 확인하세요.",
-      targetNav: "automation",
-    });
-  } else if (snapshot.watchdog?.warning_count) {
-    push({
-      id: "watchdog-warning",
-      tone: "warning",
-      title: `Watchdog warning ${snapshot.watchdog.warning_count}개`,
-      detail: snapshot.watchdog.next_actions?.slice(0, 3).join(", ") || "Watchdog 경고 조건을 확인하세요.",
-      targetNav: "automation",
-    });
-  }
-
-  (snapshot.readiness ?? [])
-    .filter((check) => check.status !== "pass")
-    .slice(0, 4)
-    .forEach((check) => {
-      push({ id: `ready-${check.label}`, tone: statusTone(check.status), title: check.label, detail: check.detail, targetNav: "gate" });
-    });
-
-  (snapshot.brokers ?? [])
-    .filter((broker) => !broker.order_ready)
-    .slice(0, 3)
-    .forEach((broker) => {
-      push({
-        id: `broker-${broker.broker_id}`,
-        tone: "danger",
-        title: `${broker.name} 준비 필요`,
-        detail: broker.missing_env?.length ? `${broker.missing_env.length}개 환경 변수가 비어 있습니다.` : broker.detail,
-        targetNav: "settings",
-      });
-    });
-
-  if (snapshot.order_queue?.retryable) {
-    push({
-      id: "retryable-orders",
-      tone: "warning",
-      title: `재시도 가능 주문 ${snapshot.order_queue.retryable}건`,
-      detail: "주문 큐에서 재시도 또는 취소 처리가 필요합니다.",
-      targetNav: "gate",
-    });
-  }
-
-  if (snapshot.reconciliation?.summary?.status && snapshot.reconciliation.summary.status !== "pass") {
-    push({
-      id: "reconciliation",
-      tone: statusTone(snapshot.reconciliation.summary.status),
-      title: `포지션·계좌 대조 ${snapshot.reconciliation.summary.status_label}`,
-      detail: `API 필요 ${snapshot.reconciliation.summary.api_required_count}개, 불일치 ${snapshot.reconciliation.summary.mismatch_count}개`,
-      targetNav: "accounts",
-    });
-  }
-
-  (snapshot.final_preflight ?? [])
-    .filter((check) => check.status !== "pass")
-    .slice(0, 3)
-    .forEach((check) => {
-      push({ id: `preflight-${check.label}`, tone: statusTone(check.status), title: check.label, detail: check.detail, targetNav: "overview" });
-    });
-
-  if (!items.length) {
-    push({ id: "clear", tone: "success", title: "주요 알림 없음", detail: "현재 표시할 blocker 또는 warning이 없습니다.", targetNav: "overview" });
-  }
-  return items;
-}
-
-function notificationFingerprint(items) {
-  return items
-    .filter((item) => item.id !== "clear")
-    .map((item) => [item.id, item.tone, item.title, item.detail].join(":"))
-    .join("|");
 }
 
 function normalizePanelKey(value) {
@@ -1780,10 +1680,13 @@ function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [searchQuery, setSearchQuery] = useState("");
   const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const [acknowledgedNotifications, setAcknowledgedNotifications] = useState(() => readStoredValue(NOTIFICATION_ACK_STORAGE_KEY, ""));
+  const [notificationState, setNotificationState] = useState(() => loadNotificationState(notificationStorage(), NOTIFICATION_STORAGE_KEY));
+  const [notificationPersistenceAvailable, setNotificationPersistenceAvailable] = useState(true);
+  const [taskNotificationEvents, setTaskNotificationEvents] = useState(() => readTaskNotificationEvents(notificationStorage(), "live_trader"));
   const [selectedDeploymentId, setSelectedDeploymentId] = useState(() => readStoredValue(DEPLOYMENT_CONTEXT_STORAGE_KEY, ""));
   const workspaceRef = useRef(null);
   const notificationRef = useRef(null);
+  const notificationPanelRef = useRef(null);
   const snapshotReadCoordinatorRef = useRef(null);
   if (!snapshotReadCoordinatorRef.current) snapshotReadCoordinatorRef.current = createSnapshotReadCoordinator();
   const snapshotResponseGateRef = useRef(null);
@@ -2050,10 +1953,13 @@ function App() {
   useEffect(() => {
     if (!notificationsOpen) return undefined;
     const closeOnKey = (event) => {
-      if (event.key === "Escape") setNotificationsOpen(false);
+      if (event.key === "Escape" && (notificationRef.current?.contains(document.activeElement)
+        || notificationPanelRef.current?.contains(document.activeElement))) closeNotifications();
     };
     const closeOnPointer = (event) => {
-      if (!notificationRef.current?.contains(event.target)) setNotificationsOpen(false);
+      if (!notificationRef.current?.contains(event.target) && !notificationPanelRef.current?.contains(event.target)) {
+        setNotificationsOpen(false);
+      }
     };
     window.addEventListener("keydown", closeOnKey);
     window.addEventListener("pointerdown", closeOnPointer);
@@ -2061,6 +1967,25 @@ function App() {
       window.removeEventListener("keydown", closeOnKey);
       window.removeEventListener("pointerdown", closeOnPointer);
     };
+  }, [notificationsOpen]);
+
+  useLayoutEffect(() => {
+    if (!notificationsOpen || !notificationPanelRef.current) return undefined;
+    const panel = notificationPanelRef.current;
+    const anchor = notificationRef.current?.querySelector(".notification-button");
+    if (!anchor) return undefined;
+    function position() {
+      const rect = anchor.getBoundingClientRect();
+      const top = Math.max(12, rect.bottom + 8);
+      const left = Math.max(12, Math.min(rect.right - panel.offsetWidth, window.innerWidth - panel.offsetWidth - 12));
+      panel.style.top = `${top}px`;
+      panel.style.left = `${left}px`;
+      panel.style.maxHeight = `${Math.max(80, window.innerHeight - top - 12)}px`;
+    }
+    position();
+    panel.focus();
+    window.addEventListener("resize", position);
+    return () => window.removeEventListener("resize", position);
   }, [notificationsOpen]);
 
   async function runAction(action, { allowDuringEmergency = false, preserveSnapshotWithoutPayload = false } = {}) {
@@ -2121,6 +2046,12 @@ function App() {
   }
 
   async function runRuntimeStart(profileId, mode, selectionContext = deploymentContext, batchContext = null) {
+    const result = await performRuntimeStart(profileId, mode, selectionContext, batchContext);
+    setNotificationState(current => recordLiveStartResult(current, result, { ...selectionContext, mode }));
+    return result;
+  }
+
+  async function performRuntimeStart(profileId, mode, selectionContext, batchContext) {
     if (accountSwitchInFlightRef.current) return { ok: false, reason: "계좌 연결 변경을 확인 중입니다." };
     const args = [profileId, mode, selectionContext.portfolioId, selectionContext.id, selectionContext.strategyId];
     const brokerId = String(selectionContext.brokerId || "").toLowerCase();
@@ -2136,8 +2067,10 @@ function App() {
           continueStart: (marketGapPreparationId) => runAction(() => startContinuousRuntime(...args, { marketGapPreparationId, batchContext }), { preserveSnapshotWithoutPayload: Boolean(batchContext) }),
         });
       } catch (err) {
-        if (err?.code !== "MARKET_GAP_CANCELLED") setError(err?.message || "최근 체결 공백을 확인하지 못했습니다.");
-        return { ok: false };
+        const cancelled = err?.code === "MARKET_GAP_CANCELLED";
+        if (!cancelled) setError(err?.message || "최근 체결 공백을 확인하지 못했습니다.");
+        return { ok: false, cancelled };
+
       }
     }
     if (profileId !== "stock" || brokerId === "toss" || !["SMALL_LIVE", "FULL_LIVE"].includes(mode)) return runAction(() => startContinuousRuntime(...args, { batchContext, brokerId }), { preserveSnapshotWithoutPayload: Boolean(batchContext) });
@@ -2211,13 +2144,9 @@ function App() {
     setNotificationsOpen(false);
   }
 
-  function acknowledgeNotifications(key) {
-    setAcknowledgedNotifications(key);
-    try {
-      window.localStorage.setItem(NOTIFICATION_ACK_STORAGE_KEY, JSON.stringify(key));
-    } catch {
-      // The badge can reset in storage-restricted runtimes, but the session state still updates.
-    }
+  function closeNotifications() {
+    setNotificationsOpen(false);
+    notificationRef.current?.querySelector(".notification-button")?.focus();
   }
 
   function confirmSafetyChange(message, action) {
@@ -2410,12 +2339,44 @@ function App() {
   const deploymentContext = strategyDeploymentContext(selectedStrategy);
   const selectedRuntimeMode = runtimeModeForDeployment(snapshot, deploymentContext);
   const shortLiveHeader = shortLiveHeaderState(snapshot);
-  const notifications = useMemo(
-    () => buildNotificationItems(snapshot, [connectionError, error, accountRefreshState.error && `계좌 갱신: ${accountRefreshState.error}`].filter(Boolean).join(" · ")),
-    [snapshot, connectionError, error, accountRefreshState.error],
-  );
-  const notificationKey = useMemo(() => notificationFingerprint(notifications), [notifications]);
-  const unreadNotificationCount = notificationKey && notificationKey !== acknowledgedNotifications ? notifications.filter((item) => item.id !== "clear").length : 0;
+  useEffect(() => {
+    if (accountSwitchPending) return;
+    setNotificationState(current => applyLiveNotificationSnapshot(current, currentSnapshot, {
+      connectionFailed: Boolean(connectionError && currentSnapshot.api_connected !== true),
+      accountRefreshFailed: Boolean(accountRefreshState.error),
+      accountRefreshConfirmedAt: accountRefreshState.lastSuccessAt,
+    }));
+  }, [currentSnapshot, connectionError, accountRefreshState.error, accountRefreshState.lastSuccessAt, accountSwitchPending]);
+
+  useEffect(() => {
+    setNotificationPersistenceAvailable(saveNotificationState(notificationStorage(), NOTIFICATION_STORAGE_KEY, notificationState));
+  }, [notificationState]);
+  function refreshTaskNotificationEvents() {
+    setTaskNotificationEvents(readTaskNotificationEvents(notificationStorage(), "live_trader"));
+  }
+
+  function markNotificationRead(ids) {
+    const taskIds = new Set(taskNotificationEvents.map(event => event.id));
+    if (ids.some(id => taskIds.has(id))) {
+      markTaskNotificationEventsRead(notificationStorage(), "live_trader", ids);
+      refreshTaskNotificationEvents();
+    }
+    setNotificationState(current => markNotificationEventsRead(current, ids));
+  }
+
+  useEffect(() => {
+    window.addEventListener("ts:task-notification", refreshTaskNotificationEvents);
+    return () => window.removeEventListener("ts:task-notification", refreshTaskNotificationEvents);
+  }, []);
+
+  const notifications = useMemo(() => {
+    const view = notificationView(notificationState);
+    const eventIds = new Set(view.events.map(event => event.id));
+    const tasks = taskNotificationEvents.filter(event => !eventIds.has(event.id));
+    const events = [...view.events, ...tasks].sort((first, second) =>
+      (second.occurredAt || second.recordedAt).localeCompare(first.occurredAt || first.recordedAt));
+    return { ...view, events, unreadCount: events.filter(event => !event.read).length };
+  }, [notificationState, taskNotificationEvents]);
 
   return (
     <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
@@ -2500,17 +2461,21 @@ function App() {
               <IconButton
                 className="notification-button"
                 active={notificationsOpen}
-                aria-label={unreadNotificationCount ? "읽지 않은 알림 " + unreadNotificationCount + "개" : "알림"}
+                aria-label={`알림 · 현재 확인할 사항 ${notifications.currentCount}건`}
                 aria-expanded={notificationsOpen}
-                onClick={() => {
-                  if (!notificationsOpen && notificationKey) acknowledgeNotifications(notificationKey);
-                  setNotificationsOpen((open) => !open);
-                }}
+                onClick={() => setNotificationsOpen(open => !open)}
               >
                 <Bell size={17} />
-                {unreadNotificationCount > 0 && <span className="notification-count" aria-hidden="true">{unreadNotificationCount > 9 ? "9+" : unreadNotificationCount}</span>}
+                {notifications.currentCount > 0 && <span className="notification-count" aria-hidden="true">{notifications.currentCount}</span>}
               </IconButton>
-              {notificationsOpen && <NotificationPanel items={notifications} onNavigate={navigateWorkspace} />}
+              {notificationsOpen && createPortal(
+                <div className="notification-panel" data-testid="notification-panel" ref={notificationPanelRef} tabIndex={-1}>
+                  <NotificationCenter view={notifications} scopeLabel="Live Trader 전체"
+                    onRead={markNotificationRead}
+                    onNavigate={navigateWorkspace} onClose={closeNotifications} persistenceAvailable={notificationPersistenceAvailable}
+                    readyHint="실거래 시작 조건은 실거래 점검에서 확인할 수 있습니다." />
+                </div>, document.body
+              )}
             </div>
             <button
               className={`danger-button emergency-stop-button ${snapshot.kill_switch ? "active" : ""}`}
@@ -5012,36 +4977,6 @@ function SearchResultsPanel({ query, results, onNavigate }) {
   );
 }
 
-function toneLabel(tone) {
-  if (tone === "danger") return "위험";
-  if (tone === "warning") return "주의";
-  if (tone === "success") return "정상";
-  if (tone === "info") return "정보";
-  return "참고";
-}
-
-function NotificationPanel({ items, onNavigate }) {
-  return (
-    <section className="notification-panel" data-testid="notification-panel" aria-label="알림 목록">
-      <div className="notification-head">
-        <strong>알림</strong>
-        <span>{items.length}건</span>
-      </div>
-      <div className="notification-list">
-        {items.map((item) => (
-          <button className="notification-row" type="button" key={item.id} onClick={() => onNavigate(item.targetNav)}>
-            <StatusPill tone={item.tone}>{toneLabel(item.tone)}</StatusPill>
-            <div>
-              <strong>{item.title}</strong>
-              <span>{item.detail}</span>
-            </div>
-          </button>
-        ))}
-      </div>
-    </section>
-  );
-}
-
 const navGroups = [
   { id: "prepare", label: "실거래", itemIds: ["overview", "gate", "automation", "monitor"] },
   { id: "operate", label: "조회", itemIds: ["accounts", "orders", "progress", "incidents"] },
@@ -5483,6 +5418,7 @@ function BrokerConnectionAssistant({ diagnostics = [], runtimeSnapshot = {}, onS
 
 function TelegramConnectionPanel() {
   const [connection, setConnection] = useState({ status: "checking" });
+  const [deliveryStatus, setDeliveryStatus] = useState(null);
   const [expanded, setExpanded] = useState(true);
   const requestPending = useRef(false);
   const checking = connection.status === "checking";
@@ -5491,6 +5427,9 @@ function TelegramConnectionPanel() {
     if (requestPending.current) return;
     requestPending.current = true;
     setConnection({ status: "checking" });
+    const statusRequest = getTelegramDeliveryStatus()
+      .then(payload => setDeliveryStatus(payload.telegram || null))
+      .catch(() => setDeliveryStatus(null));
     try {
       const payload = await getTelegramConnection();
       setConnection(payload.connection ?? {
@@ -5504,6 +5443,7 @@ function TelegramConnectionPanel() {
         detail: error instanceof Error ? error.message : String(error),
       });
     } finally {
+      await statusRequest;
       requestPending.current = false;
     }
   }, []);
@@ -5571,6 +5511,22 @@ function TelegramConnectionPanel() {
       <TelegramSettingsGroup id="live-telegram-scope" title="알림 범위">
         <dl className="ts-telegram-values">
           <div><dt>알림 대상</dt><dd>실주문 체결 · 주문 대조 문제 · 긴급 정지</dd></div>
+          {deliveryStatus?.delivery?.storageAvailable === false && <div><dt>전송 기록</dt><dd>일부 확인 불가</dd></div>}
+          {deliveryStatus?.enabled === false && <div><dt>전송 상태</dt><dd>설정에 따라 미전송</dd></div>}
+          {deliveryStatus?.delivery?.storageAvailable === true && (
+            <div><dt>대기 · 재시도 · 결과 미확정</dt><dd>
+              {deliveryStatus.delivery.counts?.pending || 0}건 · {deliveryStatus.delivery.counts?.retrying || 0}건 · {deliveryStatus.delivery.counts?.uncertain || 0}건
+            </dd></div>
+          )}
+          {Number.isFinite(deliveryStatus?.delivery?.nextRetryAt) && (
+            <div><dt>다음 전송 재시도</dt><dd>{accountObservationTime(new Date(deliveryStatus.delivery.nextRetryAt * 1000).toISOString())}</dd></div>
+          )}
+          {deliveryStatus?.delivery?.counts?.failed > 0 && (
+            <div><dt>전송 실패</dt><dd>{deliveryStatus.delivery.counts.failed}건 · 연결 설정 확인</dd></div>
+          )}
+          {Number.isFinite(deliveryStatus?.criticalRepeatSeconds) && Number.isFinite(deliveryStatus?.warningRepeatSeconds) && (
+            <div><dt>재알림 간격</dt><dd>긴급 {deliveryStatus.criticalRepeatSeconds / 60}분 · 주의 {deliveryStatus.warningRepeatSeconds / 60}분</dd></div>
+          )}
         </dl>
       </TelegramSettingsGroup>
     </TelegramSettingsPanel>
