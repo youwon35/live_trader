@@ -106,7 +106,10 @@ class TossCashLedger:
                            {"clientOrderId": client_id, "orderId": response["orderId"], "rawHash": stable_sha256(response)})
 
     def orders(self, owner):
-        rows = self.facts(owner)
+        return self._orders_from_facts(self.facts(owner))
+
+    @staticmethod
+    def _orders_from_facts(rows):
         acks = {r["payload"]["clientOrderId"]: r["payload"] for r in rows if r["kind"] == "ACK"}
         fills = {r["payload"]["orderId"]: r["payload"] for r in rows if r["kind"] == "TERMINAL"}
         result = []
@@ -149,7 +152,7 @@ class TossCashLedger:
             cash[f["currency"]] += (-amount-fee if f["side"] == "BUY" else amount-fee)
             if positions[key] < 0 or cash[f["currency"]] < 0:
                 raise ValueError("TOSS_OWNED_OVERSPEND_OR_OVERSELL")
-        orders = self.orders(owner)
+        orders = self._orders_from_facts(rows)
         return {"cash": {k: str(v) for k, v in cash.items()},
                 "positions": {k: str(v) for k, v in positions.items()},
                 "unresolvedOrders": sum(r["terminal"] is None for r in orders),

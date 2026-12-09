@@ -14510,6 +14510,9 @@ def set_automation_profile(profile_id: str, enabled: bool, provider: str | None 
     profile_id = profile_id if profile_id in {"stock", "crypto"} else ""
     if not profile_id:
         return {"ok": False, "reason": "unknown automation profile", "snapshot": snapshot()}
+    current_profile = STATE["automation"][profile_id]
+    current_provider = str(current_profile.get("provider") or ("kis" if profile_id == "stock" else "binance"))
+    normalized_provider = current_provider
     if provider:
         normalized_provider = provider.lower().strip()
         if profile_id == "stock" and normalized_provider not in {"kis", "toss"}:
@@ -14524,8 +14527,6 @@ def set_automation_profile(profile_id: str, enabled: bool, provider: str | None 
                 "reason": "코인 자동화 provider는 Binance 현물·선물 또는 Upbit만 허용합니다.",
                 "snapshot": snapshot(),
             }
-        STATE["automation"][profile_id]["provider"] = normalized_provider
-
     next_mode = str(mode or ("SMALL_LIVE" if enabled else "MONITOR")).strip().upper()
     if next_mode not in {"MONITOR", "SMALL_LIVE", "FULL_LIVE"}:
         return {"ok": False, "reason": "automation mode must be MONITOR, SMALL_LIVE, or FULL_LIVE", "snapshot": snapshot()}
@@ -14542,10 +14543,9 @@ def set_automation_profile(profile_id: str, enabled: bool, provider: str | None 
             STATE["automation"][profile_id]["last_action"] = reason
             append_audit("danger", "자동화 시작 차단", f"{profile['title']}: {reason}")
             return {"ok": False, "reason": reason, "snapshot": snapshot()}
-        provider_id = str(STATE["automation"][profile_id].get("provider") or ("kis" if profile_id == "stock" else "binance"))
-        profile_blockers = profile_readiness_blocker_count(data, profile_id, provider_id, next_mode)
+        profile_blockers = profile_readiness_blocker_count(data, profile_id, normalized_provider, next_mode)
         if profile_blockers:
-            reason = f"{provider_id} 범위 readiness blocker {profile_blockers}개 때문에 {next_mode} 전환이 차단되었습니다."
+            reason = f"{normalized_provider} 범위 readiness blocker {profile_blockers}개 때문에 {next_mode} 전환이 차단되었습니다."
             STATE["automation"][profile_id]["last_action"] = reason
             append_audit("danger", "자동화 시작 차단", f"{profile['title']}: {reason}")
             return {"ok": False, "reason": reason, "snapshot": snapshot()}
@@ -14571,6 +14571,8 @@ def set_automation_profile(profile_id: str, enabled: bool, provider: str | None 
         )
         runtime_transition: dict[str, Any] | None = None
         if runtime_profile.get("running"):
+            if normalized_provider != current_provider:
+                return {"ok": False, "reason": "운용을 중지한 뒤 공급자를 변경하세요.", "snapshot": data}
             if runtime_profile.get("runtimeIds"):
                 return {"ok": False, "reason": "계좌별 실행은 선택한 Deployment의 시작/중지 버튼으로 제어하세요.", "snapshot": data}
             runtime_transition = LIVE_CONTINUOUS_CONTROLLER.start(
@@ -14595,12 +14597,11 @@ def set_automation_profile(profile_id: str, enabled: bool, provider: str | None 
                     "snapshot": snapshot(),
                 }
         with RUNTIME_MODE_LOCK:
-            STATE["automation"][profile_id]["enabled"] = bool(enabled)
-            STATE["automation"][profile_id]["mode"] = next_mode
+            current_profile.update(provider=normalized_provider, enabled=bool(enabled), mode=next_mode)
             STATE["mode"] = effective_automation_mode()
     action = f"{next_mode} 전환"
     STATE["automation"][profile_id]["last_action"] = f"{action} {now_text()}"
-    append_audit("info" if next_mode == "MONITOR" else "warn", f"{profile['title']} {action}", f"{profile['provider_label']} 라우트의 자동화 모드를 {next_mode}(으)로 기록했습니다.")
+    append_audit("info" if next_mode == "MONITOR" else "warn", f"{profile['title']} {action}", f"{normalized_provider} 라우트의 자동화 모드를 {next_mode}(으)로 기록했습니다.")
     return {
         "ok": True,
         "reason": f"{profile['title']} {action}",

@@ -145,6 +145,38 @@ test("a timed-out fetch after valid CSRF resolution keeps the valid session cach
   assert.equal(bridgeCalls, 1); assert.equal(fetchCalls, 2);
 });
 
+test("ordinary stop and cancel time out before HTTP when native CSRF is unanswered", async () => {
+  const fresh = await import("../src/api.js?ordinary-control-session-timeout");
+  const stalled = deferred();
+  let bridgeCalls = 0;
+  const sent = [];
+  globalThis.window = { setTimeout, clearTimeout, pywebview: { api: {
+    functional_http_session: async () => { bridgeCalls += 1; return stalled.promise; },
+  } } };
+  globalThis.fetch = async (path, options) => {
+    sent.push([path, options.headers["X-LiveTrader-CSRF"]]);
+    return json({ ok: true });
+  };
+  const stop = fresh.request("/api/runtime/stop", { method: "POST", body: {}, timeoutMs: 5 });
+  const cancel = fresh.request("/api/orders/cancel", { method: "POST", body: {}, timeoutMs: 15 });
+  await Promise.all([stop, cancel].map((attempt) =>
+    assert.rejects(attempt, (error) => error.code === "TIMEOUT")));
+  assert.deepEqual(sent, []);
+  assert.equal(bridgeCalls, 1);
+  stalled.resolve({ ok: true, available: true, csrfHeader: "X-LiveTrader-CSRF", csrfToken: csrf });
+  await turn();
+  assert.deepEqual(sent, []);
+
+  globalThis.window.pywebview.api.functional_http_session = async () => ({ ok: false });
+  await assert.rejects(fresh.request("/api/runtime/stop", { method: "POST", body: {} }),
+    (error) => error.code === "TRUSTED_APP_SESSION_UNAVAILABLE");
+  assert.deepEqual(sent, []);
+  globalThis.window.pywebview.api.functional_http_session = async () =>
+    ({ ok: true, available: true, csrfHeader: "X-LiveTrader-CSRF", csrfToken: csrf });
+  await fresh.request("/api/runtime/stop", { method: "POST", body: {} });
+  assert.deepEqual(sent, [["/api/runtime/stop", csrf]]);
+});
+
 test.after(async () => {
   await cancelAllKisStartPreparations(); globalThis.fetch = previousFetch; delete globalThis.pywebview;
   if (previousWindow === undefined) delete globalThis.window; else globalThis.window = previousWindow;

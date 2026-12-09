@@ -2997,6 +2997,47 @@ class OrderGateTest(unittest.TestCase):
         self.assertIn("Watchdog critical", result["reason"])
         self.assertFalse(state.STATE["automation"]["crypto"]["enabled"])
 
+    def test_rejected_automation_provider_switch_leaves_committed_profile(self) -> None:
+        state.STATE["automation"]["stock"].update(provider="kis", enabled=False, mode="MONITOR")
+        before = copy.deepcopy(state.STATE["automation"]["stock"])
+        revision = state.STATE["config_revision"]
+        fake_snapshot = {"automation_profiles": [{"id": "stock", "title": "주식 자동화"}]}
+        runtime = {"profiles": {"stock": {"running": True, "runtimeIds": ["fixture-runtime"]}}}
+        with (
+            patch.object(state, "snapshot", return_value=fake_snapshot),
+            patch.object(state.LIVE_CONTINUOUS_CONTROLLER, "snapshot", return_value=runtime),
+            patch.object(state.LIVE_CONTINUOUS_CONTROLLER, "start") as start,
+        ):
+            failed = state.set_automation_profile("stock", False, provider="toss", mode="MONITOR")
+            self.assertFalse(failed["ok"])
+            self.assertEqual(state.STATE["automation"]["stock"], before)
+            self.assertEqual(state.STATE["config_revision"], revision)
+            start.assert_not_called()
+            bad_mode = state.set_automation_profile("stock", False, provider="toss", mode="BROKEN")
+            self.assertFalse(bad_mode["ok"])
+            self.assertEqual(state.STATE["automation"]["stock"], before)
+
+    def test_automation_provider_changes_only_after_candidate_readiness(self) -> None:
+        state.STATE["automation"]["stock"].update(provider="kis", enabled=False, mode="MONITOR")
+        fake_snapshot = {"automation_profiles": [{"id": "stock", "title": "주식 자동화", "live_strategy_count": 1}]}
+        with (
+            patch.object(state, "snapshot", return_value=fake_snapshot),
+            patch.object(state.LIVE_CONTINUOUS_CONTROLLER, "snapshot", return_value={"profiles": {}}),
+            patch.object(state, "profile_readiness_blocker_count", side_effect=[1, 0]) as blockers,
+            patch.object(state, "append_audit"),
+        ):
+            failed = state.set_automation_profile("stock", True, provider="toss", mode="SMALL_LIVE")
+            self.assertFalse(failed["ok"])
+            self.assertEqual(state.STATE["automation"]["stock"]["provider"], "kis")
+            self.assertEqual(state.STATE["automation"]["stock"]["mode"], "MONITOR")
+            self.assertFalse(state.STATE["automation"]["stock"]["enabled"])
+            succeeded = state.set_automation_profile("stock", True, provider="toss", mode="SMALL_LIVE")
+            self.assertTrue(succeeded["ok"])
+            self.assertEqual(state.STATE["automation"]["stock"]["provider"], "toss")
+            self.assertEqual(state.STATE["automation"]["stock"]["mode"], "SMALL_LIVE")
+            self.assertTrue(state.STATE["automation"]["stock"]["enabled"])
+            self.assertEqual([call.args[2] for call in blockers.call_args_list], ["toss", "toss"])
+
     def test_reconciliation_refreshes_read_only_broker_snapshots(self) -> None:
         self.use_temp_program_ledger(self.recovery_temp_dir.name)
 

@@ -114,7 +114,8 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
   const [binance, setBinance] = useState(EMPTY_STATUS);
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [statusError, setStatusError] = useState("");
 
   const controls = useMemo(
     () => cryptoFirstCombinedStatus(upbit, binance),
@@ -130,9 +131,9 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
       ]);
       setUpbit(upbitStatus && typeof upbitStatus === "object" ? upbitStatus : EMPTY_STATUS);
       setBinance(binanceStatus && typeof binanceStatus === "object" ? binanceStatus : EMPTY_STATUS);
-      setError("");
+      setStatusError("");
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "코인 기능시험 상태를 읽지 못했습니다.");
+      setStatusError(requestError instanceof Error ? requestError.message : "코인 기능시험 상태를 읽지 못했습니다.");
     } finally {
       if (!quiet) setBusy("");
     }
@@ -154,13 +155,15 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
   async function runAction(name, action) {
     setBusy(name);
     setMessage("");
-    setError("");
     try {
       const result = await action();
-      if (result?.ok === false) setError(result.reason || "요청이 안전 차단되었습니다.");
-      else setMessage(result?.reason || "요청을 처리했습니다.");
+      if (result?.ok === false) setActionError(result.reason || "요청이 안전 차단되었습니다.");
+      else {
+        setActionError("");
+        setMessage(result?.reason || "요청을 처리했습니다.");
+      }
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "요청에 실패했습니다.");
+      setActionError(requestError instanceof Error ? requestError.message : "요청에 실패했습니다.");
     } finally {
       await refresh({ quiet: true });
       setBusy("");
@@ -168,7 +171,7 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
   }
 
   const anyLaneActive = controls.upbit.active || controls.binance.active;
-  const statusKnown = upbit !== EMPTY_STATUS && binance !== EMPTY_STATUS && !error;
+  const statusKnown = upbit !== EMPTY_STATUS && binance !== EMPTY_STATUS && !statusError;
   const safeTerminalStates = new Set(["IDLE", "FINALIZED"]);
   const safeToLeave = statusKnown
     && !anyLaneActive
@@ -247,7 +250,8 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
 
       {busy && <p className="crypto-first-live-feedback ts-text-region">처리 중: {busy}</p>}
       {message && <p className="crypto-first-live-feedback crypto-first-live-feedback--ok ts-text-region">{message}</p>}
-      {error && <p className="crypto-first-live-feedback crypto-first-live-feedback--error ts-text-region">{error}</p>}
+      {actionError && <p className="crypto-first-live-feedback crypto-first-live-feedback--error ts-text-region" role="alert">명령 결과 · {actionError}</p>}
+      {statusError && <p className="crypto-first-live-feedback crypto-first-live-feedback--error ts-text-region" role="alert">상태 조회 · {statusError}</p>}
     </div>
   );
 }

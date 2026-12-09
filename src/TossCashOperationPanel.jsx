@@ -25,6 +25,8 @@ const reasons = {
   TOSS_EXISTING_ORDERS_CONFLICT: "선택한 종목에 기존 주문 또는 조건 주문이 있습니다. 기존 주문을 확인해 주세요.",
   TOSS_ORDER_ACK_UNKNOWN_NO_RETRY: "전송 결과를 확정할 수 없는 주문이 있습니다. 중복 주문을 막기 위해 재전송하지 않습니다. 토스 주문 내역을 확인해 주세요.",
   TOSS_OWNED_CLOSE_REGULAR_SESSION_REQUIRED: "이번 운용 보유분 정리는 원래 선택한 거래시간 범위에서 가능합니다.",
+  TOSS_OWNED_CLOSE_HOLDINGS_CHANGED: "확인한 운용의 보유 내역이 달라졌습니다. 최신 보유 수량을 확인하고 다시 동의해 주세요.",
+  TOSS_OWNED_CLOSE_RECONCILE_REQUIRED: "소유 주문 대조를 마치고 확인된 보유 수량을 확인해 주세요.",
 };
 function message(value) {
   if (!value) return "";
@@ -200,7 +202,7 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
   const [hours, setHours] = useState(6);
   const [binding, setBinding] = useState(false);
   const [consent, setConsent] = useState(false);
-  const [closeConsent, setCloseConsent] = useState(false);
+  const [closeConsent, setCloseConsent] = useState({});
   const [snapshot, setSnapshot] = useState(null);
   const [preferencesLoading, setPreferencesLoading] = useState(true);
   const [error, setError] = useState("");
@@ -217,6 +219,7 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
   const active = snapshot?.running || ["RUNNING", "STOPPING", "CLOSING"].includes(state);
   const preparing = busyAction === "prepare" || snapshot?.preparing || state === "PREPARING";
   const unresolved = snapshot?.unfinishedOwners || [];
+  const ownerDetails = new Map((snapshot?.unfinishedOwnerDetails || []).map(row => [row.ownerId, row]));
   const locked = busy || active || preparing || unresolved.length > 0;
   const preparation = snapshot?.preparation;
   const catalogReady = catalogState.status === "ready";
@@ -231,24 +234,35 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
     mounted.current = true;
     let stopped = false, timer;
     async function poll() {
-      if (progressOnly && document.hidden) {
+      if (submitted.current || (progressOnly && document.hidden)) {
         timer = window.setTimeout(poll, 5000);
         return;
       }
       const mutation = latestMutation.current;
       try {
         const value = await request(base + "status", { timeoutMs: 10000 });
-        if (!stopped && mutation === latestMutation.current) {
+        if (!stopped && !submitted.current && mutation === latestMutation.current) {
           if (!value.ok) throw new Error(value.reason);
           setSnapshot(value); setNow(Date.now());
           if (monitorOnly) setError("");
         }
-      } catch (err) { if (!stopped && mutation === latestMutation.current) setError(err.message); }
+      } catch (err) {
+        if (!stopped && !submitted.current && mutation === latestMutation.current) setError(err.message);
+      }
       if (!stopped) timer = window.setTimeout(poll, 5000);
     }
     poll();
     return () => { stopped = true; mounted.current = false; window.clearTimeout(timer); };
   }, [monitorOnly, progressOnly]);
+
+  useEffect(() => {
+    const revisions = new Map((snapshot?.unfinishedOwnerDetails || []).map(row => [row.ownerId, row.holdingsRevision]));
+    setCloseConsent(current => {
+      const approved = Object.entries(current);
+      const valid = approved.filter(([ownerId, revision]) => revisions.get(ownerId) === revision);
+      return valid.length === approved.length ? current : Object.fromEntries(valid);
+    });
+  }, [snapshot]);
 
   useEffect(() => {
     if (monitorOnly) return undefined;
@@ -285,6 +299,7 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
     if (submitted.current) return;
     submitted.current = true; setBusyAction(action); setError(""); setNotice("");
     latestMutation.current += 1;
+    if (["recover", "close_owned", "start"].includes(action)) setCloseConsent({});
     try {
       const result = await request(base + action, { method: "POST", body, timeoutMs: action === "start" || action === "recover" ? 180000 : 15000 });
       if (!result.ok) throw new Error(result.reason || "요청 결과를 확인하지 못했습니다.");
@@ -292,9 +307,13 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
       if (action === "preferences") setNotice(result.detail);
       else setSnapshot(result);
       if (action === "prepare") preparedRevision.current = scopeRevision.current;
-      if (["start", "close_owned"].includes(action)) { setConsent(false); setCloseConsent(false); }
+      if (action === "start") setConsent(false);
     } catch (err) { if (mounted.current) setError(err.message); }
-    finally { submitted.current = false; if (mounted.current) setBusyAction(""); }
+    finally {
+      latestMutation.current += 1;
+      submitted.current = false;
+      if (mounted.current) setBusyAction("");
+    }
   }
 
   if (progressOnly) {
@@ -356,10 +375,29 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
         <button className="primary" disabled={!ready || !consent || busy} onClick={() => act("start", { preparationId: preparation.preparationId, sourceHash: preparation.sourceHash, liveConsent: true })}>토스 실거래 시작</button>
       </div>}
       {!active && unresolved.length > 0 && <details className="ts-disclosure toss-cash-options"><summary className="toss-cash-warning">이전 운용 정리 필요 · {unresolved.length}건</summary>
-        <p>종료 시 보유 주식은 자동 매도하지 않습니다. 미체결·체결을 먼저 대조하고, 보유분이 남으면 직접 동의한 경우에만 이번 운용분을 매도합니다. 확인되지 않은 주문은 재전송하지 않습니다.</p>
-        {unresolved.map(owner => <div key={owner}><button disabled={busy} onClick={() => act("recover", { ownerId: owner, cancelOwnedOrders: true })}>소유 주문 대조·미체결 취소</button>
-          <label className="toss-cash-check"><input type="checkbox" checked={closeConsent} onChange={e => setCloseConsent(e.target.checked)} /><span>이번 운용의 확인된 보유 주식만 현재 호가의 지정가로 매도하는 데 동의합니다.</span></label>
-          <button disabled={busy || !closeConsent} onClick={() => act("close_owned", { ownerId: owner, liveConsent: true })}>이번 운용 보유분 매도·정리</button></div>)}
+        <p>소유 주문을 대조한 뒤 해당 운용의 보유분을 확인하고 매도할 수 있습니다.</p>
+        {unresolved.map(owner => {
+          const row = ownerDetails.get(owner);
+          const revision = row?.holdingsRevision;
+          const canClose = Boolean(revision && row.closeReady);
+          const consented = canClose && Object.hasOwn(closeConsent, owner) && closeConsent[owner] === revision;
+          const runLabel = `운용 ${owner.slice(-8)}`;
+          return <article key={owner} className="toss-cash-recovery" aria-label={runLabel}>
+            <header><strong title={owner}>{runLabel}</strong><span>{row?.accountLabel || "계좌 미확인"}</span>
+              <span>{tossTime(row?.startedAt) || "시작 시각 기록 없음"}</span></header>
+            {row?.positions?.length > 0 && <ul aria-label="운용 보유 주식">{row.positions.map(position =>
+              <li key={position.strategyInstanceId}>{position.symbol} · {displayQuantity(position.quantity) ?? "수량 미확인"}주</li>
+            )}</ul>}
+            {!canClose && <p className="muted">{row?.unresolvedOrders > 0 ? "미확정 소유 주문을 먼저 대조하세요." : "매도할 보유 수량을 확인해 주세요."}</p>}
+            <label className="toss-cash-check"><input type="checkbox" disabled={busy || !canClose} checked={consented}
+              onChange={event => setCloseConsent(current => ({ ...current, [owner]: event.target.checked ? revision : null }))} />
+              <span>{runLabel}에 표시된 보유 주식의 지정가 매도에 동의합니다.</span></label>
+            <div className="toss-cash-actions">
+              <button disabled={busy} onClick={() => act("recover", { ownerId: owner, cancelOwnedOrders: true })}>소유 주문 대조·미체결 취소</button>
+              <button disabled={busy || !consented} onClick={() => act("close_owned", { ownerId: owner, holdingsRevision: revision, liveConsent: true })}>이 운용의 보유분 매도·정리</button>
+            </div>
+          </article>;
+        })}
       </details>}
     </>}
     {notice && <p className="toss-cash-good" role="status">{notice}</p>}

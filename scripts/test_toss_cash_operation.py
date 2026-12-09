@@ -120,6 +120,20 @@ class OperationTests(unittest.TestCase):
     def dispatch(self,side='BUY'):
         return self.op.dispatch_signal(self.specs[0],self.decision(side=side),self.clock())
 
+    def seed_owned_fill(self):
+        # A recovered run can already have a terminal buy. Create that ledger
+        # state with the local fake transport, independently of new-buy authority.
+        spec = self.specs[0]
+        request = {
+            'clientOrderId': 'fixture-owned-buy', 'symbol': spec.symbol, 'side': 'BUY',
+            'orderType': 'LIMIT', 'timeInForce': 'DAY', 'quantity': '1', 'price': '100',
+        }
+        self.op.ledger.register(self.op.owner, request['clientOrderId'], {**request,'currency':'KRW'}, spec.strategy_instance_id)
+        ack = self.api.place_order(request)
+        self.op.ledger.acknowledge(self.op.owner, request['clientOrderId'], ack)
+        self.api.fill(ack['orderId'])
+        self.op.reconcile()
+
     def test_prepare_never_orders_claims_or_creates_owned_ledger(self):
         result=self.prepare()
         self.assertTrue(result['readOnly']); self.assertEqual(result['purpose'],PURPOSE)
@@ -210,7 +224,8 @@ class OperationTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             recovery=pool.submit(self.op.recover,{'ownerId':self.op.owner,'cancelOwnedOrders':True})
             self.assertTrue(entered.wait(5))
-            close=pool.submit(self.op.close_owned,{'ownerId':self.op.owner,'liveConsent':True})
+            owner_revision = self.op.status()['unfinishedOwnerDetails'][0]['holdingsRevision']
+            close=pool.submit(self.op.close_owned,{'ownerId':self.op.owner,'liveConsent':True,'holdingsRevision':owner_revision})
             self.assertFalse(close.done())
             release.set(); self.assertTrue(recovery.result(timeout=5)['ok'])
             with self.assertRaisesRegex(ValueError,'EXACT_RECOVERY_OWNER_REQUIRED'): close.result(timeout=5)
@@ -337,12 +352,16 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(validate_spec(spec())[2],'KRW')
 
     def test_explicit_owned_close_requires_consent_and_sells_no_existing_asset(self):
-        self.start(); self.dispatch(); self.api.fill('o1'); self.op.reconcile(); self.op._finish()
+        self.start(); self.seed_owned_fill(); self.op._finish()
         self.assertEqual(self.api.positions['005930'],5)
         with self.assertRaisesRegex(ValueError,'CONSENT'): self.op.close_owned({'ownerId':self.op.owner,'liveConsent':False})
+        approved = self.op.status()['unfinishedOwnerDetails'][0]
+        self.assertEqual(approved['accountLabel'], '••••7890')
+        self.assertEqual(approved['startedAt'], self.op.view['startedAt'])
         with patch('live_trader.toss_cash_operation.threading.Thread') as thread:
             thread.return_value.is_alive.return_value=False
-            self.op.close_owned({'ownerId':self.op.owner,'liveConsent':True})
+            self.op.close_owned({'ownerId':self.op.owner,'liveConsent':True,'holdingsRevision':approved['holdingsRevision']})
+            worker_args = thread.call_args.kwargs['args']
         self.op.thread=None
         def fill_wait(_seconds):
             self.clock.advance(2)
@@ -350,11 +369,38 @@ class OperationTests(unittest.TestCase):
                 if row['status']=='PENDING': self.api.fill(oid)
             return False
         self.op.stop_event.wait=fill_wait
-        self.op._close_owned_worker()
+        self.op._close_owned_worker(*worker_args)
         self.assertEqual(self.api.positions,self.api.original)
         self.assertEqual(self.api.calls[-1][1]['quantity'],'1')
         self.assertEqual(self.api.calls[-1][1]['side'],'SELL')
         self.assertEqual(self.op.ledger.unfinished(),[])
+
+    def test_owned_close_consent_is_bound_to_owner_and_holdings(self):
+        self.start()
+        self.seed_owned_fill()
+        owner = self.op.owner
+        other = 'live-runtime:toss-fixture-other'
+        scope = self.op.ledger.project(owner)['scope']
+        self.op.ledger.initialize(other, scope, {'KRW': '300000'})
+        first, second = (
+            next(row for row in self.op.status()['unfinishedOwnerDetails'] if row['ownerId'] == target)
+            for target in (owner, other)
+        )
+        self.assertNotEqual(first['holdingsRevision'], second['holdingsRevision'])
+        self.assertEqual(first['positions'][0]['quantity'], '1')
+        self.assertEqual(second['positions'][0]['quantity'], '0')
+        self.assertFalse(second['closeReady'])
+        calls = self.api.calls[:]
+        with self.assertRaisesRegex(ValueError, 'HOLDINGS_CHANGED'):
+            self.op.close_owned({'ownerId': other, 'holdingsRevision': first['holdingsRevision'], 'liveConsent': True})
+        self.op.ledger.append(owner, 'TERMINAL', owner + ':fixture-extra-fill', {
+            'strategyInstanceId': self.specs[0].strategy_instance_id, 'side': 'BUY',
+            'currency': 'KRW', 'quantity': '1', 'amount': '100', 'fee': '0', 'orderId': 'fixture-extra-fill',
+        })
+        self.assertEqual(self.op.ledger.project(owner)['positions'][self.specs[0].strategy_instance_id], '2')
+        with self.assertRaisesRegex(ValueError, 'HOLDINGS_CHANGED'):
+            self.op.close_owned({'ownerId': owner, 'holdingsRevision': first['holdingsRevision'], 'liveConsent': True})
+        self.assertEqual(self.api.calls, calls)
 
     def test_terminal_limit_price_change_and_ledger_rewrite_are_rejected(self):
         self.start(); self.dispatch(); self.api.fill('o1'); self.api.book['o1']['price']='999'

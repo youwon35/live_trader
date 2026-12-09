@@ -5839,6 +5839,8 @@ function AutomationLauncherPanel({
   const profileRuntime = runtimeForDeployment(runtime, deploymentContext) || {};
   const runtimeForProfile = profileRuntime?.profileId === activeProfile.id;
   const runtimeRunning = Boolean(profileRuntime?.running && runtimeForProfile);
+  const providerSelectionLocked = runtimeRunning || runtime?.profiles?.[activeProfile.id]?.running === true
+    || accountRuntimes.some((row) => row.profileId === activeProfile.id);
   const selectedRuntimeScope = {
     profileId: activeProfile.id, runtimeId: profileRuntime.runtimeId, deploymentId: deploymentContext?.id,
   };
@@ -5978,9 +5980,10 @@ function AutomationLauncherPanel({
             {[["toss", "토스증권"], ["kis", "한국투자증권"]].map(([provider, label]) => (
               <button key={provider} type="button" className={activeProfile.provider === provider ? "active" : ""}
                 aria-pressed={activeProfile.provider === provider}
+                disabled={providerSelectionLocked}
                 onClick={() => onAutomation(activeProfile.id, activeProfile.enabled, provider, activeProfile.mode)}>{label}</button>
             ))}
-            <small>저장 전략의 계좌 연결은 자동 변경하지 않습니다.</small>
+            <small>{providerSelectionLocked ? "운용을 중지한 뒤 증권사를 변경할 수 있습니다." : "저장 전략의 계좌 연결은 자동 변경하지 않습니다."}</small>
           </div>
         )}
         {activeProfile.id === "crypto" && (
@@ -5989,6 +5992,7 @@ function AutomationLauncherPanel({
               <button
                 className={activeProfile.provider === provider ? "active" : ""}
                 aria-pressed={activeProfile.provider === provider}
+                disabled={providerSelectionLocked}
                 type="button"
                 key={provider}
                 onClick={() => onAutomation(activeProfile.id, activeProfile.enabled, provider, activeProfile.mode)}
@@ -5996,6 +6000,7 @@ function AutomationLauncherPanel({
                 {provider === "binance" ? "Binance" : "Upbit"}
               </button>
             ))}
+            {providerSelectionLocked && <small>운용을 중지한 뒤 거래소를 변경할 수 있습니다.</small>}
           </div>
         )}
         <div className="automation-mode-grid">
@@ -6289,7 +6294,7 @@ function WatchdogPanel({ watchdog, onWatchdog, className = "" }) {
         <ActionButton
           className="secondary-button"
           icon={<Radio size={16} />}
-          label="자동 상태 점검 점검"
+          label="자동 상태 점검"
           onClick={onWatchdog}
           status={tone === "danger" ? "error" : tone === "success" ? "success" : undefined}
         />
@@ -6355,6 +6360,7 @@ function RetryPolicyPanel({ policy, onRetryPolicy, children }) {
   return (
     <section className="panel retry-policy-panel">
       <PanelHeader title="재시도 정책" />
+      <p className="muted">이번 Live Trader 실행에 적용됩니다. 앱을 다시 시작하면 기본값을 사용합니다.</p>
       <div className="settings-list">
         {policy.map((setting) => (
           <div className={`setting-row ${setting.type === "boolean" && settingsBooleanValue(setting.value) ? "active" : ""}`} key={setting.key}>

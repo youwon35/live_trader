@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -106,15 +107,50 @@ def settings_fingerprint(settings):
     return stable_sha256({key:settings.get(key,'') for key in ('TOSS_CLIENT_ID','TOSS_CLIENT_SECRET','TOSS_ACCOUNT_SEQ')})
 
 
-def exact_account(api, settings):
+def exact_account_observation(api, settings):
     if not str(settings.get('TOSS_ACCOUNT_SEQ') or '').strip():
         raise ValueError('TOSS_ACCOUNT_SELECTION_REQUIRED')
     rows=api.accounts()
     if not isinstance(rows,list): raise ValueError('TOSS_ACCOUNT_RESPONSE_INVALID')
     found=[row for row in rows if str(row.get('accountSeq'))==str(settings.get('TOSS_ACCOUNT_SEQ')) and row.get('accountType')=='BROKERAGE']
     if len(found)!=1: raise ValueError('TOSS_EXACT_ACCOUNT_REQUIRED')
-    return credential_account_identity(broker='toss',api_key=settings.get('TOSS_CLIENT_ID',''),
-        account_number=found[0].get('accountNo',''),account_product='VERIFIED_ACCOUNT_NUMBER')
+    account = found[0].get('accountNo','')
+    identity = credential_account_identity(broker='toss',api_key=settings.get('TOSS_CLIENT_ID',''),
+        account_number=account,account_product='VERIFIED_ACCOUNT_NUMBER')
+    suffix = re.sub(r'[ -]', '', str(account))[-4:]
+    return identity, '••••' + suffix
+
+
+def exact_account(api, settings):
+    return exact_account_observation(api, settings)[0]
+
+
+def _owned_close_details(owner, projection):
+    scope = projection['scope']
+    positions = [
+        {
+            'strategyInstanceId': spec['strategyInstanceId'],
+            'symbol': spec['symbol'],
+            'quantity': format(amount(projection['positions'].get(spec['strategyInstanceId'], 0)), 'f'),
+        }
+        for spec in scope['specs']
+    ]
+    known_strategies = {row['strategyInstanceId'] for row in positions}
+    unresolved = projection['unresolvedOrders']
+    revision = stable_sha256({
+        'ownerId': owner, 'identity': scope['identity'], 'sourceHash': scope.get('sourceHash'),
+        'positions': positions, 'terminalCount': projection['terminalCount'], 'orderCount': projection['orderCount'],
+    })
+    account_label = scope.get('accountLabel') or ''
+    if not re.fullmatch(r'••••[0-9]{4}', account_label):
+        identity = scope['identity']
+        account_label = '계좌 식별 …' + identity[-8:] if re.fullmatch(r'toss-account-v1:[a-f0-9]{64}', identity) else '계좌 미확인'
+    return {
+        'ownerId': owner, 'startedAt': scope.get('startedAt'), 'accountLabel': account_label,
+        'positions': positions, 'unresolvedOrders': unresolved, 'holdingsRevision': revision,
+        'closeReady': unresolved == 0 and set(projection['positions']) <= known_strategies
+        and any(amount(row['quantity']) > 0 for row in positions),
+    }
 
 
 def stock_metadata(api, symbols):
@@ -215,6 +251,10 @@ class TossCashOperation:
             value['running']=bool(self.thread and self.thread.is_alive())
             value['preparing']=bool(self.preparation_thread and self.preparation_thread.is_alive())
             value['unfinishedOwners']=self.ledger.unfinished()
+            if not value['running'] and not value['preparing']:
+                value['unfinishedOwnerDetails'] = [
+                    _owned_close_details(owner, self.ledger.project(owner)) for owner in value['unfinishedOwners']
+                ]
             if not value['running'] and value['unfinishedOwners'] and value['state']=='IDLE':
                 value['state']='RECOVERY_REQUIRED'; value['reason']='이전 운용의 소유 주문·보유분 대조가 필요합니다. 자동 재시작하지 않습니다.'
             if self.prepared and 'preparationId' in self.prepared:
@@ -369,7 +409,8 @@ class TossCashOperation:
                 raise ValueError('TOSS_PREPARED_SCOPE_CHANGED')
             api=self.factory(settings,True); symbols=[s.symbol for s in p['specs']]
             actual_holdings=holdings(api,symbols)
-            if (exact_account(api,settings)!=p['identity'] or set(actual_holdings)!=set(p['baseline'])
+            identity, account_label = exact_account_observation(api, settings)
+            if (identity!=p['identity'] or set(actual_holdings)!=set(p['baseline'])
                     or any(amount(actual_holdings[k])!=amount(p['baseline'][k]) for k in actual_holdings)):
                 raise ValueError('TOSS_PREPARED_ACCOUNT_CHANGED')
             if open_orders(api,symbols): raise ValueError('TOSS_EXISTING_ORDERS_CONFLICT')
@@ -391,13 +432,14 @@ class TossCashOperation:
                     for symbol in sorted(set(symbols)):
                         self.scopes.append(self.coordinator.claim_scope(owner_id=self.owner,broker='toss',account_identity=p['identity'],market='CASH',symbol=symbol))
                     scope={k:p[k] for k in ('sourceHash','budgets','factors','baseline','identity','settingsHash','config')}
-                    scope.update(specs=[s.to_dict() for s in p['specs']],claims=self.claims,scopes=self.scopes)
+                    scope.update(specs=[s.to_dict() for s in p['specs']],claims=self.claims,scopes=self.scopes,
+                                 startedAt=self.clock(), accountLabel=account_label)
                     self.ledger.initialize(self.owner,scope,p['budgets'])
                 except Exception:
                     for scope in self.scopes: self.coordinator.release_unsubmitted_scope(scope_key=scope['scopeKey'],owner_id=self.owner)
                     for claim in self.claims: self.pool.release_unstarted(claim_id=claim['claimId'],owner_id=self.owner)
                     raise
-            self.stop_event.clear(); self.started_wall=self.clock(); self.started_mono=self.monotonic()
+            self.stop_event.clear(); self.started_wall=scope['startedAt']; self.started_mono=self.monotonic()
             self.pending_signals={}
             self.view.update(state='RUNNING',ownerId=self.owner,startedAt=self.started_wall,reason='완성봉을 평가하고 이후 실제 호가에서 지정가 주문을 준비합니다.',ordersSubmitted=0,evaluations=0,activity=[])
             self.api=api; self.histories={k:list(v) for k,v in p['history'].items()}
@@ -596,11 +638,17 @@ class TossCashOperation:
         """
         with self.work_lock:
             if self.thread and self.thread.is_alive(): raise ValueError('TOSS_STOP_RUN_BEFORE_CLOSE')
-            if set(payload)!={'ownerId','liveConsent'} or payload.get('liveConsent') is not True:
+            if set(payload)!={'ownerId','liveConsent','holdingsRevision'} or payload.get('liveConsent') is not True:
                 raise ValueError('TOSS_OWNED_CLOSE_CONSENT_REQUIRED')
             owner=payload['ownerId']
             if owner not in self.ledger.unfinished(): raise ValueError('TOSS_EXACT_RECOVERY_OWNER_REQUIRED')
-            scope=self.ledger.project(owner)['scope']; settings=self.settings()
+            projection = self.ledger.project(owner)
+            approved = _owned_close_details(owner, projection)
+            if payload['holdingsRevision'] != approved['holdingsRevision']:
+                raise ValueError('TOSS_OWNED_CLOSE_HOLDINGS_CHANGED')
+            if not approved['closeReady']:
+                raise ValueError('TOSS_OWNED_CLOSE_RECONCILE_REQUIRED')
+            scope=projection['scope']; settings=self.settings()
             if settings_fingerprint(settings)!=scope['settingsHash']: raise ValueError('TOSS_RECOVERY_CREDENTIALS_CHANGED')
             api=self.factory(settings,True)
             if exact_account(api,settings)!=scope['identity']: raise ValueError('TOSS_RECOVERY_ACCOUNT_CHANGED')
@@ -610,22 +658,22 @@ class TossCashOperation:
             self.prepared={**scope,'specs':specs}; self.stop_event.clear()
             self.started_wall=self.clock(); self.started_mono=self.monotonic()
             self.view.update(state='CLOSING',ownerId=owner,reason='이번 운용의 확인된 보유분만 현재 매수 호가의 지정가로 매도합니다.')
-            self.thread=threading.Thread(target=self._close_owned_worker,name='TossOwnedPositionClose',daemon=False)
+            self.thread=threading.Thread(target=self._close_owned_worker,args=(approved,),name='TossOwnedPositionClose',daemon=False)
             self.thread.start()
             return {'ok':True,**self.status()}
 
-    def _close_owned_worker(self):
+    def _close_owned_worker(self, approved):
         try:
-            projection=self.reconcile(cancel=True)
-            for _ in range(15):
-                if not projection['unresolvedOrders']: break
-                if self.stop_event.wait(2): break
-                projection=self.reconcile()
-            if projection['unresolvedOrders']: raise ValueError('TOSS_OWNED_CLOSE_PENDING_UNRESOLVED')
+            projection = self.ledger.project(self.owner)
+            if _owned_close_details(self.owner, projection)['holdingsRevision'] != approved['holdingsRevision']:
+                raise ValueError('TOSS_OWNED_CLOSE_HOLDINGS_CHANGED')
+            approved_quantities = {row['strategyInstanceId']: amount(row['quantity']) for row in approved['positions']}
             for spec in self.prepared['specs']:
                 self._guard()
                 if self.stop_event.is_set(): break
                 projection=self.ledger.project(self.owner); qty=amount(projection['positions'].get(spec.strategy_instance_id,0))
+                if projection['unresolvedOrders'] or qty != approved_quantities[spec.strategy_instance_id]:
+                    raise ValueError('TOSS_OWNED_CLOSE_HOLDINGS_CHANGED')
                 if not qty: continue
                 if not profile_open(spec,self.api,self.clock()): raise ValueError('TOSS_OWNED_CLOSE_PROFILE_SESSION_REQUIRED')
                 expected={k:amount(v) for k,v in self.prepared['baseline'].items()}
@@ -663,6 +711,9 @@ class TossCashOperation:
                     normalize_orderbook(raw,symbol=spec.symbol,currency=currency,received_at=received,now=self.clock(),after=observed)
                     if profile['mode']=='EXTENDED': execution_scope(self.api,profile,spec.symbol,stock,now=self.clock())
                     self._assert_account_dispatch(spec.symbol)
+                    current = self.ledger.project(self.owner)
+                    if current['unresolvedOrders'] or amount(current['positions'].get(spec.strategy_instance_id, 0)) != qty:
+                        raise ValueError('TOSS_OWNED_CLOSE_HOLDINGS_CHANGED')
                     self.ledger.register(self.owner,cid,{**request,'currency':currency,'stockSessionProfile':profile_for_spec(spec),'stockSessionProfileHash':profile_hash(profile_for_spec(spec))},spec.strategy_instance_id)
                     for claim in self.claims: self.pool.mark_started(claim_id=claim['claimId'],owner_id=self.owner)
                     self.ledger.acknowledge(self.owner,cid,self.factory(mutation_settings,False).place_order(request))

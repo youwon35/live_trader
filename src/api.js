@@ -962,9 +962,7 @@ export async function request(path, options = {}) {
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const method = options.method ?? "GET";
-    const kisPreparationMutation = ["/api/runtime/kis-manual-start-challenge", "/api/runtime/kis-native-prepare-cancel",
-      "/api/preparation/market-gaps/begin", "/api/preparation/market-gaps/cancel"].includes(path);
-    const functionalHeaders = kisPreparationMutation ? await new Promise((resolve, reject) => {
+    const functionalHeaders = await new Promise((resolve, reject) => {
         let waiterFlight = null;
         const aborted = () => {
           if (functionalHttpSessionFlight === waiterFlight && waiterFlight?.state === "PENDING") {
@@ -977,7 +975,7 @@ export async function request(path, options = {}) {
         trustedFunctionalHttpHeaders(method, (flight) => { waiterFlight = flight; }).then(resolve, reject).finally(() => {
           controller.signal.removeEventListener("abort", aborted);
         });
-      }) : await trustedFunctionalHttpHeaders(method);
+    });
     controller.signal.throwIfAborted();
     const response = await fetch(path, {
       method,

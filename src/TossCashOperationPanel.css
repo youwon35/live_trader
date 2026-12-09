@@ -11,6 +11,9 @@
 .toss-cash-check input { flex: 0 0 auto; margin-top: 4px; width: 18px; height: 18px; }
 .toss-cash-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
 .toss-cash-start { padding: 16px; margin-top: 16px; background: var(--surface-subtle,#eef5f2); border-radius: 12px; }
+.toss-cash-recovery { margin-block: 12px; padding: 12px; border: 1px solid var(--border,#dfe7e8); border-radius: 8px; min-width: 0; overflow-wrap: anywhere; }
+.toss-cash-recovery header { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.toss-cash-recovery button { white-space: normal; max-width: 100%; }
 .toss-cash-stats { display: flex; flex-wrap: wrap; gap: 16px; margin: 16px 0; }
 .toss-cash-stats b { margin-left: 6px; }
 .toss-cash-good { color: var(--success-text,#218376); }
