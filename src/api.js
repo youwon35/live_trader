@@ -320,6 +320,14 @@ export async function getTelegramDeliveryStatus() {
   return request("/api/telegram");
 }
 
+export async function getNotificationCenterState() {
+  return request("/api/notification-center/state", { timeoutMs: 4000 });
+}
+
+export async function writeNotificationCenterState(state) {
+  return request("/api/notification-center/state", { method: "POST", body: { state }, timeoutMs: 4000 });
+}
+
 export async function getUiSettings() {
   return request("/api/ui-settings");
 }

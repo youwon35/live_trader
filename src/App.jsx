@@ -76,6 +76,8 @@ import {
   getSnapshot,
   getTelegramConnection,
   getTelegramDeliveryStatus,
+  getNotificationCenterState,
+  writeNotificationCenterState,
   getUiSettings,
   getValidationSmallLive,
   isApiConnectionFailure,
@@ -1682,11 +1684,13 @@ function App() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationState, setNotificationState] = useState(() => loadNotificationState(notificationStorage(), NOTIFICATION_STORAGE_KEY));
   const [notificationPersistenceAvailable, setNotificationPersistenceAvailable] = useState(true);
+  const [notificationDiskStatus, setNotificationDiskStatus] = useState("loading");
   const [taskNotificationEvents, setTaskNotificationEvents] = useState(() => readTaskNotificationEvents(notificationStorage(), "live_trader"));
   const [selectedDeploymentId, setSelectedDeploymentId] = useState(() => readStoredValue(DEPLOYMENT_CONTEXT_STORAGE_KEY, ""));
   const workspaceRef = useRef(null);
   const notificationRef = useRef(null);
   const notificationPanelRef = useRef(null);
+  const notificationWriteRef = useRef({ writing: false, pending: null, savedKey: null });
   const snapshotReadCoordinatorRef = useRef(null);
   if (!snapshotReadCoordinatorRef.current) snapshotReadCoordinatorRef.current = createSnapshotReadCoordinator();
   const snapshotResponseGateRef = useRef(null);
@@ -2340,17 +2344,63 @@ function App() {
   const selectedRuntimeMode = runtimeModeForDeployment(snapshot, deploymentContext);
   const shortLiveHeader = shortLiveHeaderState(snapshot);
   useEffect(() => {
-    if (accountSwitchPending) return;
+    let mounted = true;
+    getNotificationCenterState().then(payload => {
+      if (!mounted) return;
+      if (payload.ok !== true) throw new Error("알림 기록 확인 실패");
+      if (payload.state) {
+        const storage = { getItem: () => JSON.stringify(payload.state) };
+        setNotificationState(loadNotificationState(storage, NOTIFICATION_STORAGE_KEY));
+        notificationWriteRef.current.savedKey = JSON.stringify([payload.state.events.map(event => event?.id), payload.state.readIds]);
+      }
+      setNotificationDiskStatus("ready");
+    }).catch(() => {
+      if (!mounted) return;
+      setNotificationDiskStatus("unavailable");
+      setNotificationPersistenceAvailable(false);
+    });
+    return () => { mounted = false; };
+  }, []);
+
+  useEffect(() => {
+    if (accountSwitchPending || notificationDiskStatus === "loading") return;
     setNotificationState(current => applyLiveNotificationSnapshot(current, currentSnapshot, {
       connectionFailed: Boolean(connectionError && currentSnapshot.api_connected !== true),
       accountRefreshFailed: Boolean(accountRefreshState.error),
       accountRefreshConfirmedAt: accountRefreshState.lastSuccessAt,
     }));
-  }, [currentSnapshot, connectionError, accountRefreshState.error, accountRefreshState.lastSuccessAt, accountSwitchPending]);
+  }, [currentSnapshot, connectionError, accountRefreshState.error, accountRefreshState.lastSuccessAt, accountSwitchPending, notificationDiskStatus]);
 
   useEffect(() => {
-    setNotificationPersistenceAvailable(saveNotificationState(notificationStorage(), NOTIFICATION_STORAGE_KEY, notificationState));
-  }, [notificationState]);
+    if (notificationDiskStatus === "loading") return;
+    const queue = notificationWriteRef.current;
+    // Reinstate the durable incident history, not every healthy polling tick.
+    const key = JSON.stringify([notificationState.events.map(event => event.id), notificationState.readIds]);
+    if (key === queue.savedKey || key === queue.pending?.key) return;
+    saveNotificationState(notificationStorage(), NOTIFICATION_STORAGE_KEY, notificationState);
+    if (notificationDiskStatus !== "ready" || !notificationState.events.length && queue.savedKey === null) return;
+    queue.pending = { key, state: notificationState };
+    if (queue.writing) return;
+    queue.writing = true;
+    void (async () => {
+      try {
+        while (queue.pending) {
+          const pending = queue.pending;
+          queue.pending = null;
+          try {
+            if (pending.key === queue.savedKey) continue;
+            const reply = await writeNotificationCenterState(pending.state);
+            setNotificationPersistenceAvailable(reply?.ok === true);
+            if (reply?.ok) queue.savedKey = pending.key;
+          } catch {
+            setNotificationPersistenceAvailable(false);
+          }
+        }
+      } finally {
+        queue.writing = false;
+      }
+    })();
+  }, [notificationState, notificationDiskStatus]);
   function refreshTaskNotificationEvents() {
     setTaskNotificationEvents(readTaskNotificationEvents(notificationStorage(), "live_trader"));
   }

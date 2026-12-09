@@ -34,6 +34,7 @@ try {
     const errors = [];
     const forbidden = [];
     const calls = [];
+    let diskState = null;
     await context.addInitScript(() => {
       window.pywebview = { api: { functional_http_session: async () => ({
         ok: true, available: true, csrfHeader: "X-LiveTrader-CSRF", csrfToken: "fixture-csrf-".repeat(4),
@@ -52,7 +53,7 @@ try {
       }
       const method = request.method();
       calls.push(`${method} ${path}`);
-      if (method !== "GET" && !["/api/execution-events", "/api/reconcile"].includes(path)) {
+      if (method !== "GET" && !["/api/execution-events", "/api/reconcile", "/api/notification-center/state"].includes(path)) {
         forbidden.push(`${method} ${path}`);
         return route.abort();
       }
@@ -65,6 +66,10 @@ try {
           notification_observation: { observed_at: new Date().toISOString() } } };
       }
       if (path === "/api/ui-settings") body = { ...body, settings: { appearance: { mode } } };
+      if (path === "/api/notification-center/state") {
+        if (method === "POST") diskState = request.postDataJSON().state;
+        body = { ...body, state: diskState };
+      }
       return route.fulfill({ status: 200, json: body });
     });
     const page = await context.newPage();
@@ -87,9 +92,13 @@ try {
       await panel.getByRole("button", { name: "다음", exact: true }).click();
       assert.equal(await panel.locator("article").count(), 1);
       await history.click();
+      const persistedRead = page.waitForResponse(response => response.url().endsWith("/api/notification-center/state")
+        && response.request().method() === "POST" && response.request().postDataJSON().state.readIds.length === 1);
       await panel.getByRole("button", { name: "읽음", exact: true }).first().click();
       assert.equal(await panel.getByRole("tab", { name: "알림 기록 · 안 읽음 20", exact: true }).count(), 1);
       assert.equal(await bell.count(), 1);
+      await persistedRead;
+      await page.evaluate(() => window.localStorage.clear());
       await page.reload({ waitUntil: "domcontentloaded" });
       await bell.click();
       await panel.getByRole("tab", { name: "알림 기록 · 안 읽음 20", exact: true }).waitFor();

@@ -37,6 +37,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18795
 SETTINGS_DIR = Path(os.getenv("APPDATA") or Path.home()) / "LiveTrader"
 UI_SETTINGS_FILE = SETTINGS_DIR / "ui-settings.json"
+NOTIFICATION_STATE_FILE = SETTINGS_DIR / "notification-center-v1.json"
 SHARED_SETTINGS_DIR = Path(os.getenv("APPDATA") or Path.home()) / "trading_programs"
 STRATEGY_SEARCH_PRESETS_FILE = SHARED_SETTINGS_DIR / "strategy-search-presets.json"
 STRATEGY_SEARCH_PRESET_SCHEMA = "strategy-search-presets-v1"
@@ -78,6 +79,7 @@ _FUNCTIONAL_STATUS_PATHS = frozenset(
         "/api/toss/operation/status", "/api/toss/operation/catalog", "/api/toss/operation/preferences",
         "/api/short-live-tests/snapshot",
         "/api/runtime/batches/status",
+        "/api/notification-center/state",
         "/api/short-live-tests/catalog",
         "/api/direct-strategies",
         "/api/paper-candidates",
@@ -658,6 +660,15 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
                     "shared_fx_reference": read_shared_fx(),
                 }
             )
+            return
+        if parsed.path == "/api/notification-center/state":
+            from .notification_storage import read_state
+
+            try:
+                value = read_state(NOTIFICATION_STATE_FILE)
+                self.send_json({"ok": True, "state": value})
+            except (OSError, ValueError):
+                self.send_json({"ok": False, "reason": "알림 기록을 읽지 못했습니다."}, status=503)
             return
         if parsed.path == "/api/ui-settings":
             self.send_json({"ok": True, "settings": read_ui_settings()})
@@ -1290,6 +1301,15 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
                     payload.get("note", ""),
                 )
             )
+            return
+        if parsed.path == "/api/notification-center/state":
+            from .notification_storage import write_state
+
+            try:
+                write_state(NOTIFICATION_STATE_FILE, payload.get("state"))
+                self.send_json({"ok": True})
+            except (OSError, ValueError):
+                self.send_json({"ok": False, "reason": "알림 기록을 저장하지 못했습니다."}, status=503)
             return
         if parsed.path == "/api/ui-settings":
             self.send_json({"ok": True, "settings": write_ui_settings(payload)})
