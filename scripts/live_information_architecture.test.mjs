@@ -103,13 +103,13 @@ test("default pages prioritize decisions and move technical evidence into disclo
   assert.match(risk, /OperationalSafeguardsPanel/);
   assert.match(risk, /title="리스크 정책·재시도·선물 계산"/);
 
-  assert.match(settings, /<AppearanceControlPanel[\s\S]*?<TelegramConnectionPanel \/>[\s\S]*?<BrokerConnectionAssistant/);
+  assert.match(settings, /<BrokerConnectionAssistant[\s\S]*?<TelegramConnectionPanel \/>[\s\S]*?<AppearanceControlPanel/);
   assert.doesNotMatch(settings, /DoctorHistoryPanel|TossConnectionCheck|StockSessionGuide|ExternalResearchPanel/);
   assert.doesNotMatch(appSource, /TradingView|ExternalResearchPanel/);
   const accountWorkspace = between(workspace, 'if (selectedNav === "accounts")', 'if (selectedNav === "orders")');
   assert.doesNotMatch(accountWorkspace, /TossAccountSelection|프로그램 기준 원장/);
   const brokerAssistant = between(appSource, "function BrokerConnectionAssistant", "function TelegramConnectionPanel");
-  assert.match(brokerAssistant, /activeGroup === "toss" && \(\s*<TossAccountSelection/);
+  assert.match(brokerAssistant, /account=\{activeGroup === "toss" \? \(\s*<TossAccountSelection/);
   assert.match(appSource, /<FeatureHelp[^>]*>[\s\S]*?<StockSessionGuide \/>[\s\S]*?<\/FeatureHelp>/);
   assert.match(settings, /ts-settings-stack/);
   assert.doesNotMatch(settings, /CompactDisclosure/);

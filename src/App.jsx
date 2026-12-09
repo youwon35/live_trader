@@ -144,6 +144,8 @@ import { createAllocationWorkspace } from "../../../packages/design/allocation-w
 import { createSharedFxReferencePanel } from "../../../packages/design/shared-fx-reference.js";
 import { liveAllocationAccounts } from "./accountAllocation.js";
 import { createAppearanceSettingsSection } from "../../../packages/design/settings-section.js";
+import { BROKER_CONNECTION_PROVIDERS, createProviderConnectionUI } from "../../../packages/design/provider-connection-settings.js";
+import "../../../packages/design/provider-connection-settings.css";
 import {
   formatBarCountdown,
   nextClosedBarSummary,
@@ -741,7 +743,7 @@ function persistUiSettings(partial = {}) {
 
 const appearanceThemeOptions = [
   { id: "dark", label: "다크", icon: Moon },
-  { id: "light", label: "화이트", icon: Sun },
+  { id: "light", label: "라이트", icon: Sun },
 ];
 
 function readStoredMap(key) {
@@ -3061,6 +3063,9 @@ function WorkspaceContent({
   if (selectedNav === "settings") {
     return renderPage(
       <section className="settings-page-layout ts-settings-stack">
+        <BrokerConnectionAssistant diagnostics={snapshot.broker_diagnostics} runtimeSnapshot={snapshot}
+          onSave={onEnvSettings} onShowAccounts={() => onNavigate("accounts")} />
+        <TelegramConnectionPanel />
         <AppearanceControlPanel
           appearance={appearance}
           updateAppearance={updateAppearance}
@@ -3068,8 +3073,6 @@ function WorkspaceContent({
           changeLayoutMode={changeLayoutMode}
           resetWorkspaceLayout={resetWorkspaceLayout}
         />
-        <TelegramConnectionPanel />
-        <BrokerConnectionAssistant brokers={snapshot.brokers} diagnostics={snapshot.broker_diagnostics} runtimeSnapshot={snapshot} onSave={onEnvSettings} />
       </section>,
     );
   }
@@ -5119,16 +5122,47 @@ function AppearanceControlPanel({ appearance, updateAppearance, layoutMode, chan
   );
 }
 
-function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnapshot = {}, onSave }) {
+const { ProviderConnectionSettings, ProviderConnectionTabs, ConnectionField, ConnectionActions } = createProviderConnectionUI(React);
+const liveProviderAccountFields = new Set(["KIS_ACCOUNT_NO", "KIS_ACCOUNT_PRODUCT_CODE"]);
+
+function liveConnectionAccountSummary(snapshot, provider, changedAfter = 0, now = Date.now()) {
+  const scopes = provider === "binance" ? ["binance", "binance-futures"] : [provider];
+  const rows = (snapshot.accounts ?? []).filter(row => scopes.includes(row.broker_id));
+  const verified = row => row.broker_id === "toss" ? row.account_identity_verified === true
+    : Number.isFinite(row.broker_cash_value) || Number.isFinite(row.broker_equity_value);
+  const receipt = row => row.lookup_status === "error" ? row.last_attempt_at || row.observed_at : row.observed_at;
+  const currentRows = rows.filter(row => Date.parse(receipt(row) || "") > changedAfter);
+  const currentVerified = currentRows.filter(verified);
+  const fresh = currentVerified.filter(row => {
+    const stamp = Date.parse(row.observed_at);
+    return snapshot.api_connected === true && row.lookup_status === "success" && row.account_observation_fresh === true
+      && now >= stamp && now - stamp <= Number(row.observation_max_age_seconds) * 1000;
+  });
+  const failed = currentRows.some(row => row.lookup_status === "error") || (!changedAfter && scopes.some(scope =>
+    brokerAccountObservation(snapshot, scope, now).status === "fail"));
+  const latest = candidates => candidates.map(receipt).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+  const complete = fresh.length > 0 && fresh.length === rows.length
+    && scopes.every(scope => fresh.some(row => row.broker_id === scope));
+  if (complete && !failed) return { label: "계좌 조회됨", detail: "조회 범위는 계좌·잔고에서 확인할 수 있습니다.", tone: "success", checkedAt: latest(fresh) };
+  if (fresh.length > 0) return { label: "일부 조회", detail: "확인되지 않은 계좌 조회 범위는 계좌·잔고에서 볼 수 있습니다.", tone: "warning", checkedAt: latest(fresh) };
+  if (failed) return { label: "확인 실패", detail: "계좌·잔고에서 조회 오류를 확인하세요.", tone: "danger", checkedAt: latest(currentRows.filter(row => row.lookup_status === "error")) };
+  const previous = currentVerified.filter(row => ["success", "stale"].includes(row.lookup_status));
+  if (previous.length > 0) return { label: "마지막 조회값", detail: "최신 계좌 상태는 다시 조회하세요.", tone: "warning", checkedAt: latest(previous) };
+  return { label: "저장됨", detail: "계좌 조회는 아직 확인되지 않았습니다.", tone: "neutral" };
+}
+
+function BrokerConnectionAssistant({ diagnostics = [], runtimeSnapshot = {}, onSave, onShowAccounts }) {
   const [settings, setSettings] = useState(null);
   const [settingsStatus, setSettingsStatus] = useState("loading");
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [activeGroup, setActiveGroup] = useState("kis");
   const [draft, setDraft] = useState({});
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [feedback, setFeedback] = useState(null);
   const [tossCheckBusy, setTossCheckBusy] = useState(false);
   const [tossCredentialRevision, setTossCredentialRevision] = useState(0);
+  const [observationAfter, setObservationAfter] = useState({});
   const saveInFlight = useRef(false);
 
   function responseSettings(result) {
@@ -5183,14 +5217,15 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
     setSettings(null);
     setSettingsStatus("loading");
     setDraft({});
-    setMessage("");
+    setLoadError("");
+    setFeedback(null);
     getEnvSettings()
       .then((result) => {
         if (cancelled) return;
         const loaded = responseSettings(result);
         if (!loaded) {
           setSettingsStatus("error");
-          setMessage("설정 응답을 확인하지 못했습니다. 설정을 다시 확인하세요.");
+          setLoadError("설정 응답을 확인하지 못했습니다. 설정을 다시 확인하세요.");
           return;
         }
         setSettings(loaded);
@@ -5199,7 +5234,7 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
       .catch((error) => {
         if (!cancelled) {
           setSettingsStatus("error");
-          setMessage(error instanceof Error ? error.message : "env 설정을 읽지 못했습니다.");
+          setLoadError(error instanceof Error ? error.message : "연결 설정을 읽지 못했습니다.");
         }
       });
     return () => {
@@ -5219,111 +5254,121 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
     });
   }, [settings]);
 
-  const configuredGroups = (settings?.groups?.length ? settings.groups : [
-    { id: "kis", label: "한국투자증권", detail: "한국투자증권 Open API" },
-    { id: "binance", label: "Binance", detail: "코인 현물" },
-    { id: "upbit", label: "Upbit", detail: "KRW 코인" },
-  ]).filter(group => group.id !== "live-lock");
-  const groups = configuredGroups.some(group => group.id === "toss")
-    ? configuredGroups
-    : [{ id: "toss", label: "토스증권", detail: "국내·미국 현금 주식" }, ...configuredGroups];
+  const configuredGroups = settings?.groups ?? BROKER_CONNECTION_PROVIDERS;
+  const groups = BROKER_CONNECTION_PROVIDERS.filter(group =>
+    group.id === "toss" || configuredGroups.some(configured => configured.id === group.id));
   const fields = (settings?.fields ?? []).filter(field => field.group !== "live-lock");
-  const visibleFields = fields.filter((field) => field.group === activeGroup && field.key !== "TOSS_ACCOUNT_SEQ");
-  const fieldSections = [
-    { id: "basic", title: "API 연결에 필요한 정보", fields: visibleFields.filter(field => field.kind === "secret" || field.key === "KIS_ACCOUNT_PRODUCT_CODE") },
-    { id: "fees", title: "KIS 시험 비용 상세", detail: "KIS 국내 주문 연결 시험의 필수 확인 정보입니다. 본인 계좌의 수수료·세율을 어디서 확인했는지 근거(요율 안내·상담·조회 등)를 적으세요. 적용 종목에는 확인한 동일 요율이 적용되는 6자리 코드를 입력하며, 세율이 다른 주식·ETF는 섞지 않습니다. 프로그램은 확인 시각부터 24시간 이내 정보만 사용합니다. Binance·Upbit 시험이나 계좌 잔고 조회에는 필요하지 않습니다. 비율 0.00015는 0.015%입니다.", fields: visibleFields.filter(field => field.key.startsWith("SHORT_LIVE_KIS_")) },
-    { id: "advanced", title: "수수료 추정·해외 결제·서버 주소", detail: "임시 수수료는 화면 계산용 참고값이며 계좌별 실제 수수료 확인을 대신하지 않습니다. 서버 주소는 연결 대상을 바꾸는 경우에만 수정하세요.", fields: visibleFields.filter(field => field.kind !== "secret" && field.key !== "KIS_ACCOUNT_PRODUCT_CODE" && !field.key.startsWith("SHORT_LIVE_KIS_")) },
-  ].filter(section => section.fields.length > 0);
-  const provisionalFields = visibleFields.filter(isProvisionalKisFeeField);
-  const confirmationRequired = provisionalFields.length > 0;
-  const broker = brokers.find((item) => item.broker_id === activeGroup);
-  const diagnostic = diagnostics.find((item) => item.broker_id === activeGroup);
-  const checkCount = visibleFields.filter((field) => assistantFieldStatus(field, draft[field.key]) !== "done").length;
-  const dirtyCount = visibleFields.filter((field) => field.kind === "secret"
-    ? Boolean(String(draft[field.key] ?? "").trim())
-    : String(draft[field.key] ?? "") !== String(field.value ?? field.default ?? "")).length;
+  const defaultStockBroker = fields.find(field => field.key === "DEFAULT_STOCK_BROKER");
+  const visibleFields = fields.filter(field => field.group === activeGroup
+    && !["TOSS_ACCOUNT_SEQ", "DEFAULT_STOCK_BROKER"].includes(field.key));
+  const authenticationFields = visibleFields.filter(field => field.kind === "secret" && field.key !== "KIS_HTS_ID"
+    && !liveProviderAccountFields.has(field.key));
+  const accountFields = visibleFields.filter(field => liveProviderAccountFields.has(field.key));
+  const feeFields = visibleFields.filter(field => field.key.startsWith("SHORT_LIVE_KIS_"));
+  const advancedFields = visibleFields.filter(field =>
+    ![...authenticationFields, ...accountFields, ...feeFields].includes(field));
+  const confirmationRequired = visibleFields.some(isProvisionalKisFeeField);
+  const diagnostic = diagnostics.find(item => item.broker_id === activeGroup);
   const settingsReady = settingsStatus === "ready" && visibleFields.length > 0;
-  const tossCredentials = visibleFields.filter((field) => ["TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET"].includes(field.key));
-  const tossCredentialsChanged = tossCredentials.some((field) => String(draft[field.key] ?? "").trim());
+  const editsDisabled = !settingsReady || saving || tossCheckBusy;
+  const allActionsBusy = saving || tossCheckBusy;
+  const tossCredentials = authenticationFields.filter(field => ["TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET"].includes(field.key));
+  const tossCredentialsChanged = tossCredentials.some(field => fieldChanged(field));
+  const tossAccountSaved = fields.some(field => field.key === "TOSS_ACCOUNT_SEQ" && field.configured === true);
   const tossCheckBlocker = !settingsReady ? "연결 설정을 확인한 뒤 계좌를 조회하세요."
-    : tossCredentialsChanged ? "변경한 Client ID·Secret을 저장한 뒤 계좌를 조회하세요."
-    : tossCredentials.length !== 2 || tossCredentials.some((field) => field.configured !== true)
-      ? "Client ID와 Secret을 먼저 저장하세요." : "";
-  const settingsLabel = settingsStatus === "loading" ? "읽는 중"
-    : settingsStatus === "error" ? "확인 실패"
-      : !visibleFields.length ? "항목 없음"
-        : confirmationRequired ? `${checkCount} CHECK · 수수료 확인 필요`
-          : checkCount ? `${checkCount} CHECK` : "설정 확인";
-  const settingsTone = settingsStatus === "error" ? "danger"
-    : settingsReady ? checkCount ? "warning" : "success" : "neutral";
+    : tossCredentialsChanged ? "변경한 Client ID·Client Secret을 저장한 뒤 계좌를 조회하세요."
+    : tossCredentials.length !== 2 || tossCredentials.some(field => field.configured !== true)
+      ? "Client ID와 Client Secret을 먼저 저장하세요." : "";
+  const dirtyCount = visibleFields.filter(fieldChanged).length;
+  const requiredFields = [...authenticationFields, ...accountFields].filter(field => field.required);
+  const scopeChanged = requiredFields.some(fieldChanged);
+  const missingCredentials = requiredFields.some(field => field.kind === "secret" ? !field.configured : !String(field.value ?? field.default ?? "").trim());
+  const accountSummary = settingsStatus === "loading" ? { label: "불러오는 중", tone: "neutral" }
+    : settingsStatus === "error" ? { label: "확인 실패", tone: "danger" }
+      : !visibleFields.length ? { label: "항목 없음", tone: "neutral" }
+        : scopeChanged ? { label: "저장 전 변경", detail: "저장하면 계좌를 다시 확인할 수 있습니다.", tone: "warning" }
+          : missingCredentials ? { label: "미설정", detail: "필수 인증정보를 입력하고 저장하세요.", tone: "warning" }
+            : activeGroup === "toss" && !tossAccountSaved ? { label: "계좌 선택 필요", detail: "사용할 계좌를 선택하세요.", tone: "warning" }
+              : liveConnectionAccountSummary(runtimeSnapshot, activeGroup, observationAfter[activeGroup]);
+
+  function fieldChanged(field) {
+    const value = draft[field.key];
+    return field.kind === "secret" ? Boolean(String(value ?? "").trim())
+      : String(value ?? field.value ?? field.default ?? "") !== String(field.value ?? field.default ?? "");
+  }
+
   function updateDraft(key, value) {
-    setDraft((current) => ({ ...current, [key]: value }));
+    setDraft(current => ({ ...current, [key]: value }));
+    setFeedback(null);
+  }
+
+  function resetDraft(scope, scopeFields) {
+    setDraft(current => {
+      const next = { ...current };
+      scopeFields.forEach(field => {
+        next[field.key] = field.kind === "secret" ? "" : field.value ?? field.default ?? "";
+      });
+      return next;
+    });
+    setFeedback({ scope, text: "저장 전 변경을 취소했습니다.", tone: "neutral" });
   }
 
   function recordKisCostConfirmationTime() {
-    if (!settingsReady || saving || saveInFlight.current) return;
+    if (editsDisabled || saveInFlight.current) return;
     const now = new Date();
     const offsetMinutes = -now.getTimezoneOffset();
     const localTime = new Date(now.getTime() + offsetMinutes * 60_000).toISOString().slice(0, -1);
     const offsetHours = String(Math.floor(Math.abs(offsetMinutes) / 60)).padStart(2, "0");
     const offsetRemainder = String(Math.abs(offsetMinutes) % 60).padStart(2, "0");
-    updateDraft("SHORT_LIVE_KIS_COST_OBSERVED_AT", `${localTime}${offsetMinutes >= 0 ? "+" : "-"}${offsetHours}:${offsetRemainder}`);
+    updateDraft("SHORT_LIVE_KIS_COST_OBSERVED_AT", localTime + (offsetMinutes >= 0 ? "+" : "-") + offsetHours + ":" + offsetRemainder);
   }
 
-  const canSaveConnection = settingsReady && !tossCheckBusy
-    && (activeGroup !== "toss" || dirtyCount > 0) && typeof onSave === "function";
-
-  async function handleSave() {
-    if (!canSaveConnection || saveInFlight.current) return;
-    const values = {};
-    visibleFields.forEach((field) => {
-      const value = draft[field.key];
-      if (field.kind === "secret" && !String(value || "").trim()) return;
-      if (activeGroup === "toss" && field.kind !== "secret"
-        && String(value ?? "") === String(field.value ?? field.default ?? "")) return;
-      values[field.key] = value ?? "";
-    });
+  async function handleSave(scope, scopeFields) {
+    if (settingsStatus !== "ready" || allActionsBusy || saveInFlight.current || typeof onSave !== "function") return;
+    const values = Object.fromEntries(scopeFields.filter(fieldChanged).map(field => [field.key, draft[field.key] ?? ""]));
     if (!Object.keys(values).length) return;
     saveInFlight.current = true;
     setSaving(true);
-    setMessage("");
+    setFeedback(null);
+    const accountScopeChanged = scopeFields.some(field => Object.hasOwn(values, field.key)
+      && (field.kind === "secret" || liveProviderAccountFields.has(field.key)));
     try {
       const result = await onSave(values, false);
       const saved = responseSettings(result);
-      if (!saved || visibleFields.some((field) => !saved.fields.some((next) => {
-        if (next.key !== field.key || next.group !== field.group || next.kind !== field.kind) return false;
-        return activeGroup !== "toss" || field.kind !== "secret" || !Object.hasOwn(values, field.key) || next.configured === true;
-      }))) {
+      if (!saved || scopeFields.some(field => !saved.fields.some(next => next.key === field.key
+        && next.group === field.group && next.kind === field.kind
+        && (field.kind !== "secret" || !Object.hasOwn(values, field.key) || next.configured === true)))) {
         setSettingsStatus("error");
-        setMessage(typeof result?.reason === "string" && result.reason
-          ? result.reason : "저장 결과를 확인하지 못했습니다. 설정을 다시 확인하세요.");
+        setFeedback({ scope, text: result?.reason || "저장 결과를 확인하지 못했습니다. 설정을 다시 확인하세요.", tone: "danger" });
         return;
       }
       setSettings(saved);
-      setDraft((current) => {
+      setDraft(current => {
         const next = { ...current };
-        saved.fields.filter((field) => field.group === activeGroup).forEach((field) => {
+        saved.fields.filter(field => Object.hasOwn(values, field.key)).forEach(field => {
           next[field.key] = field.kind === "secret" ? "" : field.value ?? field.default ?? "";
         });
         return next;
       });
-      if (tossCredentials.some((field) => Object.hasOwn(values, field.key))) {
-        setTossCredentialRevision((revision) => revision + 1);
-      }
-      const nextStep = activeGroup === "toss" ? " ‘사용할 계좌’에서 계좌를 확인하세요."
-        : confirmationRequired ? " 임시 수수료는 계속 확인이 필요합니다." : "";
-      setMessage(`${Object.keys(values).length}개 설정을 저장했습니다.${nextStep}`);
+      const nextStep = scope === "toss" && accountScopeChanged ? " ‘사용할 계좌’에서 계좌를 확인하세요."
+        : scope === "kis" && confirmationRequired ? " 임시 수수료는 계속 확인이 필요합니다." : "";
+      setFeedback({ scope, text: Object.keys(values).length + "개 설정을 저장했습니다." + nextStep, tone: "success" });
     } catch (error) {
       setSettingsStatus("error");
-      setMessage(error instanceof Error ? error.message : "설정 저장에 실패했습니다. 설정을 다시 확인하세요.");
+      setFeedback({ scope, text: error instanceof Error ? error.message : "설정을 저장하지 못했습니다.", tone: "danger" });
     } finally {
-      setDraft((current) => clearSecretDrafts(visibleFields, current));
+      if (accountScopeChanged) {
+        setObservationAfter(current => ({ ...current, [scope]: Date.now() }));
+        if (scope === "toss") setTossCredentialRevision(revision => revision + 1);
+      }
+      setDraft(current => clearSecretDrafts(scopeFields, current));
       saveInFlight.current = false;
       setSaving(false);
     }
   }
 
   async function handleTossAccountSave(accountSeq) {
+    setObservationAfter(current => ({ ...current, toss: Date.now() }));
     const result = await onSave({ TOSS_ACCOUNT_SEQ: accountSeq }, false);
     const saved = responseSettings(result);
     if (!saved?.fields.some(field => field.key === "TOSS_ACCOUNT_SEQ" && field.configured === true)) {
@@ -5333,156 +5378,108 @@ function BrokerConnectionAssistant({ brokers = [], diagnostics = [], runtimeSnap
     return { ok: true };
   }
 
+  function renderField(field, disabled = editsDisabled) {
+    const value = draft[field.key] ?? field.value ?? field.default ?? "";
+    const status = assistantFieldStatus(field, value);
+    const fieldState = isProvisionalKisFeeField(field) ? "임시값 · 단위 % · 확인 필요"
+      : fieldChanged(field) ? "저장 전"
+      : status === "block" ? "입력 필요"
+        : status === "confirm" ? "확인 필요"
+          : field.kind === "secret" && field.configured ? "저장됨" : undefined;
+    const label = ({ TOSS_CLIENT_ID: "Client ID", TOSS_CLIENT_SECRET: "Client Secret",
+      KIS_APP_KEY: "App Key", KIS_APP_SECRET: "App Secret",
+      BINANCE_API_KEY: "API Key", BINANCE_API_SECRET: "API Secret",
+      UPBIT_ACCESS_KEY: "Access Key", UPBIT_SECRET_KEY: "Secret Key" })[field.key] ?? field.label;
+    const id = "live-connection-" + field.key;
+    const input = <input autoComplete={field.kind === "secret" ? "new-password" : undefined}
+      disabled={disabled} id={id} onChange={event => updateDraft(field.key, event.target.value)}
+      placeholder={field.kind === "secret" && field.configured ? "새 값으로 바꿀 때만 입력" : undefined}
+      type={field.kind === "secret" ? "password" : "text"} value={String(value)} />;
+    return (
+      <ConnectionField key={field.key} label={label} description={field.detail} status={fieldState}>
+        {field.kind === "bool" ? (
+          <input aria-label={label} checked={settingsBooleanValue(value)} disabled={disabled} id={id}
+            onChange={event => updateDraft(field.key, String(event.target.checked))} type="checkbox" />
+        ) : field.kind === "select" ? (
+          <select disabled={disabled} id={id} onChange={event => updateDraft(field.key, event.target.value)} value={String(value)}>
+            {field.options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+        ) : input}
+      </ConnectionField>
+    );
+  }
+
+  const panelPrefix = "live-broker-connection";
   return (
     <section className="panel live-connection-assistant-panel">
-      <PanelHeader
-        title="브로커 실계좌 연결"
-        suffix={<StatusPill tone={settingsTone}>{settingsLabel}</StatusPill>}
-      />
-      <NestedTabs
-        ariaLabel="실거래 연결 설정"
-        className="internal-tabs live-assistant-tabs ts-nested-tabs--single-row"
-        onChange={(group) => {
-          if (saveInFlight.current || tossCheckBusy) return;
-          setActiveGroup(group);
-          if (settingsStatus === "ready") setMessage("");
-        }}
-        options={groups.map((group) => ({ id: group.id, label: { toss: "토스증권", kis: "한국투자증권" }[group.id] ?? group.label, title: group.detail }))}
-        variant="cards"
-        value={activeGroup}
-      />
-      {settingsReady && broker && (
-        <div
-          {...semanticSurfaceProps(
-            confirmationRequired ? "warning" : broker.order_ready ? "success" : broker.status === "missing_credentials" ? "danger" : "warning",
-            "live-assistant-summary",
-          )}
-        >
-          <strong>{broker.name}</strong>
-          <span>{broker.detail}</span>
-          <StatusPill tone={confirmationRequired ? "warning" : broker.order_ready ? "success" : broker.status === "missing_credentials" ? "danger" : "warning"}>{confirmationRequired ? "수수료 확인 필요" : broker.order_ready ? "주문 연동 준비됨" : ({
-            connected: "인증정보 저장됨",
-            missing_credentials: "인증정보 미설정",
-            adapter_required: "주문 연동 준비 필요",
-            disabled: "비활성",
-          })[broker.status] || "확인 필요"}</StatusPill>
-        </div>
+      <PanelHeader title="연결 설정" />
+      {defaultStockBroker && (
+        <ProviderConnectionSettings id="live-connection-defaults" title="연결 기본값"
+          authenticationLabel="새 주식 연결"
+          authentication={renderField(defaultStockBroker, settingsStatus !== "ready" || allActionsBusy)}
+          actions={<ConnectionActions busy={saving} changed={Number(fieldChanged(defaultStockBroker))}
+            disabled={settingsStatus !== "ready" || tossCheckBusy}
+            feedback={feedback?.scope === "defaults" ? feedback.text : undefined}
+            onCancel={() => resetDraft("defaults", [defaultStockBroker])}
+            onSave={() => handleSave("defaults", [defaultStockBroker])} saveLabel="기본값 저장" />} />
       )}
-      {settingsReady && confirmationRequired && (
-        <div {...semanticSurfaceProps("warning", "live-assistant-provisional-note")} role="note">
-          <strong>공식 기본표 참고 임시값 · 본인 적용 수수료 확인 필요</strong>
-          <p>‘KIS 시험 비용 상세’에 실제 요율과 확인 근거를 입력하세요. 임시값을 저장해도 요율 확인은 완료되지 않습니다.</p>
-        </div>
-      )}
-      {settingsReady && diagnostic && (
-        <div className="live-assistant-steps">
-          {(diagnostic.steps ?? []).map((step) => (
-            <span className={step.status} key={step.key}>{step.label}</span>
-          ))}
-        </div>
-      )}
-      {!settings && message && <p className="workflow-copy" role="status">{message}</p>}
+      <ProviderConnectionTabs ariaLabel="실거래 연결 설정" disabled={allActionsBusy} items={groups}
+        onChange={setActiveGroup} panelIdPrefix={panelPrefix} value={activeGroup} />
+      {loadError && <p className="workflow-copy" role="status">{loadError}</p>}
       {settingsStatus === "error" && (
-        <button className="secondary-button compact-button" disabled={saving} onClick={() => setLoadAttempt((attempt) => attempt + 1)} type="button">
+        <button className="secondary-button compact-button" disabled={saving} onClick={() => setLoadAttempt(attempt => attempt + 1)} type="button">
           설정 다시 확인
         </button>
       )}
-      {activeGroup === "toss" && (
-        <TossAccountSelection key={`${loadAttempt}:${tossCredentialRevision}`}
-          onSave={handleTossAccountSave} onBusyChange={setTossCheckBusy} settingsSaving={saving} blocker={tossCheckBlocker}
-          saved={fields.some(field => field.key === "TOSS_ACCOUNT_SEQ" && field.configured === true)}
-          display={settings?.tossAccountDisplay} />
-      )}
-      <details className="ts-disclosure live-connection-fields-disclosure" key={activeGroup}>
-        <summary className="ts-disclosure-summary">
-          <span className="ts-disclosure-copy">
-            <strong className="ts-disclosure-title">연결 설정</strong>
-            <span className="ts-disclosure-hint">{settingsStatus === "error" ? (settings ? "저장 결과를 다시 확인하세요." : "설정을 읽지 못했습니다. 다시 확인하세요.")
-                : settingsReady ? `${visibleFields.length}개 설정 · ${checkCount ? `확인 필요 ${checkCount}개` : "저장됨"}${dirtyCount ? ` · 미저장 ${dirtyCount}개` : ""}` : "설정 정보를 기다리는 중입니다."}</span>
-          </span>
-        </summary>
-        <div className="ts-disclosure-body">
-      {fieldSections.map(section => <details className="ts-disclosure" key={section.id} open={section.id === "basic"}>
-        <summary className="ts-disclosure-summary">{section.title} · {section.fields.length}개</summary>
-        {section.detail && <p className="workflow-copy">{section.detail}</p>}
-        <div className="live-assistant-field-grid">
-        {section.fields.map((field) => {
-          const value = draft[field.key] ?? "";
-          const status = assistantFieldStatus(field, value);
-          const unsavedSecret = field.kind === "secret" && Boolean(String(value).trim());
-          const fieldTone = unsavedSecret ? "warning" : status === "done" ? "success" : status === "block" ? "danger" : status === "confirm" ? "warning" : "neutral";
-          const fieldStatus = unsavedSecret ? "입력됨 · 저장 전" : field.kind === "secret" && field.configured ? "저장됨"
-            : status === "done" ? "DONE" : status === "block" ? "BLOCK" : status === "confirm" ? "확인 필요" : "WAIT";
-          const boolChecked = field.kind === "bool" && settingsBooleanValue(value);
-          return (
-            <label
-              {...semanticSurfaceProps(
-                fieldTone,
-                `live-assistant-field ${field.kind} ${boolChecked ? "active" : ""} ${isProvisionalKisFeeField(field) ? "provisional-fee" : ""}`,
+      <div id={panelPrefix + "-" + activeGroup} aria-labelledby={panelPrefix + "-tab-" + activeGroup} role="tabpanel">
+        <ProviderConnectionSettings id={panelPrefix + "-settings-" + activeGroup}
+          title={groups.find(group => group.id === activeGroup)?.label}
+          summary={{ ...accountSummary, detail: ["실계좌 조회·주문", accountSummary.detail,
+            confirmationRequired && "시험 주문 수수료 확인 필요"].filter(Boolean).join(" · "),
+            checkedAtLabel: accountSummary.checkedAt ? "최근 조회 " + new Date(accountSummary.checkedAt).toLocaleString("ko-KR") : undefined }}
+          authentication={authenticationFields.length ? authenticationFields.map(field => renderField(field)) : undefined}
+          account={activeGroup === "toss" ? (
+            <TossAccountSelection key={loadAttempt + ":" + tossCredentialRevision}
+              onSave={handleTossAccountSave} onBusyChange={setTossCheckBusy} settingsSaving={saving} blocker={tossCheckBlocker}
+              saved={tossAccountSaved} display={settings?.tossAccountDisplay} />
+          ) : accountFields.length ? accountFields.map(field => renderField(field)) : undefined}
+          advanced={advancedFields.length || feeFields.length || diagnostic ? (
+            <>
+              {advancedFields.map(field => renderField(field))}
+              {feeFields.length > 0 && (
+                <section aria-label="KIS 시험 비용 상세">
+                  <h4>KIS 시험 비용 상세</h4>
+                  <p className="workflow-copy">KIS 국내 주문 연결 시험의 필수 확인 정보입니다. 실제 요율과 확인 근거를 입력하세요. 확인 시각부터 24시간 이내 정보만 사용합니다. 임시값을 저장해도 요율 확인은 완료되지 않습니다.</p>
+                  {feeFields.map(field => renderField(field))}
+                  {feeFields.some(field => field.key === "SHORT_LIVE_KIS_COST_OBSERVED_AT") && (
+                    <div>
+                      <button className="secondary-button compact-button" disabled={editsDisabled} onClick={recordKisCostConfirmationTime} type="button">
+                        지금 확인한 시각 입력
+                      </button>
+                      <p className="workflow-copy">실제 요율을 확인한 경우에만 누르세요. 시각은 연결 설정을 저장할 때 적용됩니다.</p>
+                    </div>
+                  )}
+                </section>
               )}
-              key={field.key}
-            >
-              <div>
-                <strong>{field.label}</strong>
-                {field.detail && <span>{field.detail}</span>}
-                {isProvisionalKisFeeField(field) && <em>임시값 · 단위 % · 확인 필요</em>}
-              </div>
-              {field.kind === "bool" ? (
-                <ToggleSwitch
-                  checked={boolChecked}
-                  label={field.label}
-                  onChange={(checked) => updateDraft(field.key, checked ? "true" : "false")}
-                />
-              ) : field.kind === "select" ? (
-                <select aria-label={field.label} onChange={(event) => updateDraft(field.key, event.target.value)} value={String(value)}>
-                  {field.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                </select>
-              ) : field.key === "SHORT_LIVE_KIS_COST_OBSERVED_AT" ? (
-                <div>
-                  <input
-                    aria-describedby="kis-cost-confirmation-time-help"
-                    aria-label={field.label}
-                    onChange={(event) => updateDraft(field.key, event.target.value)}
-                    placeholder="예: 2026-10-28T15:00:00+09:00"
-                    type="text"
-                    value={String(value)}
-                  />
-                  <button className="secondary-button compact-button" disabled={saving || !settingsReady} onClick={recordKisCostConfirmationTime} type="button">
-                    지금 확인한 시각 입력
-                  </button>
-                  <span id="kis-cost-confirmation-time-help">지금 실제 요율을 확인한 경우에만 누르세요. 확인하지 않았다면 누르지 마세요. 시각만 입력되며, 연결 설정 저장 전까지 적용되지 않습니다.</span>
-                </div>
-              ) : (
-                <input
-                  autoComplete={field.kind === "secret" ? "new-password" : undefined}
-                  disabled={activeGroup === "toss" && (saving || tossCheckBusy)}
-                  onChange={(event) => updateDraft(field.key, event.target.value)}
-                  placeholder={field.kind === "secret" && field.configured ? "저장됨 · 새 값 입력 시 교체" : field.default || field.key}
-                  type={field.kind === "secret" ? "password" : "text"}
-                  value={String(value)}
-                />
+              {diagnostic && (
+                <section aria-label="연결 진단">
+                  <h4>연결 진단</h4>
+                  <ul>
+                    {(diagnostic.steps ?? []).map(step => <li key={step.key}><strong>{step.label}</strong> · {step.detail}</li>)}
+                  </ul>
+                </section>
               )}
-              <StatusPill tone={fieldTone}>{fieldStatus}</StatusPill>
-            </label>
-          );
-        })}
+            </>
+          ) : undefined}
+          actions={<ConnectionActions busy={saving} changed={dirtyCount} disabled={editsDisabled}
+            feedback={feedback?.scope === activeGroup ? feedback.text : undefined}
+            onCancel={() => resetDraft(activeGroup, visibleFields)} onSave={() => handleSave(activeGroup, visibleFields)}
+            onCheck={onShowAccounts} checkDisabled={allActionsBusy} checkLabel="계좌·잔고 보기" />} />
       </div>
-      </details>)}
-      <div className="live-assistant-save-row" aria-busy={saving}>
-        <button className="primary-button compact-button" disabled={saving || !canSaveConnection} onClick={handleSave} type="button">
-          <Save size={16} />
-          {saving ? "저장 중…" : "연결 설정 저장"}
-        </button>
-        <p className="workflow-copy" role="status">
-          {settings && message ? message : activeGroup === "toss" && settingsReady && !saving && !dirtyCount
-            ? "저장할 변경 사항이 없습니다." : null}
-        </p>
-      </div>
-        </div>
-      </details>
     </section>
   );
 }
+
 
 function TelegramConnectionPanel() {
   const [connection, setConnection] = useState({ status: "checking" });

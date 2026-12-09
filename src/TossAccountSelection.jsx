@@ -9,6 +9,7 @@ export default function TossAccountSelection({ onSave, onBusyChange, settingsSav
   const [selection, setSelection] = useState("");
   const [pending, setPending] = useState("");
   const [notice, setNotice] = useState("");
+  const [checkedAt, setCheckedAt] = useState("");
   const busy = useRef(false);
   const disabled = Boolean(pending || settingsSaving || blocker);
   const chosen = selection ? accounts[Number(selection)] : undefined;
@@ -32,12 +33,14 @@ export default function TossAccountSelection({ onSave, onBusyChange, settingsSav
 
   function discoverAccounts() {
     return run("accounts", async () => {
+      setCheckedAt("");
       const payload = await request("/api/toss/accounts", { method: "POST", body: {}, timeoutMs: 60000 });
       if (payload?.ok !== true || !Array.isArray(payload.accounts)) {
         throw new Error(payload?.reason || "계좌 목록을 확인하지 못했습니다. 다시 시도하세요.");
       }
       setAccounts(payload.accounts);
       setSelection("");
+      setCheckedAt(new Date().toISOString());
       if (!payload.accounts.length) setNotice("선택 가능한 일반 증권 계좌가 없습니다.");
       else if (saved && !payload.accounts.some(row => row.selected)) {
         setNotice("저장된 계좌가 목록에 없습니다. 사용할 계좌를 다시 선택하세요.");
@@ -62,8 +65,8 @@ export default function TossAccountSelection({ onSave, onBusyChange, settingsSav
   return (
     <section className="live-toss-account-selection" aria-label="사용할 계좌" aria-busy={Boolean(pending)}>
       <div className="live-toss-account-row">
-        <strong>{saved ? "사용 계좌" : "사용할 계좌"}</strong>
         <span>{saved ? confirmedLabel || "저장됨" : "미선택"}</span>
+        {checkedAt && <time dateTime={checkedAt}>계좌 목록 확인 {new Date(checkedAt).toLocaleString("ko-KR")}</time>}
         {!accounts.length && (
           <button className="secondary-button compact-button" disabled={disabled} onClick={discoverAccounts} type="button">
             {pending === "accounts" ? "계좌 조회 중…" : saved ? "변경" : "계좌 선택"}

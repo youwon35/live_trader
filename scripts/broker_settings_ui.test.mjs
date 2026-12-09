@@ -7,6 +7,8 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "esbuild";
 import * as api from "../src/api.js";
+import { brokerAccountObservation } from "../src/statusTruth.js";
+import { BROKER_CONNECTION_PROVIDERS, createProviderConnectionUI } from "../../../packages/design/provider-connection-settings.js";
 
 // Compile the production component and its pure helpers, without importing App
 // or starting Python. The real API module can reach only this mocked fetch.
@@ -22,8 +24,9 @@ function functionSource(name) {
 const isolatedSource = `
 import React, { useEffect, useRef, useState } from "react";
 import { getEnvSettings } from "./api";
-import { PanelHeader, StatusPill, NestedTabs, ToggleSwitch, Save, TossAccountSelection, semanticSurfaceProps } from "test-presentation";
-${["settingsBooleanValue", "isProvisionalKisFeeField", "assistantFieldStatus", "clearSecretDrafts", "BrokerConnectionAssistant"].map(functionSource).join("\n")}
+import { PanelHeader, ProviderConnectionSettings, ProviderConnectionTabs, ConnectionField, ConnectionActions, BROKER_CONNECTION_PROVIDERS, brokerAccountObservation, TossAccountSelection } from "test-presentation";
+const liveProviderAccountFields = new Set(["KIS_ACCOUNT_NO", "KIS_ACCOUNT_PRODUCT_CODE"]);
+${["settingsBooleanValue", "isProvisionalKisFeeField", "assistantFieldStatus", "clearSecretDrafts", "liveConnectionAccountSummary", "BrokerConnectionAssistant"].map(functionSource).join("\n")}
 export default BrokerConnectionAssistant;
 `;
 const transformed = transformSync(isolatedSource, {
@@ -32,15 +35,8 @@ const transformed = transformSync(isolatedSource, {
 const require = createRequire(import.meta.url);
 const presentation = {
   PanelHeader: ({ title, subtitle, suffix }) => React.createElement("header", null, title, subtitle, suffix),
-  StatusPill: ({ tone, children }) => React.createElement("span", { "data-tone": tone }, children),
-  NestedTabs: ({ options }) => React.createElement("nav", null,
-    options.map(option => React.createElement("button", { key: option.id, role: "tab" }, option.label))),
-  ToggleSwitch: ({ checked, label, onChange }) => React.createElement("input", {
-    type: "checkbox", checked, "aria-label": label, onChange,
-  }),
-  Save: () => React.createElement("svg"),
+  ...createProviderConnectionUI(React), BROKER_CONNECTION_PROVIDERS, brokerAccountObservation,
   TossAccountSelection: ({ blocker }) => React.createElement("div", { "data-toss-query": true }, blocker),
-  semanticSurfaceProps: (tone, className) => ({ className, "data-tone": tone }),
 };
 const oldWindow = globalThis.window;
 const oldFetch = globalThis.fetch;
@@ -135,7 +131,8 @@ function setup(...responses) {
 function elements(node, type) {
   if (!node || typeof node !== "object") return [];
   if (Array.isArray(node)) return node.flatMap((child) => elements(child, type));
-  return [...(node.type === type ? [node] : []), ...elements(node.props?.children, type)];
+  if (!React.isValidElement(node)) return [];
+  return [...(node.type === type ? [node] : []), ...Object.values(node.props).flatMap(child => elements(child, type))];
 }
 function harness(props = {}) {
   const slots = [];
@@ -194,8 +191,15 @@ function harness(props = {}) {
       for (let count = 0; count < 12; count += 1) await Promise.resolve();
       return view.render();
     },
-    saveButton() { return elements(tree, "button").find((button) => button.props.className.includes("primary-button")); },
-    save() { return view.saveButton().props.onClick(); },
+    actions() { return elements(tree, presentation.ConnectionActions).find(item => item.props.saveLabel !== "기본값 저장"); },
+    saveDisabled() {
+      const footer = React.createElement(presentation.ConnectionActions, view.actions().props);
+      const button = renderToStaticMarkup(footer).match(/<button[^>]*data-ts-variant="primary"[^>]*>/)?.[0];
+      assert.ok(button, "the shared save button exists");
+      return /\sdisabled=""/.test(button);
+    },
+    save() { return view.actions().props.onSave(); },
+    cancel() { view.actions().props.onCancel(); return view.render(); },
     costTimeButton() {
       return elements(tree, "button").find((button) => button.props.children === "지금 확인한 시각 입력");
     },
@@ -206,20 +210,16 @@ function harness(props = {}) {
       return view.render();
     },
     input(key) {
-      const label = elements(tree, "label").find((item) => item.key === key);
-      return elements(label, "input")[0];
+      return elements(view.field(key), "input")[0];
     },
-    field(key) { return elements(tree, "label").find((item) => item.key === key); },
-    select(key) {
-      const label = elements(tree, "label").find((item) => item.key === key);
-      return elements(label, "select")[0];
-    },
+    field(key) { return elements(tree, presentation.ConnectionField).find((item) => item.key === key); },
+    select(key) { return elements(view.field(key), "select")[0]; },
     edit(key, value) {
       view.input(key).props.onChange({ target: { value } });
       return view.render();
     },
     group(group) {
-      elements(tree, presentation.NestedTabs)[0].props.onChange(group);
+      elements(tree, presentation.ProviderConnectionTabs)[0].props.onChange(group);
       return view.render();
     },
     unmount() { slots.forEach((entry) => entry.cleanup?.()); },
@@ -253,13 +253,62 @@ test("only the Toss settings group displays account lookup and opening it submit
   } finally { view.unmount(); }
 });
 
+test("switching providers retains their unsaved values and cancel clears only the current provider", async () => {
+  const payload = success();
+  payload.settings.fields.push({ key: "TOSS_CLIENT_ID", kind: "secret", group: "toss", label: "Client ID",
+    detail: "fixture", configured: true, required: true, value: "", default: "" });
+  setup(payload);
+  const view = harness();
+  try {
+    await view.settle();
+    view.edit("KIS_ACCOUNT_PRODUCT_CODE", "02");
+    view.group("toss");
+    view.edit("TOSS_CLIENT_ID", "fixture-draft-only");
+    view.group("kis");
+    assert.equal(view.input("KIS_ACCOUNT_PRODUCT_CODE").props.value, "02");
+    assert.match(view.cancel(), /저장 전 변경을 취소했습니다/);
+    assert.equal(view.input("KIS_ACCOUNT_PRODUCT_CODE").props.value, "01");
+    view.group("toss");
+    assert.equal(view.input("TOSS_CLIENT_ID").props.value, "fixture-draft-only");
+    assert.deepEqual(calls.map(call => call.method), ["GET"]);
+  } finally { view.unmount(); }
+});
+
+test("broker summaries require current scoped observations and do not equate configuration with lookup", async () => {
+  const payload = success();
+  payload.settings.groups.push({ id: "upbit", label: "Upbit" });
+  for (const [group, key] of [["binance", "BINANCE_API_KEY"], ["upbit", "UPBIT_ACCESS_KEY"]]) {
+    payload.settings.fields.push({ key, kind: "secret", group, label: key, detail: "fixture",
+      configured: true, required: true, value: "", default: "" });
+  }
+  setup(payload);
+  const observedAt = new Date(Date.now() - 2000).toISOString();
+  const fixture = (broker_id, fields = {}) => ({ broker_id, observed_at: observedAt,
+    lookup_status: "success", account_observation_fresh: true, observation_max_age_seconds: 60,
+    broker_cash_value: 100, ...fields });
+  const view = harness({ runtimeSnapshot: { api_connected: true, accounts: [
+    fixture("kis"), fixture("binance"), fixture("binance-futures", { broker_cash_value: null }),
+    fixture("upbit", { lookup_status: "stale", account_observation_fresh: false }),
+  ] } });
+  try {
+    const html = await view.settle();
+    assert.match(html, /계좌 조회됨/);
+    assert.match(html, /<time dateTime=.*최근 조회/i);
+    assert.match(view.group("binance"), /일부 조회/);
+    assert.match(view.group("upbit"), /마지막 조회값/);
+    const edited = view.edit("UPBIT_ACCESS_KEY", "fixture-next-credential");
+    assert.match(edited, /저장 전 변경/);
+    assert.doesNotMatch(edited, /마지막 조회값/);
+  } finally { view.unmount(); }
+});
+
 test("broker connection tabs use provider names with the legacy KIS label", async () => {
   setup();
   const view = harness();
   try {
     const html = await view.settle();
-    assert.match(html, /<button role="tab">토스증권<\/button><button role="tab">한국투자증권<\/button>/);
-    assert.doesNotMatch(html, /<button role="tab">(?:토스증권 연결|주식\/ETF)<\/button>/);
+    assert.match(html, /ts-nested-tabs__label">토스증권<\/span>.*ts-nested-tabs__label">한국투자증권<\/span>/);
+    assert.doesNotMatch(html, /ts-nested-tabs__label">(?:토스증권 연결|주식\/ETF)<\/span>/);
   } finally { view.unmount(); }
 });
 
@@ -271,9 +320,9 @@ test("API essentials are open while fee detail stays collapsed with no data loss
   try {
     await view.settle();
     const html=view.render();
-    assert.match(html, /<details class="ts-disclosure" open=""><summary class="ts-disclosure-summary">API 연결에 필요한 정보/);
-    assert.match(html, /<details class="ts-disclosure"><summary class="ts-disclosure-summary">KIS 시험 비용 상세/);
-    assert.match(html, /본인 계좌의 수수료·세율을 어디서 확인했는지/);
+    assert.match(html, /ts-provider-connection__group[^>]*><h4>인증정보/);
+    assert.match(html, /<details class="ts-provider-connection__advanced"><summary>추가 설정/);
+    assert.match(html, /실제 요율과 확인 근거/);
     assert.match(html, /value="요율 조회"/);
     assert.equal(calls.filter(call=>call.method==="POST").length,0);
   } finally {view.unmount();}
@@ -287,9 +336,8 @@ test("KIS cost time is never renewed by opening, switching tabs or saving", asyn
     const html = await view.settle();
     assert.match(html, /KIS 국내 주문 연결 시험의 필수 확인 정보/);
     assert.match(html, /확인 시각부터 24시간 이내/);
-    assert.match(html, /Binance·Upbit 시험이나 계좌 잔고 조회에는 필요하지 않습니다/);
     assert.doesNotMatch(html, /남기는 메모입니다/);
-    assert.match(html, /확인하지 않았다면 누르지 마세요/);
+    assert.match(html, /실제 요율을 확인한 경우에만 누르세요/);
     const observedAt = saved.fields.find((field) => field.key === "SHORT_LIVE_KIS_COST_OBSERVED_AT").value;
     assert.equal(view.input("SHORT_LIVE_KIS_COST_OBSERVED_AT").props.value, observedAt);
     assert.equal(view.costTimeButton().props.type, "button");
@@ -298,8 +346,7 @@ test("KIS cost time is never renewed by opening, switching tabs or saving", asyn
     assert.equal(view.input("SHORT_LIVE_KIS_COST_OBSERVED_AT").props.value, observedAt);
     assert.deepEqual(calls.map((call) => call.method), ["GET"]);
     await view.save();
-    assert.equal(calls[1].body.values.SHORT_LIVE_KIS_COST_OBSERVED_AT, observedAt);
-    assert.equal(calls[1].body.values.SHORT_LIVE_KIS_COST_CONFIRMED, "false");
+    assert.deepEqual(calls.map(call => call.method), ["GET"]);
     assert.equal(view.input("SHORT_LIVE_KIS_COST_OBSERVED_AT").props.value, observedAt);
   } finally { view.unmount(); }
 });
@@ -324,7 +371,7 @@ test("explicit KIS time button updates only its draft with a timezone and never 
     const offset = -new Date().getTimezoneOffset();
     const expectedOffset = `${offset >= 0 ? "+" : "-"}${String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0")}:${String(Math.abs(offset) % 60).padStart(2, "0")}`;
     assert.ok(observedAt.endsWith(expectedOffset));
-    assert.equal(elements(view.field("SHORT_LIVE_KIS_COST_CONFIRMED"), presentation.ToggleSwitch)[0].props.checked, false);
+    assert.equal(view.input("SHORT_LIVE_KIS_COST_CONFIRMED").props.checked, false);
     assert.equal(view.input("SHORT_LIVE_KIS_COST_SOURCE").props.value, "직접 확인한 본인 요율 안내");
     assert.equal(view.input("SHORT_LIVE_KIS_COST_SYMBOLS").props.value, "069500,102110");
     assert.equal(view.input("SHORT_LIVE_KIS_FEE_RATE").props.value, "0.0001");
@@ -333,7 +380,7 @@ test("explicit KIS time button updates only its draft with a timezone and never 
     respond = async (_url, options) => {
       const posted = JSON.parse(options.body);
       assert.equal(posted.values.SHORT_LIVE_KIS_COST_OBSERVED_AT, observedAt);
-      assert.equal(posted.values.SHORT_LIVE_KIS_COST_CONFIRMED, "false");
+      assert.equal(posted.values.SHORT_LIVE_KIS_COST_CONFIRMED, undefined);
       assert.equal(posted.confirmed, false);
       saved.fields.forEach((field) => {
         if (field.key in posted.values) field.value = posted.values[field.key];
@@ -349,7 +396,7 @@ test("explicit KIS time button updates only its draft with a timezone and never 
   try {
     await reopened.settle();
     assert.equal(reopened.input("SHORT_LIVE_KIS_COST_OBSERVED_AT").props.value, observedAt);
-    assert.equal(elements(reopened.field("SHORT_LIVE_KIS_COST_CONFIRMED"), presentation.ToggleSwitch)[0].props.checked, false);
+    assert.equal(reopened.input("SHORT_LIVE_KIS_COST_CONFIRMED").props.checked, false);
   } finally { reopened.unmount(); }
 });
 
@@ -359,9 +406,9 @@ test("pending settings read never presents READY or stale broker readiness", asy
   respond = () => new Promise((resolve) => { release = resolve; });
   const view = harness({ brokers: [{ broker_id: "kis", order_ready: true, name: "stale broker" }] });
   try {
-    assert.match(view.render(), /읽는 중/);
+    assert.match(await view.settle(), /불러오는 중/);
     assert.doesNotMatch(view.render(), /READY|stale broker/);
-    assert.equal(view.saveButton().props.disabled, true);
+    assert.equal(view.saveDisabled(), true);
     await view.save();
     assert.equal(calls.length, 1);
   } finally {
@@ -375,19 +422,16 @@ test("filled official fee defaults stay amber and unconfirmed despite stale brok
   setup({ ok: true, settings: feeSettings() });
   const view = harness({ brokers: [{ broker_id: "kis", order_ready: true, name: "KIS fixture", detail: "연결 관측" }] });
   const html = await view.settle();
-  assert.match(html, /공식 기본표 참고 임시값 · 본인 적용 수수료 확인 필요/);
   assert.match(html, /수수료 확인 필요/);
-  assert.match(html, /KIS 시험 비용 상세/);
-  assert.match(html, /임시값을 저장해도 요율 확인은 완료되지 않습니다/);
+  assert.match(html, /추가 설정/);
   assert.doesNotMatch(html, /READY|설정 확인<\/span>/);
   for (const field of feeSettings().fields.filter((item) => item.key.startsWith("KIS_ESTIMATED_"))) {
     assert.equal(view.input(field.key).props.value, field.default, "default must be a real editable value");
     const label = view.field(field.key);
-    assert.equal(label.props["data-tone"], "warning");
     assert.match(renderToStaticMarkup(label), /임시값 · 단위 % · 확인 필요/);
     assert.doesNotMatch(renderToStaticMarkup(label), /DONE/);
   }
-  assert.equal(view.saveButton().props.disabled, false);
+  assert.equal(view.saveDisabled(), true);
   view.unmount();
 });
 
@@ -409,7 +453,7 @@ test("editing and saving provisional fees does not verify them or grant orders",
   assert.match(html, /설정을 저장했습니다/);
   assert.match(html, /임시 수수료는 계속 확인이 필요/);
   assert.equal(view.input("KIS_ESTIMATED_US_FEE_PERCENT").props.value, "0.2");
-  assert.equal(view.field("KIS_ESTIMATED_US_FEE_PERCENT").props["data-tone"], "warning");
+  assert.match(view.field("KIS_ESTIMATED_US_FEE_PERCENT").props.status, /확인 필요/);
   assert.doesNotMatch(renderToStaticMarkup(view.field("KIS_ESTIMATED_US_FEE_PERCENT")), /DONE/);
   assert.doesNotMatch(html, /READY|설정 확인<\/span>/);
   assert.deepEqual(calls.map((call) => call.method), ["GET", "POST"]);
@@ -440,17 +484,18 @@ test("known fee keys reject removed or forged provisional metadata on load and s
     setup({ ok: true, settings: invalid });
     let view = harness();
     assert.match(await view.settle(), /확인 실패/);
-    assert.equal(view.saveButton().props.disabled, true);
+    assert.equal(view.saveDisabled(), true);
     assert.doesNotMatch(view.render(), /설정 확인<\/span>|READY/);
     view.unmount();
     setup({ ok: true, settings: feeSettings() });
     view = harness();
     await view.settle();
     respond = async () => response({ ok: true, settings: invalid });
+    view.edit("KIS_APP_KEY", "fixture-only-secret");
     await view.save();
     assert.match(view.render(), /저장 결과를 확인하지 못했습니다/);
     assert.doesNotMatch(view.render(), /저장했습니다|설정 확인<\/span>|READY/);
-    assert.equal(view.saveButton().props.disabled, true);
+    assert.equal(view.saveDisabled(), true);
     view.unmount();
   }
 });
@@ -470,7 +515,7 @@ test("missing, rejected, empty and malformed settings stay unverified", async ()
     const html = await view.settle();
     assert.match(html, /확인 실패/, JSON.stringify(payload));
     assert.doesNotMatch(html, /READY|설정 확인<\/span>|저장했습니다/);
-    assert.equal(view.saveButton().props.disabled, true);
+    assert.equal(view.saveDisabled(), true);
     await view.save();
     assert.equal(calls.length, 1);
     view.unmount();
@@ -483,23 +528,23 @@ test("read failure offers an explicit fresh read and accepts only verified field
   const view = harness();
   assert.match(await view.settle(), /확인 실패/);
   respond = async () => response(success());
-  assert.match(view.retry(), /읽는 중/);
-  assert.match(await view.settle(), /설정 확인<\/span>/);
-  assert.equal(view.saveButton().props.disabled, false);
+  assert.match(view.retry(), /불러오는 중/);
+  assert.match(await view.settle(), /저장됨/);
+  assert.equal(view.saveDisabled(), true);
   assert.deepEqual(calls.map((call) => call.method), ["GET", "GET"]);
   assert.equal(view.input("KIS_APP_KEY").props.value, "");
   assert.match(view.group("binance"), /항목 없음/);
-  assert.equal(view.saveButton().props.disabled, true);
+  assert.equal(view.saveDisabled(), true);
   view.unmount();
 });
 
-test("missing required values remain CHECK after a valid settings response", async () => {
+test("missing required values remain unconfigured after a valid settings response", async () => {
   const payload = success();
   payload.settings.fields[0].configured = false;
   setup(payload);
   const view = harness();
-  assert.match(await view.settle(), /1 CHECK/);
-  assert.match(view.render(), /BLOCK/);
+  assert.match(await view.settle(), /미설정/);
+  assert.match(view.render(), /입력 필요/);
   assert.doesNotMatch(view.render(), /설정 확인<\/span>|READY/);
   view.unmount();
 });
@@ -520,15 +565,14 @@ test("Toss credentials distinguish an entered draft, pending save, and protected
   try {
     await view.settle();
     view.group("toss");
-    assert.equal(view.saveButton().props.disabled, true);
-    assert.match(view.render(), /저장할 변경 사항이 없습니다/);
-    assert.match(view.render(), /Client ID와 Secret을 먼저 저장하세요/);
+    assert.equal(view.saveDisabled(), true);
+    assert.match(view.render(), /Client ID와 Client Secret을 먼저 저장하세요/);
     for (const key of keys) {
       view.edit(key, "fixture-value");
-      assert.match(renderToStaticMarkup(view.field(key)), /입력됨 · 저장 전/);
+      assert.match(renderToStaticMarkup(view.field(key)), /저장 전/);
     }
-    assert.equal(view.saveButton().props.disabled, false);
-    assert.match(view.render(), /변경한 Client ID·Secret을 저장한 뒤/);
+    assert.equal(view.saveDisabled(), false);
+    assert.match(view.render(), /변경한 Client ID·Client Secret을 저장한 뒤/);
     let release;
     let notifyStarted;
     const started = new Promise((resolve) => { notifyStarted = resolve; });
@@ -536,8 +580,8 @@ test("Toss credentials distinguish an entered draft, pending save, and protected
     const pending = view.save();
     await started;
     try {
-      assert.match(view.render(), /저장 중…/);
-      assert.equal(view.saveButton().props.disabled, true);
+      assert.match(view.render(), /저장 중/);
+      assert.equal(view.saveDisabled(), true);
       assert.deepEqual(calls.at(-1).body, {
         values: Object.fromEntries(keys.map((key) => [key, "fixture-value"])),
         confirmed: false,
@@ -546,12 +590,12 @@ test("Toss credentials distinguish an entered draft, pending save, and protected
       acknowledged.fields.filter((field) => keys.includes(field.key)).forEach((field) => { field.configured = true; });
       release(response({ ok: true, settings: acknowledged }));
       await pending;
-      assert.match(view.render(), /live-assistant-save-row[^>]*>.*2개 설정을 저장했습니다/);
-      assert.doesNotMatch(view.render(), /변경한 Client ID·Secret|Client ID와 Secret을 먼저/);
-      assert.equal(view.saveButton().props.disabled, true);
+      assert.match(view.render(), /ts-connection-actions__feedback[^>]*>2개 설정을 저장했습니다/);
+      assert.doesNotMatch(view.render(), /변경한 Client ID·Client Secret|Client ID와 Client Secret을 먼저/);
+      assert.equal(view.saveDisabled(), true);
       for (const key of keys) {
         const field = renderToStaticMarkup(view.field(key));
-        assert.match(field, />저장됨<\/span>/);
+        assert.match(field, />저장됨<\/small>/);
         assert.doesNotMatch(field, /입력됨 · 저장 전|fixture-value/);
       }
     } finally {
@@ -580,7 +624,7 @@ test("successful save uses returned values, clears secrets and blocks simultaneo
     await Promise.race([requested, pending.then(() => assert.fail("settings POST did not reach the fixture"))]);
     await view.save();
     view.render();
-    assert.equal(view.saveButton().props.disabled, true);
+    assert.equal(view.saveDisabled(), true);
     assert.deepEqual(calls.map((call) => call.method), ["GET", "POST"]);
     assert.equal(calls[1].body.confirmed, false);
     assert.equal(calls[1].body.values.LIVE_TRADER_ENABLE_REAL_ORDERS, undefined);
@@ -591,7 +635,7 @@ test("successful save uses returned values, clears secrets and blocks simultaneo
     assert.match(view.render(), /2개 설정을 저장했습니다/);
     assert.equal(view.input("KIS_ACCOUNT_PRODUCT_CODE").props.value, "02");
     assert.equal(view.input("KIS_APP_KEY").props.value, "");
-    assert.equal(view.saveButton().props.disabled, false);
+    assert.equal(view.saveDisabled(), true);
   } finally {
     release(response(success()));
     await pending;
@@ -615,11 +659,11 @@ test("undefined, rejected and malformed save results never report success", asyn
     assert.match(html, /확인 실패/);
     assert.doesNotMatch(html, /저장했습니다|fixture-only-secret/);
     assert.equal(view.input("KIS_APP_KEY").props.value, "");
-    assert.equal(view.saveButton().props.disabled, true);
+    assert.equal(view.saveDisabled(), true);
     await view.save();
     assert.equal(writes, 1);
     view.retry();
-    assert.match(await view.settle(), /설정 확인<\/span>/);
+    assert.match(await view.settle(), /저장됨/);
     view.unmount();
   }
 });
@@ -632,9 +676,9 @@ test("save exceptions unlock the read retry and remove entered secrets", async (
   await view.save();
   assert.match(view.render(), /mock save interrupted/);
   assert.doesNotMatch(view.render(), /저장했습니다|fixture-only-secret/);
-  assert.equal(view.saveButton().props.disabled, true);
+  assert.equal(view.saveDisabled(), true);
   view.retry();
-  assert.match(await view.settle(), /설정 확인<\/span>/);
+  assert.match(await view.settle(), /저장됨/);
   view.unmount();
 });
 
@@ -647,8 +691,8 @@ test("a cancelled component ignores a settings response arriving after unmount",
   assert.equal(typeof release, "function", "the settings request must have started");
   view.unmount();
   release(response(success()));
-  assert.match(await view.settle(), /읽는 중/);
-  assert.equal(view.saveButton().props.disabled, true);
+  assert.match(await view.settle(), /불러오는 중/);
+  assert.equal(view.saveDisabled(), true);
 });
 
 test("funding select shows verified labels, current choice and its scope detail", async () => {
@@ -662,7 +706,7 @@ test("funding select shows verified labels, current choice and its scope detail"
     assert.match(html, /계좌의 통합증거금 가입을 대신하지 않습니다/);
     assert.match(html, /지원시장별 확인 후 사용하며 실거래 활성화와 별개입니다/);
     assert.equal(view.input("KIS_OVERSEAS_FUNDING_MODE"), undefined, "a validated choice is not a free-form text input");
-    assert.equal(view.saveButton().props.disabled, false);
+    assert.equal(view.saveDisabled(), true);
     assert.equal(calls.length, 1, "loading funding preferences must not save or enable trading");
   } finally { view.unmount(); }
 });
@@ -685,11 +729,11 @@ test("both funding choices round-trip through existing settings save without ena
       view.render();
       assert.equal(view.select("KIS_OVERSEAS_FUNDING_MODE").props.value, value);
       await view.save();
-      assert.match(view.render(), /2개 설정을 저장했습니다/);
+      assert.match(view.render(), /1개 설정을 저장했습니다/);
       const write = calls.at(-1);
       assert.equal(write.method, "POST");
       assert.equal(write.body.values.KIS_OVERSEAS_FUNDING_MODE, value);
-      assert.equal(write.body.values.KIS_ACCOUNT_PRODUCT_CODE, "01");
+      assert.equal(write.body.values.KIS_ACCOUNT_PRODUCT_CODE, undefined);
       assert.equal(write.body.values.KIS_APP_KEY, undefined);
       assert.equal(write.body.values.LIVE_TRADER_ENABLE_REAL_ORDERS, undefined);
       assert.equal(write.body.confirmed, false);
@@ -723,7 +767,7 @@ test("unverified select options or values block settings load and save", async (
       const html = await view.settle();
       assert.match(html, /확인 실패/, JSON.stringify(change));
       assert.equal(view.select("KIS_OVERSEAS_FUNDING_MODE"), undefined);
-      assert.equal(view.saveButton().props.disabled, true);
+      assert.equal(view.saveDisabled(), true);
       await view.save();
       assert.equal(calls.length, 1, "invalid metadata must never be sent back as saved settings");
     } finally { view.unmount(); }
@@ -738,10 +782,11 @@ test("a saved funding response with invalid select metadata never reports succes
   const view = harness({ onSave: async () => { writes += 1; return { ok: true, settings: invalid }; } });
   try {
     await view.settle();
+    view.edit("KIS_APP_KEY", "fixture-only-secret");
     await view.save();
     assert.match(view.render(), /확인 실패/);
     assert.doesNotMatch(view.render(), /저장했습니다/);
-    assert.equal(view.saveButton().props.disabled, true);
+    assert.equal(view.saveDisabled(), true);
     await view.save();
     assert.equal(writes, 1);
   } finally { view.unmount(); }
