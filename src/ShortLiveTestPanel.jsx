@@ -44,8 +44,8 @@ const preparedTargetText = (target) => [
 ].filter(Boolean).join(" · ");
 
 function Blockers({ values = [], label = "진행을 막는 사유" }) {
-  const rows = [...new Set(values.map(shortLiveBlockerLabel))];
-  return rows.length ? <div className="short-live-blockers" role="status" aria-label={label}><strong>{label}</strong><ul>{rows.map((row) => <li key={row}>{row}</li>)}</ul></div> : null;
+  const rows = [...new Set(values)];
+  return rows.length ? <div className="short-live-blockers" role="status" aria-label={label}><strong>{label}</strong><ul>{rows.map((row) => <li key={row}>{shortLiveBlockerLabel(row)}</li>)}</ul></div> : null;
 }
 
 function MarketDataArchiveStatus({ value }) {
@@ -123,6 +123,9 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
     && !visibleCandidates.some((row) => row.selectionKey === key)).length;
   const canPrepare = !locked && fresh && catalogReady && selection.length > 0 && !unresolvedSelections.size && futuresPolicyValid;
   const visiblePreparation = busy === "prepare" ? null : snapshot.prepared;
+  const blockedRoutes = (visiblePreparation?.brokerReadiness ?? []).filter((row) => row.blockers.length > 0);
+  const blockedRouteReasons = new Set(blockedRoutes.flatMap((row) => row.blockers));
+  const generalPreparationBlockers = (visiblePreparation?.blockers ?? []).filter((code) => !blockedRouteReasons.has(code));
   const preparationWindow = shortLivePreparationWindow(snapshot.prepared, now);
   const preparationValid = preparationWindow.status === "VALID";
   const preparedScopeMatches = shortLivePreparationMatches(snapshot.prepared, snapshot.catalog, selection, durationHours, futuresPolicy);
@@ -429,9 +432,12 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
           <label>실제 적용 배수 (Binance 설정과 동일)<input type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" value={futuresLeverage} aria-label="선물 기대 레버리지" onChange={(event) => { setFuturesLeverage(event.target.value); setPreparedSelection(""); }} /><small>정수로 입력하세요. 선택한 모든 종목의 실제 계좌 설정과 같아야 하며, 종목·명목 구간별 거래소 허용 배율과 담보·비용·보호 조건을 다시 검사합니다.</small></label>
           <label>보호 손절 가격 거리 (%)<input type="number" min="0" step="any" value={futuresStopLossPercent} placeholder="직접 입력" aria-label="선물 보호 손절 가격 거리 퍼센트" onChange={(event) => { setFuturesStopLossPercent(event.target.value); setPreparedSelection(""); }} /><small>진입 주문 기준 가격의 변동폭이며 증거금 손실률이 아닙니다.</small></label>
         </div>
-        <p>격리 증거금만 지원합니다. 이 화면은 거래소의 레버리지·증거금 설정을 변경하지 않습니다. 2배·10배도 입력할 수 있으며 Binance에 설정된 실제 값과 같아야 합니다. 실제 설정이 준비 결과와 달라지면 신규 진입을 막습니다.</p>
-        <p>자본 한도 안에서 포지션 투입 증거금을 배정하고, 명목 포지션 규모는 레버리지를 반영해 계산합니다. 비용 여유은 주문 가능액 계산 시 별도로 차감합니다. 증거금 1만원이면 2배는 최대 약 2만원, 10배는 최대 약 10만원의 명목 포지션입니다. 실제 잔고가 늘어나는 뜻은 아닙니다.</p>
-        <p className="short-live-meta">배정 자금은 증거금과 진입·청산 수수료, 실제 펀딩률의 보수적 예비금을 합친 총예산입니다. 명목금액 = 배정액 ÷ (1/적용 배수 + 비용률)로 계산합니다. 전략의 최대 배수는 상한이며 실제 적용 배수와 구분합니다. 이 선물 설정은 이 화면의 기능시험에 적용됩니다.</p>
+        <p>격리 증거금만 지원합니다. 입력 배수는 Binance의 실제 설정과 같아야 하며, 준비 이후 설정이 바뀌면 신규 진입을 막습니다.</p>
+        <details className="short-live-details"><summary>배정금과 포지션 계산 기준</summary>
+          <p>배정 자금은 증거금, 진입·청산 수수료와 펀딩 예비금의 합계입니다.</p>
+          <p>명목금액 = 배정액 ÷ (1/적용 배수 + 비용률). 증거금이 1만원이면 비용을 빼기 전 명목 금액은 2배에서 약 2만원, 10배에서 약 10만원입니다.</p>
+          <p>전략의 최대 배수와 실제 적용 배수는 각각 확인합니다. 이 화면에서 거래소 배수나 증거금 설정을 변경하지 않습니다.</p>
+        </details>
         <p className="short-live-meta">보호 손절은 Mark Price 기준의 거래소 STOP_MARKET 주문입니다. 보호 주문을 확인한 뒤 진입하며, 정상 종료 중에도 포지션이 남아 있으면 보호를 유지합니다. 손절 가격과 실제 체결 가격은 다를 수 있습니다. 급변·시장 갭·거래소 지연이나 장애 때는 손절이 청산보다 먼저 체결된다고 보장할 수 없습니다.</p>
         {!futuresPolicyValid && <p className="short-live-error" role="status">레버리지와 보호 손절 가격 거리를 입력해 주세요. 손절 거리는 0%보다 크고 100÷레버리지%보다 작아야 하며, 실제 청산가·증거금 조건은 서버가 추가 검사합니다. 기존 50% 손절은 2배·10배에서 사용할 수 없으며 자동으로 다른 값으로 바꾸지 않습니다.</p>}
       </fieldset>}
@@ -440,7 +446,8 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
       {visiblePreparation?.historyPreparation && <details className="ts-disclosure"><summary className="ts-disclosure-summary">과거 자료 준비 · {visiblePreparation.historyPreparation.ready ? '완료' : '확인 필요'}</summary><div className="ts-disclosure-body"><ul>{visiblePreparation.historyPreparation.streams?.map(row => <li key={`${row.provider}:${row.symbol}:${row.timeframe}`}>{row.symbol} · {row.timeframe} · {row.observedBars}/{row.requiredBars}봉 · {row.status === 'COMPLETE' ? '준비됨' : '자료 부족'}</li>)}</ul><p className="short-live-meta">공유 자료를 먼저 사용하고 부족한 구간만 수집합니다. 과거 자료를 실시간 평가 횟수로 계산하지 않습니다.</p></div></details>}
       <p className="short-live-meta">선택한 거래소 API에서 현재 잔고·보유 자산·미체결·시세를 다시 읽습니다. 주문이나 자금 이동은 하지 않습니다.</p>
       {visiblePreparation && !preparedScopeMatches && <p className="short-live-meta" role="status">아래는 마지막 준비 범위의 결과입니다. 현재 선택과 다르므로, 이전 설정을 다시 선택하거나 현재 범위로 새로 검사해 주세요.</p>}
-      <Blockers values={visiblePreparation?.blockers} label={preparedScopeMatches ? "선택한 시험의 준비 차단 사유" : "마지막 준비 범위의 차단 사유"} />
+      {blockedRoutes.length > 0 && <p role="status">{blockedRoutes.length}개 거래 경로에서 계좌 확인이 필요합니다.</p>}
+      <Blockers values={generalPreparationBlockers} label={preparedScopeMatches ? "선택한 시험의 준비 차단 사유" : "마지막 준비 범위의 차단 사유"} />
       {visiblePreparation?.brokerReadiness?.length > 0 && <div className="short-live-readiness"><h4>거래소별 무주문 계좌 검사</h4>
         <p className="short-live-meta">마지막 계좌 검사 결과입니다. 시작 직전 재검사에서 실패하면 해당 결과와 확인 시각으로 갱신됩니다.</p>
         {visiblePreparation.brokerReadiness.map((row) => <div key={row.route} className="short-live-notice"><div>
@@ -456,7 +463,12 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
     </section>
 
     <section className="panel short-live-start"><h3>3. 준비된 범위로 실제 시험 시작</h3>
-      {busy === "prepare" ? <p role="status">현재 선택한 범위의 검사 결과를 기다리고 있습니다.</p> : visiblePreparation ? <><p className="short-live-meta">준비 ID {visiblePreparation.preparationId} · 범위 해시 {compactHash(visiblePreparation.scopeHash)}</p><p>{visiblePreparation.readyToStart && preparationValid ? "서버의 현재 준비 조건 충족" : "준비 조건 미충족"} · 확인한 범위가 바뀌면 다시 준비해야 합니다.</p>
+      {busy === "prepare" ? <p role="status">현재 선택한 범위의 검사 결과를 기다리고 있습니다.</p> : visiblePreparation ? <><p>{visiblePreparation.readyToStart && preparationValid ? "서버의 현재 준비 조건 충족" : "준비 조건 미충족"} · 확인한 범위가 바뀌면 다시 준비해야 합니다.</p>
+        <details className="short-live-details"><summary>준비 식별 정보</summary>
+          <dl><dt>준비 ID</dt><dd>{visiblePreparation.preparationId}</dd><dt>범위 해시</dt><dd><code>{visiblePreparation.scopeHash}</code></dd>
+            {visiblePreparation.executionModelBinding?.bindingHash && <><dt>모형 결합 해시</dt><dd><code>{visiblePreparation.executionModelBinding.bindingHash}</code></dd></>}
+          </dl>
+        </details>
         {visiblePreparation.futuresPolicy && <p>확정 선물 범위: {visiblePreparation.futuresPolicy.leverage}배 · 격리 · 보호 손절 가격 거리 {visiblePreparation.futuresPolicy.stopLossPercent}%</p>}
         {visiblePreparation.executionModelBinding && <div className="short-live-meta"><strong>증거금 예산 기준 · 적용 {visiblePreparation.executionModelBinding.executionLeverage}배 · 원본 허용 상한 {visiblePreparation.executionModelBinding.maxLeverageMultiplier == null ? "미지정 (거래소 한도 별도 확인)" : `${visiblePreparation.executionModelBinding.maxLeverageMultiplier}배`}</strong>
           {visiblePreparation.brokerReadiness.flatMap(row => row.executionAccounting?.previews || []).map(row => <p key={row.symbol}>{row.symbol} · 거래소 적용 {row.exchangeLeverage}배 / 종목 최대 {row.exchangeSymbolMaximumLeverage}배 · 배정 자금 (증거금＋비용) {money(row.capitalBudgetKrw)} · 예상 초기증거금 {money(row.initialMarginKrw)} · 명목 {money(row.positionNotionalKrw)} · 진입 수수료 {money(row.entryFeeEstimateKrw)} · 청산·펀딩 예비금 {money(row.costReserveKrw)}<small>현재 가격의 수량 반올림 전 추정치입니다.</small></p>)}
@@ -471,7 +483,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
         {visiblePreparation && <>
           <p>준비된 시험: {visiblePreparation.durationHours}시간 · 거래소별 자본 상한 {money(visiblePreparation.budgetKrwPerBroker)} · 손실 중단 기준 {money(visiblePreparation.lossKrwPerBroker)}</p>
           <ul>{visiblePreparation.targets.map((target, index) => <li key={`${target.selectionKey || target.id}:${index}`}>{preparedTargetText(target)}</li>)}</ul>
-          {visiblePreparation.executionModelBinding?.overrideRequired && <p>동의 범위에 원본 검증 모형과 다른 기능시험 조건 적용이 포함됩니다. 결합 해시 {compactHash(visiblePreparation.executionModelBinding.bindingHash)}</p>}
+          {visiblePreparation.executionModelBinding?.overrideRequired && <p>동의 범위에 원본 검증 모형과 다른 기능시험 조건 적용이 포함됩니다.</p>}
           <small>Binance 현물·선물은 같은 한도를 공유합니다. 급변·체결 지연으로 손실 중단 기준을 넘을 수 있습니다.</small>
         </>}
       </div>

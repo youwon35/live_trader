@@ -2642,8 +2642,7 @@ function App() {
               )}
 
               {!showingProgramDiagnostics && selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews} onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
-              {!showingProgramDiagnostics && !["progress", "automation-batch", "automation-toss"].includes(selectedNav)
-                && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
+              {selectedNav === "automation" && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
                 <label>시세 준비 방법 <select value={kisInitializationMethod} onChange={(event) => { void cancelAllKisStartPreparations(); setKisInitializationMethod(event.target.value); }}>
                   <option value="REVIEWED_REST">기존 분봉 자료로 준비</option><option value="PUBLIC_H0STCNT0">장중 체결 자료를 직접 모으기</option>
                 </select></label>
@@ -2652,7 +2651,9 @@ function App() {
                   <p>같은 정규장에서 최소 250분을 모읍니다. 오후 3시 20분 이전의 미래 5분 경계를 선택해 주세요. 준비 중 취소할 수 있으며 완료 후 별도로 계좌와 시작 여부를 확인합니다.</p>
                 </>}
               </section>}
-              {!showingProgramDiagnostics && selectedNav !== "progress" && <KisNativePreparationPanel views={kisPreparationViews} onCancel={(key) => { void cancelKisStartPreparation(key); }} />}
+              {selectedNav === "automation" && <KisNativePreparationPanel views={kisPreparationViews} onCancel={(key) => { void cancelKisStartPreparation(key); }} />}
+              {!showingProgramDiagnostics && !["automation", "progress"].includes(selectedNav) && Object.keys(kisPreparationViews).length > 0 &&
+                <div className="panel-action-line"><button className="mini-button" type="button" onClick={() => navigateWorkspace("progress")}>시세 준비 작업 보기</button></div>}
             </>
           )}
           startupContent={showingProgramDiagnostics && <StartupProgress
@@ -4785,6 +4786,7 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
               관련 탭 열기
             </button>
           </div>
+          <details className="doctor-history-record"><summary>선택한 점검 근거</summary>
           <div className="live-diagnostic-table-wrap">
             <table className="live-diagnostic-table" aria-label="선택한 점검 상세">
               <thead><tr><th scope="col">항목</th><th scope="col" className="live-diagnostic-status">상태</th><th scope="col">확인 결과</th></tr></thead>
@@ -4797,6 +4799,7 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
               ))}</tbody>
             </table>
           </div>
+          </details>
         </section>
       )}
     </section>
@@ -6476,6 +6479,8 @@ function OperationsReportPanel({ report }) {
 
 function LaunchReportPanel({ report, observed = false, onNavigate, snapshot = {} }) {
   const view = launchConditionPresentation(report, observed, diagnosticSafetyContext(snapshot));
+  const issues = view.conditions.filter((condition) => ["danger", "warning"].includes(condition.tone));
+  const otherConditions = view.conditions.filter((condition) => !issues.includes(condition));
   return (
     <section className="panel launch-report-panel">
       <PanelHeader title="일반 운용 · 조건별 진단" subtitle={`현재 저장 자료 기준 · 실제 시작 점검 이력 ${report.last_run || "미실행"}`} />
@@ -6489,10 +6494,19 @@ function LaunchReportPanel({ report, observed = false, onNavigate, snapshot = {}
           <span>{view.detail}</span>
         </div>
       </div>
-      {view.conditions.length > 0 && <div className="live-diagnostic-table-wrap">
+      {issues.length > 0 && <ul className="launch-condition-issues" aria-label="저장된 시작 점검의 확인 사항">
+        {issues.map((condition, index) => <li key={`${condition.label}-${index}`}>
+          <strong>{condition.label} · {condition.statusLabel}</strong>
+          <p>{condition.detail}</p>
+          {condition.action && condition.action !== condition.detail && <p>{condition.action}</p>}
+          {condition.destination && onNavigate && <button type="button" className="mini-button" onClick={() => onNavigate(condition.destination)}>관련 화면 열기</button>}
+          {condition.meaning && condition.meaning !== condition.detail && <details><summary>판정 근거</summary><p>{condition.meaning}</p></details>}
+        </li>)}
+      </ul>}
+      {otherConditions.length > 0 && <details className="doctor-history-record"><summary>저장된 조건별 검사 내역</summary><div className="live-diagnostic-table-wrap">
         <table className="live-diagnostic-table" aria-label="일반 운용 시작 조건">
           <thead><tr><th scope="col">시작 조건</th><th scope="col" className="live-diagnostic-status">상태</th><th scope="col">확인 결과</th></tr></thead>
-          <tbody>{view.conditions.map((condition, index) => (
+          <tbody>{otherConditions.map((condition, index) => (
             <tr key={`${condition.label}-${index}`}>
               <th scope="row">{condition.label}</th>
               <td className="live-diagnostic-status"><StatusPill tone={condition.tone}>{condition.statusLabel}</StatusPill></td>
@@ -6510,7 +6524,7 @@ function LaunchReportPanel({ report, observed = false, onNavigate, snapshot = {}
             </tr>
           ))}</tbody>
         </table>
-      </div>}
+      </div></details>}
       {view.standbyInformation.length > 0 && (
         <details className="doctor-history-record">
           <summary>일반 운용 시작 전 기본 상태 {view.informationCount}건 · 주문 연결 시험과 별도</summary>
