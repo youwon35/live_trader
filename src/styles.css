@@ -507,9 +507,7 @@ button {
 }
 
 .danger-button {
-  color: var(--text-inverse);
-  background: var(--danger-base);
-  border: 1px solid var(--danger-border);
+  border: 1px solid var(--command-button-danger-border);
 }
 
 .danger-button.active {
@@ -3260,8 +3258,6 @@ body {
   gap: 7px;
   height: 34px;
   padding: 0 12px;
-  color: #ffffff;
-  background: var(--danger-base);
 }
 
 .accent-dot-row {
@@ -4743,20 +4739,6 @@ body {
 }
 
 /* Safety controls and overview spacing */
-:root[data-program] .topbar-actions button.emergency-stop-button,
-:root[data-program] .topbar-actions button.emergency-stop-button.active {
-  color: #111827 !important;
-  background-color: #ef4444 !important;
-  background-image: none !important;
-  border-color: var(--border-strong, #9ca3af) !important;
-}
-
-:root[data-program] .topbar-actions button.emergency-stop-button:not(:disabled):hover {
-  color: #111827 !important;
-  background-color: #dc2626 !important;
-  border-color: var(--border-strong, #9ca3af) !important;
-}
-
 .reconciliation-panel .panel-action-line {
   justify-content: flex-start;
   gap: 8px;
