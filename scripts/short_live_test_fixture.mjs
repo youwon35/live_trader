@@ -176,7 +176,11 @@ try {
   assert.equal(await page.getByRole("cell", { name: "0 / 0 / 0", exact: true }).count(), 1);
   assert.equal(await page.getByRole("cell").filter({ hasText: /^23,000원/ }).count(), 1);
   report.checks.push("actual public effective budget and attempt/fill-observation counters are rendered without inferred counts");
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await start.isVisible(), false);
+  assert.equal(await page.locator('.short-live-real-start').isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "정상 중지 요청", exact: true }).isVisible(), true);
+  assert.equal(await page.locator(".short-live-workspace > details").evaluate(details => details.open), false);
+  report.checks.push("active trial exposes normal stop before the collapsed configuration");
   await page.getByRole("button", { name: "정상 중지 요청", exact: true }).click();
   await page.getByText("실제 종료 확인 전입니다", { exact: false }).waitFor();
   const calls = await page.evaluate(() => window.__shortLiveFixture.calls);
@@ -198,7 +202,7 @@ try {
   await page.getByText("시작 결과 미확정", { exact: false }).waitFor();
   await page.getByRole("button", { name: "실행 상태 새로 확인", exact: true }).click();
   assert.equal(await page.getByText("시작 결과 미확정", { exact: false }).count(), 1);
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await page.locator('.short-live-real-start').isDisabled(), true);
   assert.equal(await page.evaluate(() => window.__shortLiveFixture.calls.filter((row) => row.method === "start").length), 1);
   await page.evaluate(() => window.__shortLiveFixture.failStop());
   const stop = page.getByRole("button", { name: "정상 중지 요청", exact: true }); await stop.click();
