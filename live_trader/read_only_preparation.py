@@ -27,11 +27,20 @@ def _root(request, roots):
     return matches[0]
 
 
-def _instrument(instance_id, symbol, provider, broker):
+def _instrument(instance_id, symbol, provider, broker, *, normalize_toss=True):
     symbol = str(symbol).upper()
     lane = str(broker).lower()
     if lane == "kis":
         lane = "kis-kr" if re.fullmatch(r"\d{6}", symbol) else "kis-us"
+    if normalize_toss and (lane == "toss" or lane.startswith("toss-")):
+        from trading_runtime.provider_backfill_toss import toss_market
+
+        market = {"toss": "", "toss-kr": "KR", "toss-us": "US"}.get(lane)
+        korean_suffix = symbol.strip().endswith((".KS", ".KQ"))
+        if market is None or (market == "US" and korean_suffix):
+            raise ValueError("원본의 토스증권 시장을 확인하지 못했습니다.")
+        symbol, market = toss_market(symbol, "KR" if korean_suffix else market)
+        lane = f"toss-{market.lower()}"
     if lane in {"binance-usdm", "binance_futures"}:
         lane = "binance-futures"
     if lane == "binance-futures":
@@ -86,9 +95,11 @@ def _nonpromotion_source(root, portfolio_id, portfolio_hash):
         if (artifact.get("traderContract") or {}).get("canPlaceOrders") is not False:
             raise ValueError("비승급 원본의 주문 금지 계약을 확인하지 못했습니다.")
         instance, digest = inbox._exact_instance(instances, spec.strategy_instance_id, artifact)
+        # Source identities keep the original Toss fields. The returned instruments below validate the read lane.
         bindings.append({"instanceId": spec.strategy_instance_id, "instanceHash": digest,
                          "strategyId": spec.strategy_id, "strategyHash": spec.artifact_hash,
-                         **_instrument(spec.strategy_instance_id, spec.symbol, spec.provider, spec.broker_id)})
+                         **_instrument(spec.strategy_instance_id, spec.symbol, spec.provider, spec.broker_id,
+                                       normalize_toss=False)})
     identity = {"portfolioId": loaded.portfolio_id, "portfolioHash": loaded.portfolio_hash, "bindings": bindings}
     return {"kind": "NON_PROMOTION", "evidenceClass": portfolio["evidenceClass"],
             "portfolioId": loaded.portfolio_id, "portfolioHash": loaded.portfolio_hash,

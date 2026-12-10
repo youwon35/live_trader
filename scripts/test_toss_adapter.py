@@ -1,7 +1,7 @@
 """Offline boundary tests; never loads app state or contacts a broker."""
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from live_trader.toss_adapter import (TossAdapterError, account_snapshot, dispatch_funds,
@@ -159,19 +159,33 @@ class TossBoundaryTests(unittest.TestCase):
             retirement_snapshot(["005930"], api)
 
     def test_sell_limit_uses_owned_fills_not_existing_account_assets(self):
+        owner = "live-runtime:fixture"
+        symbol = "005930"
+        identity = "toss-account-v1:" + "a" * 64
         api = FakeToss()
-        api.get_order = lambda order_id: order()
-        helper = SimpleNamespace(_owned_scope=lambda *args: {"scopeKey": "scope"},
-            coordinator=SimpleNamespace(list_owned=lambda **kwargs: {"intents": [
-                {"scopeKey": "scope", "intentId": "intent", "clientOrderId": "original-client", "state": "FILLED"}]}),
-            retirement_journal=SimpleNamespace(proof=lambda *args: proof()))
-        self.assertEqual(str(owned_sell_quantity(helper, "live-runtime:fixture", "005930", api)), "2")
-        api.get_order = lambda order_id: order(status="PARTIAL_FILLED")
+        api.holdings = Mock(return_value={"items": [{"symbol": symbol, "quantity": "100"}]})
+        api.get_order = Mock(return_value=order())
+        helper = SimpleNamespace(
+            _owned_scope=Mock(return_value={"scopeKey": "scope"}),
+            coordinator=SimpleNamespace(list_owned=Mock(return_value={"intents": [
+                {"scopeKey": "other-scope", "intentId": "other-intent", "clientOrderId": "other-client", "state": "FILLED"},
+                {"scopeKey": "scope", "intentId": "intent", "clientOrderId": "original-client", "state": "FILLED"},
+            ]})),
+            retirement_journal=SimpleNamespace(proof=Mock(return_value=proof())),
+        )
+        self.assertEqual(str(owned_sell_quantity(helper, owner, symbol, api, verified_identity=identity)), "2")
+        helper._owned_scope.assert_called_once_with(owner, "toss", symbol, verified_identity=identity)
+        helper.coordinator.list_owned.assert_called_once_with(owner_id=owner)
+        helper.retirement_journal.proof.assert_called_once_with(owner, "intent")
+        api.get_order.assert_called_once_with("exact-order")
+        api.holdings.assert_not_called()
+
+        api.get_order.return_value = order(status="PARTIAL_FILLED")
         with self.assertRaisesRegex(TossAdapterError, "STILL_OPEN"):
-            owned_sell_quantity(helper, "live-runtime:fixture", "005930", api)
-        helper.retirement_journal.proof = lambda *args: proof(response={})
+            owned_sell_quantity(helper, owner, symbol, api, verified_identity=identity)
+        helper.retirement_journal.proof.return_value = proof(response={})
         with self.assertRaisesRegex(TossAdapterError, "EXECUTION_UNKNOWN"):
-            owned_sell_quantity(helper, "live-runtime:fixture", "005930", api)
+            owned_sell_quantity(helper, owner, symbol, api, verified_identity=identity)
 
 
 if __name__ == "__main__":

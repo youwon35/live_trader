@@ -62,7 +62,12 @@ jobs:
           $env:LOCALAPPDATA = $profile.FullName
           $sharedRuntime = (Resolve-Path '..\..\packages\trading_runtime').Path
           $env:PYTHONPATH = (Resolve-Path 'scripts').Path + [IO.Path]::PathSeparator + $sharedRuntime
-          .\.venv\Scripts\python.exe -m unittest test_toss_cash_operation test_toss_session_operation test_toss_router test_toss_exit_quantity test_toss_zero_exit_sizing
+          $tossTests = @(
+            'test_toss_cash_operation', 'test_toss_session_operation', 'test_toss_router',
+            'test_toss_exit_quantity', 'test_toss_zero_exit_sizing',
+            'test_toss_adapter', 'test_toss_preparation_route'
+          )
+          .\.venv\Scripts\python.exe -m unittest @tossTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PYTHONPATH = $sharedRuntime
           .\.venv\Scripts\python.exe -m unittest discover -s tests
