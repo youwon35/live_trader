@@ -82,6 +82,18 @@ test("STOP proceeds while KIS poll is pending and old READY can never start", as
   assert.equal(f.nativeCalls(), 0); assert.equal(f.calls.filter((r) => r.path === "/api/runtime/start").length, 0);
 });
 
+test("Toss and another KIS deployment do not cancel the KIS preparation", async () => {
+  const hold = deferred(); const f = setup({ status: () => hold.promise });
+  const pending = start().catch((error) => error); await turn();
+  await stopContinuousRuntime("stock", { runtimeId: "toss-b", deploymentId: "deployment-b", brokerId: "toss" });
+  await stopContinuousRuntime("stock", { runtimeId: "kis-b", deploymentId: "deployment-b", brokerId: "kis" });
+  assert.equal(f.calls.filter(({ path }) => path.endsWith("prepare-cancel")).length, 0);
+  hold.resolve(ready());
+  assert.equal((await pending).ok, true);
+  assert.equal(f.nativeCalls(), 1);
+  assert.deepEqual(f.calls.filter(({ path }) => path === "/api/runtime/stop").map(({ body }) => body.runtime_id), ["toss-b"]);
+});
+
 test("settings mutation invalidates native-confirmation intent before it can submit", async () => {
   const hold = deferred(); const f = setup({ native: () => hold.promise });
   const pending = start().catch((e) => e); await turn(); assert.equal(f.nativeCalls(), 1);

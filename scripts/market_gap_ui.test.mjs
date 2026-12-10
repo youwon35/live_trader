@@ -38,7 +38,7 @@ test('no-data is honest unknown and allows only original explicit user procedure
 });
 test('both actual App start paths integrate review without global busy during public preparation',()=>{
  const live=readFileSync(new URL('../src/App.jsx',import.meta.url),'utf8');
- const start=live.slice(live.indexOf('async function runRuntimeStart('),live.indexOf('function updateAppearance('));
+ const start=live.slice(live.indexOf('async function performRuntimeStart('),live.indexOf('function updateAppearance('));
  assert.match(start,/prepareMarketGapsForStart/);assert.match(start,/continueStart:.*runAction.*startContinuousRuntime/);assert.doesNotMatch(start,/setLoading\(/);
  const paper=readFileSync(new URL('../../paper_trader/src/App.tsx',import.meta.url),'utf8');
  assert.match(paper,/begin-market-gap-preparation/);assert.match(paper,/prepareMarketGapStart\(target, original\)/);assert.match(paper,/MarketGapPreparationPanel views=/);

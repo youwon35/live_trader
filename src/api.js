@@ -36,6 +36,7 @@ export function cancelAllKisStartPreparations(reason = "설정 또는 실행 상
   return kisPreparations.cancelAll(reason);
 }
 let marketGapPresenter = null;
+const marketGapScopes = new Map();
 const marketGapPreparations = createMarketGapCoordinator({
   begin: (body) => request("/api/preparation/market-gaps/begin", { method: "POST", body, timeoutMs: 15000 }),
   status: (id) => request(`/api/preparation/market-gaps/status?preparationId=${encodeURIComponent(id)}`, { timeoutMs: 5000 }),
@@ -44,10 +45,25 @@ const marketGapPreparations = createMarketGapCoordinator({
 });
 export function registerMarketGapPresenter(presenter) { marketGapPresenter = presenter; return () => { if (marketGapPresenter === presenter) marketGapPresenter = null; }; }
 export const continueMarketGapPreparation = (key) => marketGapPreparations.accept(key);
-export const cancelMarketGapPreparation = (key) => marketGapPreparations.cancel(key);
-export const cancelAllMarketGapPreparations = () => marketGapPreparations.cancelAll();
-export function prepareMarketGapsForStart(selection, { accountKey, label, continueStart }) {
-  return marketGapPreparations.run({ scopeKey: String(accountKey), label, body: selection, continueStart });
+export function cancelMarketGapPreparation(key) {
+  marketGapScopes.delete(key);
+  return marketGapPreparations.cancel(key);
+}
+export function cancelAllMarketGapPreparations() {
+  marketGapScopes.clear();
+  return marketGapPreparations.cancelAll();
+}
+export async function prepareMarketGapsForStart(selection, { accountKey, label, continueStart }) {
+  const scopeKey = String(accountKey);
+  const preparation = marketGapPreparations.run({ scopeKey, label, body: selection, continueStart });
+  if (marketGapScopes.has(scopeKey)) return preparation;
+  const scope = { deploymentId: selection.deployment_id };
+  marketGapScopes.set(scopeKey, scope);
+  try {
+    return await preparation;
+  } finally {
+    if (marketGapScopes.get(scopeKey) === scope) marketGapScopes.delete(scopeKey);
+  }
 }
 let functionalHttpSessionFlight = null;
 let functionalHttpSessionGeneration = 0;
@@ -919,8 +935,20 @@ export function getRuntimeBatchStatus(batchId) {
 }
 
 export async function stopContinuousRuntime(profileId = "", { runtimeId = "", deploymentId = "", brokerId = "" } = {}) {
-  void cancelAllMarketGapPreparations();
-  if (!profileId || profileId === "stock") void cancelAllKisStartPreparations("실행 중지가 요청되어 준비를 취소했습니다.");
+  const reason = "실행 중지가 요청되어 준비를 취소했습니다.";
+  if (!profileId && !runtimeId && !deploymentId) {
+    void cancelAllMarketGapPreparations();
+    void cancelAllKisStartPreparations(reason);
+  } else if (deploymentId) {
+    if (!profileId || profileId === "crypto") {
+      for (const [key, scope] of marketGapScopes) {
+        if (scope.deploymentId === deploymentId) void cancelMarketGapPreparation(key);
+      }
+    }
+    if ((!profileId || profileId === "stock") && brokerId !== "toss") {
+      void kisPreparations.cancelDeployment(deploymentId, reason);
+    }
+  }
   const exactStockScope = profileId === "stock" && brokerId !== "toss" && runtimeId !== "" && deploymentId !== "";
   const path = exactStockScope ? "/api/runtime/kis-stop-and-reconcile" : "/api/runtime/stop";
   return request(path, {

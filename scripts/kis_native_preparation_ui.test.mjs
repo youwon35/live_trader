@@ -52,8 +52,9 @@ test("separate account cards preserve their exact cancel target and hide complet
 });
 test("App uses a dedicated preparation state rather than application-wide loading and retains STOP", () => {
   const source = readFileSync(fileURLToPath(new URL("../src/App.jsx", import.meta.url)), "utf8");
-  const body = source.slice(source.indexOf("async function runRuntimeStart("), source.indexOf("function updateAppearance("));
+  const body = source.slice(source.indexOf("async function performRuntimeStart("), source.indexOf("function updateAppearance("));
   assert.doesNotMatch(body, /setLoading\(/);
   assert.match(body, /profileId !== "stock"/); assert.match(source, /registerKisPreparationPresenter/);
-  assert.match(source, /onRuntimeStop=.*runAction.*stopContinuousRuntime/);
+  assert.match(source, /onRuntimeStop=\{runRuntimeStop\}/);
+  assert.match(source, /function runRuntimeStop\([^)]*\) \{\s*return runRuntimeAction\("stop",[^\n]*\n\s*runAction\(\(\) => stopContinuousRuntime/);
 });

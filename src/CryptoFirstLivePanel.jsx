@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw, RotateCcw, ShieldCheck, Square, Play } from "lucide-react";
 
 import {
@@ -116,57 +116,84 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
   const [message, setMessage] = useState("");
   const [actionError, setActionError] = useState("");
   const [statusError, setStatusError] = useState("");
+  const reads = useRef({ mounted: false, generation: 0, pending: false, action: false });
 
   const controls = useMemo(
     () => cryptoFirstCombinedStatus(upbit, binance),
     [upbit, binance],
   );
 
-  const refresh = useCallback(async ({ quiet = false } = {}) => {
+  const refresh = useCallback(async ({ quiet = false, afterAction = false } = {}) => {
+    const state = reads.current;
+    if (!state.mounted || state.pending || (state.action && !afterAction)) return;
+    const generation = state.generation;
+    const current = () => state.mounted && state.generation === generation;
+    state.pending = true;
     if (!quiet) setBusy("refresh");
     try {
-      const [upbitStatus, binanceStatus] = await Promise.all([
+      const [upbitResult, binanceResult] = await Promise.allSettled([
         getUpbitFunctionalStatus(),
         getBinanceSpotFunctionalStatus(),
       ]);
+      if (!current()) return;
+      if (upbitResult.status === "rejected") throw upbitResult.reason;
+      if (binanceResult.status === "rejected") throw binanceResult.reason;
+      const upbitStatus = upbitResult.value;
+      const binanceStatus = binanceResult.value;
       setUpbit(upbitStatus && typeof upbitStatus === "object" ? upbitStatus : EMPTY_STATUS);
       setBinance(binanceStatus && typeof binanceStatus === "object" ? binanceStatus : EMPTY_STATUS);
       setStatusError("");
     } catch (requestError) {
-      setStatusError(requestError instanceof Error ? requestError.message : "코인 기능시험 상태를 읽지 못했습니다.");
+      if (current()) setStatusError(requestError instanceof Error ? requestError.message : "코인 기능시험 상태를 읽지 못했습니다.");
     } finally {
-      if (!quiet) setBusy("");
+      if (current()) {
+        state.pending = false;
+        if (!quiet) setBusy("");
+      }
     }
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    const initial = async () => {
-      if (!cancelled) await refresh({ quiet: true });
-    };
-    void initial();
+    const state = reads.current;
+    state.mounted = true;
+    void refresh({ quiet: true });
     const timer = window.setInterval(() => void refresh({ quiet: true }), 5_000);
     return () => {
-      cancelled = true;
+      state.mounted = false;
+      state.generation += 1;
+      state.pending = false;
+      state.action = false;
       window.clearInterval(timer);
     };
   }, [refresh]);
 
   async function runAction(name, action) {
+    const state = reads.current;
+    if (!state.mounted || state.action) return;
+    const generation = ++state.generation;
+    const current = () => state.mounted && state.generation === generation;
+    state.pending = false;
+    state.action = true;
     setBusy(name);
     setMessage("");
     try {
       const result = await action();
+      if (!current()) return;
       if (result?.ok === false) setActionError(result.reason || "요청이 안전 차단되었습니다.");
       else {
         setActionError("");
         setMessage(result?.reason || "요청을 처리했습니다.");
       }
     } catch (requestError) {
-      setActionError(requestError instanceof Error ? requestError.message : "요청에 실패했습니다.");
+      if (current()) setActionError(requestError instanceof Error ? requestError.message : "요청에 실패했습니다.");
     } finally {
-      await refresh({ quiet: true });
-      setBusy("");
+      if (current()) {
+        await refresh({ quiet: true, afterAction: true });
+        if (current()) {
+          state.action = false;
+          setBusy("");
+        }
+      }
     }
   }
 
@@ -174,6 +201,7 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
   const statusKnown = upbit !== EMPTY_STATUS && binance !== EMPTY_STATUS && !statusError;
   const safeTerminalStates = new Set(["IDLE", "FINALIZED"]);
   const safeToLeave = statusKnown
+    && !busy
     && !anyLaneActive
     && [controls.upbit, controls.binance].every((lane) => (
       safeTerminalStates.has(lane.terminalState)

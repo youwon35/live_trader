@@ -81,6 +81,10 @@ export function createKisPreparationCoordinator({ request, now = Date.now,
   function cancelAll(reason) {
     return Promise.all([...active.keys()].map((key) => cancel(key, reason)));
   }
+  function cancelDeployment(deploymentId, reason) {
+    return Promise.all([...active.values()].filter((flow) => flow.deploymentId === deploymentId)
+      .map((flow) => cancel(flow.scopeKey, reason)));
+  }
   async function run({ body, scopeKey, label = "한국투자증권", confirmAndStart }) {
     const options = body?.initializationOptions;
     const nativeTicks = options?.method === "PUBLIC_H0STCNT0";
@@ -92,7 +96,7 @@ export function createKisPreparationCoordinator({ request, now = Date.now,
       if (!exact || (!rest && !(nativeTicks && cutoff))) throw error("시세 준비 방법과 종료 시각을 다시 선택해 주세요.", "KIS_PREPARATION_OPTIONS_INVALID");
     }
     if (active.has(scopeKey)) throw error("이 계좌의 KIS 시작 준비가 이미 진행 중입니다.", "KIS_START_IN_PROGRESS");
-    const flow = { scopeKey, label, id: ++sequence, preparationId: "", cancelled: false, cancelSent: false };
+    const flow = { scopeKey, deploymentId: body?.deployment_id, label, id: ++sequence, preparationId: "", cancelled: false, cancelSent: false };
     active.set(scopeKey, flow);
     progress(flow, "PREPARING_PUBLIC");
     try {
@@ -154,7 +158,7 @@ export function createKisPreparationCoordinator({ request, now = Date.now,
       if (active.get(scopeKey) === flow) active.delete(scopeKey);
     }
   }
-  return { run, cancel, cancelAll, activeCount: () => active.size };
+  return { run, cancel, cancelAll, cancelDeployment, activeCount: () => active.size };
 }
 
 export function sanitizePublicProgress(value) {

@@ -71,7 +71,8 @@ test('malformed positive-authority diagnostic is discarded rather than displayed
 });
 test('actual Live API adds trusted CSRF and carries optional fresh note only into original Start', async () => {
   const paths = []; const saved = { window: globalThis.window, fetch: globalThis.fetch };
-  globalThis.window = { setTimeout, clearTimeout, pywebview: { api: { functional_http_session: async () => ({ ok: true, available: true, csrfHeader: 'X-LiveTrader-CSRF', csrfToken: 'x'.repeat(64) }) } } };
+  globalThis.window = { setTimeout, clearTimeout, dispatchEvent: () => true,
+    pywebview: { api: { functional_http_session: async () => ({ ok: true, available: true, csrfHeader: 'X-LiveTrader-CSRF', csrfToken: 'x'.repeat(64) }) } } };
   globalThis.fetch = async (path, options) => {
     paths.push({ path, options });
     const value = path === '/api/safety-confirmation/challenge'
@@ -91,6 +92,35 @@ test('actual Live API adds trusted CSRF and carries optional fresh note only int
     assert.equal(submission.marketGapPreparationId, 'fresh');
     assert.deepEqual(submission.safety_confirmation, { challengeId: 'fixture-gap', token: 'fixture-gap-token', typedPhrase: 'LIVE TEST' });
     assert.equal(paths.filter((row) => row.path === '/api/runtime/start').length, 1);
+  } finally { globalThis.window = saved.window; globalThis.fetch = saved.fetch; }
+});
+test('a runtime stop cancels only its exact market-gap scope; an explicit global stop cancels the rest', async () => {
+  const paths = [];
+  const saved = { window: globalThis.window, fetch: globalThis.fetch };
+  globalThis.window = { setTimeout, clearTimeout, dispatchEvent: () => true, pywebview: { api: { functional_http_session: async () =>
+    ({ ok: true, available: true, csrfHeader: 'X-LiveTrader-CSRF', csrfToken: 'x'.repeat(64) }) } } };
+  globalThis.fetch = async (path, options) => {
+    const body = options.body ? JSON.parse(options.body) : {};
+    paths.push({ path, body });
+    const result = path.endsWith('/begin') ? reply(body.deployment_id) : { ok: true };
+    return { ok: true, headers: { get: () => 'application/json' }, json: async () => result };
+  };
+  try {
+    const api = await import('../src/api.js?market-gap-exact-stop');
+    const start = (key) => api.prepareMarketGapsForStart({ profile_id: 'crypto', deployment_id: key }, {
+      accountKey: 'account-' + key, label: key, continueStart: async () => assert.fail('Unexpected start'),
+    }).catch((error) => error);
+    const first = start('upbit-a');
+    const second = start('binance-b');
+    await turn();
+    await api.stopContinuousRuntime('crypto', { runtimeId: 'binance-runtime', deploymentId: 'binance-b', brokerId: 'binance' });
+    assert.equal((await second).code, 'MARKET_GAP_CANCELLED');
+    const cancellations = () => paths.filter(({ path }) => path.endsWith('/cancel')).map(({ body }) => body.preparationId);
+    assert.deepEqual(cancellations(), ['binance-b']);
+    await api.stopContinuousRuntime();
+    assert.equal((await first).code, 'MARKET_GAP_CANCELLED');
+    assert.deepEqual(cancellations(), ['binance-b', 'upbit-a']);
+    assert.equal(paths.filter(({ path }) => path === '/api/runtime/start').length, 0);
   } finally { globalThis.window = saved.window; globalThis.fetch = saved.fetch; }
 });
 test('KIS long window is accepted only for typed explicit tick selection; ordinary REST cap stays660', async () => {
