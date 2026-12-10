@@ -123,6 +123,69 @@ test('a runtime stop cancels only its exact market-gap scope; an explicit global
     assert.equal(paths.filter(({ path }) => path === '/api/runtime/start').length, 0);
   } finally { globalThis.window = saved.window; globalThis.fetch = saved.fetch; }
 });
+test('an account cannot begin a replacement before its completed preparation releases its scope', async () => {
+  const saved = { window: globalThis.window, fetch: globalThis.fetch };
+  const completed = { cleanup: hold(), started: hold() };
+  const stopped = { cleanup: hold(), started: hold() };
+  const delayed = new Map([['older', completed], ['explicit-stop', stopped]]);
+  const begun = [];
+  const cancelled = [];
+  globalThis.window = { setTimeout, clearTimeout, dispatchEvent: () => true, pywebview: { api: { functional_http_session: async () =>
+    ({ ok: true, available: true, csrfHeader: 'X-LiveTrader-CSRF', csrfToken: 'x'.repeat(64) }) } } };
+  globalThis.fetch = async (path, options) => {
+    const body = options.body ? JSON.parse(options.body) : {};
+    let result = { ok: true };
+    if (path.endsWith('/begin')) {
+      begun.push(body.deployment_id);
+      result = reply(body.deployment_id);
+    }
+    if (path.endsWith('/cancel')) {
+      cancelled.push(body.preparationId);
+      const holding = delayed.get(body.preparationId);
+      if (holding) {
+        holding.started.resolve();
+        await holding.cleanup.promise;
+      }
+    }
+    return { ok: true, headers: { get: () => 'application/json' }, json: async () => result };
+  };
+  try {
+    const api = await import('../src/api.js?market-gap-stop-with-delayed-cleanup');
+    const prepare = (id, continueStart) => api.prepareMarketGapsForStart({ profile_id: 'crypto', deployment_id: id }, {
+      accountKey: 'shared-account', label: id, continueStart,
+    });
+    const older = prepare('older', async () => ({ ok: true }));
+    await turn();
+    assert.equal(api.continueMarketGapPreparation('shared-account'), true);
+    await completed.started.promise;
+    await assert.rejects(prepare('replacement', async () => assert.fail('Unexpected start')), { code: 'MARKET_GAP_IN_PROGRESS' });
+    assert.deepEqual(begun, ['older']);
+    completed.cleanup.resolve();
+    assert.equal((await older).ok, true);
+    const replacement = prepare('replacement', async () => assert.fail('Unexpected start')).catch((error) => error);
+    await turn();
+    await api.stopContinuousRuntime('crypto', { runtimeId: 'replacement-runtime', deploymentId: 'replacement' });
+    assert.equal((await replacement).code, 'MARKET_GAP_CANCELLED');
+
+    const explicit = prepare('explicit-stop', async () => ({ ok: true }));
+    await turn();
+    assert.equal(api.continueMarketGapPreparation('shared-account'), true);
+    await stopped.started.promise;
+    await api.stopContinuousRuntime('crypto', { runtimeId: 'old-runtime', deploymentId: 'explicit-stop' });
+    const successor = prepare('successor', async () => assert.fail('Unexpected start')).catch((error) => error);
+    await turn();
+    stopped.cleanup.resolve();
+    assert.equal((await explicit).ok, true);
+    await api.stopContinuousRuntime('crypto', { runtimeId: 'successor-runtime', deploymentId: 'successor' });
+    assert.equal((await successor).code, 'MARKET_GAP_CANCELLED');
+    assert.deepEqual(cancelled, ['older', 'replacement', 'explicit-stop', 'successor']);
+  } finally {
+    completed.cleanup.resolve();
+    stopped.cleanup.resolve();
+    globalThis.window = saved.window;
+    globalThis.fetch = saved.fetch;
+  }
+});
 test('KIS long window is accepted only for typed explicit tick selection; ordinary REST cap stays660', async () => {
   const options = { method: 'PUBLIC_H0STCNT0', cutoff: '2026-10-19T06:00:00Z' };
   const calls = []; const request = async (path) => { calls.push(path); return path.endsWith('challenge')

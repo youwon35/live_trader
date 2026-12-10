@@ -55,12 +55,13 @@ export function cancelAllMarketGapPreparations() {
 }
 export async function prepareMarketGapsForStart(selection, { accountKey, label, continueStart }) {
   const scopeKey = String(accountKey);
-  const preparation = marketGapPreparations.run({ scopeKey, label, body: selection, continueStart });
-  if (marketGapScopes.has(scopeKey)) return preparation;
+  if (marketGapScopes.has(scopeKey)) {
+    throw new ApiRequestError("이 계좌의 체결 공백 확인 또는 정리가 진행 중입니다.", "MARKET_GAP_IN_PROGRESS");
+  }
   const scope = { deploymentId: selection.deployment_id };
   marketGapScopes.set(scopeKey, scope);
   try {
-    return await preparation;
+    return await marketGapPreparations.run({ scopeKey, label, body: selection, continueStart });
   } finally {
     if (marketGapScopes.get(scopeKey) === scope) marketGapScopes.delete(scopeKey);
   }
