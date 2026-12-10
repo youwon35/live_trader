@@ -1,4 +1,5 @@
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -60,6 +61,29 @@ class LiveDataMaintenanceTest(unittest.TestCase):
         self.assertEqual(self.execute(plan, operation=operation)["generation"], 1)
         self.assertTrue(new.exists())
         self.assertEqual(state.live_data_maintenance("status", {"operationId": operation})["phase"], "complete")
+
+    def test_display_history_reset_keeps_operational_evidence_and_fences_late_results(self):
+        doctor = self.root / "logs" / "doctor-diagnostics.json"
+        cached = {"schema_version": 1, "latest": {"run_id": "display-only"}, "history": [{"run_id": "display-only"}]}
+        doctor.write_text(json.dumps(cached), encoding="utf-8")
+        temporary = doctor.with_suffix(".json.123.tmp")
+        temporary.write_bytes(doctor.read_bytes())
+        with patch.object(state, "DOCTOR_DIAGNOSTICS_PATH", doctor):
+            previous = state.doctor_diagnostics_generation()
+            plan = self.preview(maintenance.SCOPE_DOCTOR)
+            self.assertEqual(plan["inventory"]["fileCount"], 2)
+            receipt = self.execute(plan)
+            self.assertEqual((receipt["phase"], receipt["result"]["deleted"]), ("complete", 2))
+            self.assertFalse(doctor.exists())
+            self.assertFalse(temporary.exists())
+            self.assertTrue(self.report.exists())
+            self.assertEqual(self.ledger.read_bytes(), b"real execution ledger must never be changed")
+            self.assertEqual(self.wal.read_bytes(), b"journal")
+            with patch.object(state, "_persist_doctor_diagnostic_snapshot") as writer:
+                self.assertIsNone(state.persist_doctor_diagnostic_snapshot({}, generation=previous)["latest"])
+                writer.assert_not_called()
+                state.persist_doctor_diagnostic_snapshot({}, generation=state.doctor_diagnostics_generation())
+                writer.assert_called_once_with({})
 
     def test_foreign_files_and_sharing_prevent_reset(self):
         for scope in (maintenance.SCOPE_ARTIFACTS, maintenance.SCOPE_OBSERVATIONS):

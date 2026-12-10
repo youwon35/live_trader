@@ -4,6 +4,7 @@ import { planDataMaintenance, readDataMaintenance, runDataMaintenance } from "./
 
 const scopeOptions = [
   ["monitor-trial-reports", "로컬 연결 시험 결과"],
+  ["diagnostics-display-history", "화면 표시용 진단 이력"],
   ["operational-observations", "시세·계좌 조회와 주문 대조"],
   ["shared-strategies", "공유 전략·포트폴리오"],
 ];
@@ -111,16 +112,17 @@ export default function DataMaintenancePanel() {
           <ul>{plan.inventory.locations.map(({ path, category }) => <li key={path}>{category} · <code>{path}</code></li>)}</ul>
           <p>유지할 자료 · {plan.inventory.preserved.map(({ category }) => category).join(" · ")}</p>
           {plan.inventory.blockers.length > 0 && <ul role="alert">{plan.inventory.blockers.map(message => <li key={message}>{message}</li>)}</ul>}
-          {plan.scope === "monitor-trial-reports" && !plan.inventory.blockers.length && <>
+          {plan.inventory.canExecute && !plan.inventory.blockers.length && <>
             <label><input type="checkbox" checked={confirmation} disabled={busy || Boolean(operationId)}
-              onChange={(event) => setConfirmation(event.target.checked)} /> 백업 없이 종료된 로컬 연결 시험 결과를 영구 삭제합니다.</label>
+              onChange={(event) => setConfirmation(event.target.checked)} /> {plan.scope === "diagnostics-display-history" ? "백업 없이 화면 표시용 진단 이력을 영구 삭제합니다."
+              : "백업 없이 종료된 로컬 연결 시험 결과를 영구 삭제합니다."}</label>
             <button type="button" className="danger-button" disabled={!confirmation || busy || Boolean(operationId)} onClick={execute}>선택 자료 영구 삭제</button>
           </>}
         </section>}
         {(operationId || receipt?.phase === "running") && <button type="button" className="ghost-button"
           disabled={busy} onClick={() => checkOperation(operationId ?? receipt.operationId)}>같은 초기화 요청의 상태 확인</button>}
         {receipt && <section role="status" aria-label="초기화 결과">
-          <p>{receipt.phase === "complete" ? "시험 결과 초기화 완료" : receipt.phase === "partial" ? "남은 자료를 다시 미리보세요." : "초기화 진행 중"} · 자료 세대 {receipt.generation}</p>
+          <p>{receipt.phase === "complete" ? (receipt.scope === "diagnostics-display-history" ? "진단 표시 기록 초기화 완료" : "시험 결과 초기화 완료") : receipt.phase === "partial" ? "남은 자료를 다시 미리보세요." : "초기화 진행 중"} · 자료 세대 {receipt.generation}</p>
           {counts && <p>삭제 {counts.deleted ?? "확인 필요"}개 · 남은 파일 {counts.remaining ?? "확인 필요"}개 · 실패 {counts.failed ?? "확인 필요"}건</p>}
           {counts?.failureReasons?.length > 0 && <ul>{counts.failureReasons.map(({ file, reason }) => <li key={file}>{file} · {reason}</li>)}</ul>}
         </section>}

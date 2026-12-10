@@ -10376,7 +10376,33 @@ def doctor_diagnostics_document(*, include_history: bool = True) -> dict[str, An
     }
 
 
-def persist_doctor_diagnostic_snapshot(data: dict[str, Any]) -> dict[str, Any]:
+_UNSPECIFIED_DOCTOR_GENERATION = object()
+
+
+def doctor_diagnostics_generation():
+    from .data_maintenance import workspace
+    from trading_runtime.workspace_maintenance import WorkspaceMaintenanceError
+
+    try:
+        return workspace(APP_DATA_ROOT).require_readable()
+    except WorkspaceMaintenanceError:
+        return None
+
+
+def persist_doctor_diagnostic_snapshot(data: dict[str, Any], *, generation=_UNSPECIFIED_DOCTOR_GENERATION) -> dict[str, Any]:
+    from .data_maintenance import workspace
+    from trading_runtime.workspace_maintenance import WorkspaceMaintenanceError
+
+    if generation is _UNSPECIFIED_DOCTOR_GENERATION:
+        generation = doctor_diagnostics_generation()
+    try:
+        with workspace(APP_DATA_ROOT).writer(generation):
+            return _persist_doctor_diagnostic_snapshot(data)
+    except WorkspaceMaintenanceError:
+        return doctor_diagnostics_document()
+
+
+def _persist_doctor_diagnostic_snapshot(data: dict[str, Any]) -> dict[str, Any]:
     report = build_doctor_diagnostic_snapshot(data)
     with DOCTOR_DIAGNOSTICS_LOCK:
         current = read_json_document(DOCTOR_DIAGNOSTICS_PATH)
@@ -19503,6 +19529,7 @@ def run_final_preflight(
     deployment_id: str = "",
     strategy_id: str = "",
 ) -> dict[str, Any]:
+    doctor_generation = doctor_diagnostics_generation()
     STATE["preflight_last_run"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     data = snapshot()
     strategies = data.get("strategies") if isinstance(data.get("strategies"), list) else []
@@ -19533,7 +19560,7 @@ def run_final_preflight(
             "final_preflight": scoped_checks,
             "launch_report": scoped_launch,
         }
-        doctor_diagnostics = persist_doctor_diagnostic_snapshot(doctor_data)
+        doctor_diagnostics = persist_doctor_diagnostic_snapshot(doctor_data, generation=doctor_generation)
         capture_operator_preflight(requested_deployment or requested_strategy or "global", scoped_checks)
         append_audit(
             "danger",
@@ -19645,7 +19672,7 @@ def run_final_preflight(
         "final_preflight": scoped_checks,
         "launch_report": scoped_launch,
     }
-    doctor_diagnostics = persist_doctor_diagnostic_snapshot(doctor_data)
+    doctor_diagnostics = persist_doctor_diagnostic_snapshot(doctor_data, generation=doctor_generation)
     capture_operator_preflight(
         str((selected or {}).get("deployment_id") or requested_deployment or requested_strategy or "global"),
         scoped_checks, str((governance_preflight or {}).get("deploymentManifestHash") or ""),
@@ -29944,19 +29971,23 @@ def live_data_maintenance(action: str, payload: dict) -> dict:
             scope, data_root=APP_DATA_ROOT, preserved=preserved,
             artifact_roots=configured_artifact_roots() if scope == data_maintenance.SCOPE_ARTIFACTS else (),
             owner=live_trader_instance_lease_status().get("acquired") is True,
+            doctor_path=DOCTOR_DIAGNOSTICS_PATH.absolute(),
             recovering=maintenance.read()["phase"] in {"partial", "running"},
         )
 
     if action == "preview":
         return maintenance.preview(scope, current_inventory())
-    if scope != data_maintenance.SCOPE_REPORTS:
+    if scope not in data_maintenance.EXECUTABLE_SCOPES:
         raise WorkspaceMaintenanceError("SCOPE_NOT_READY", "이 범위는 저장 위치와 관련 운용만 확인할 수 있습니다.")
     if payload.get("confirmation") != "영구 삭제":
         raise WorkspaceMaintenanceError("CONFIRMATION_REQUIRED", "선택한 시험 결과의 영구 삭제를 확인하세요.")
-    return maintenance.execute(
-        scope, payload.get("planId"), payload.get("operationId"), current_inventory,
-        lambda selected: data_maintenance.erase_reports(APP_DATA_ROOT, selected),
-    )
+    def apply(selected):
+        if scope == data_maintenance.SCOPE_DOCTOR:
+            with DOCTOR_DIAGNOSTICS_LOCK:
+                return data_maintenance.erase_doctor_history(DOCTOR_DIAGNOSTICS_PATH.absolute(), selected)
+        return data_maintenance.erase_reports(APP_DATA_ROOT, selected)
+
+    return maintenance.execute(scope, payload.get("planId"), payload.get("operationId"), current_inventory, apply)
 
 
 def run_local_monitor_trial(payload: dict[str, Any]) -> dict[str, Any]:
