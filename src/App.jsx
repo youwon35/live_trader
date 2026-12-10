@@ -3521,7 +3521,7 @@ function OrderIdentifiers({ order, deploymentId }) {
       setCopyFeedback("복사하지 못했습니다. 화면에서 번호를 선택해 복사하세요.");
     }
   }
-  return <details className="order-detail-section">
+  return <details className="order-detail-section ts-disclosure">
     <summary>주문 식별·추적 정보</summary>
     <dl>{identifiers.map(([label, value]) => <div key={label}>
       <dt>{label}</dt><dd><code>{value || "미확인"}</code>{value && <button type="button" className="mini-button" onClick={() => void copy(label, value)}>{label} 복사</button>}</dd>
@@ -6060,7 +6060,7 @@ function AutomationLauncherPanel({
           </StatusPill>
         </div>
         <p>{activeProfile.detail}</p>
-        <details className="runtime-deployment-binding">
+        <details className="runtime-deployment-binding ts-disclosure">
           <summary>지원되는 실행 방식</summary>
           <StatusPill tone="warning">{!executionAvailability?.known ? "실행 범위 미확인" : executionAvailability.liveDispatchAvailable ? "주문별 승인 필요" : "관찰만 가능 · 실주문 차단"}</StatusPill>
           <span>{executionAvailability?.detail}</span>
@@ -6133,7 +6133,7 @@ function AutomationLauncherPanel({
             <li key={text}>{text}{action && <button type="button" className="mini-button" onClick={action}>{label}</button>}</li>
           ))}</ul>}
           {kisManualStartPath && !startConditions.length && <p>시작 조건을 모두 점검한 뒤 Windows 확인창에서 실행을 승인합니다.</p>}
-          {deploymentContext?.id && <details><summary>운용 식별 정보</summary><code>{deploymentContext.id}</code></details>}
+          {deploymentContext?.id && <details className="ts-disclosure"><summary>운용 식별 정보</summary><code>{deploymentContext.id}</code></details>}
         </div>
         <div className="automation-actions">
           <span>{runtimeRunning ? `${liveRuntimeModeLabel(profileRuntime.mode)} · 확정 봉 ${profileRuntime.engine?.barCount ?? 0} · 판단 ${profileRuntime.engine?.decisionCount ?? 0} · ${profileRuntime.engine?.lastCycleAt || "새 봉 대기"}` : runnerText}</span>
@@ -6163,7 +6163,7 @@ function AutomationLauncherPanel({
           <ul>{selectedMembers.map((strategy) => <li key={strategy.strategy_id || strategyDeploymentIdentity(strategy)}>{strategy.name || "전략 미확인"} · {strategy.symbol} {strategy.timeframe}</li>)}</ul>
           <LiveClosedBarCountdown schedules={selectedSchedules} />
         </section>}
-        <details><summary>전체 {activeProfile.id === "stock" ? "주식" : "코인"} 연결 전략 {routeStrategies.length}개</summary>
+        <details className="ts-disclosure"><summary>전체 {activeProfile.id === "stock" ? "주식" : "코인"} 연결 전략 {routeStrategies.length}개</summary>
         <div className="automation-metrics">
           <div>
             <span>연결 브로커</span>

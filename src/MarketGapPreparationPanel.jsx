@@ -28,7 +28,7 @@ export default function MarketGapPreparationPanel({ views = {}, onCancel, onCont
           </li>)}</ul> : <p>최근 체결 자료를 확인하지 못했습니다. 유동성을 확인하거나 나중에 다시 준비해 주세요.</p>}
           <p>체결이 드문 종목은 구성을 다시 확인하세요. 현재 관측만으로 검증 통과를 보장하지 않습니다.</p>
           <button type="button" className="primary-button" onClick={() => onContinue(view.scopeKey)}>기존 시작 절차 계속</button>
-          {view.result?.members?.length > 0 && <details><summary>관측·계산 근거</summary>
+          {view.result?.members?.length > 0 && <details className="ts-disclosure"><summary>관측·계산 근거</summary>
             <p>최근 네 번의 5분봉 시작 구간을 관측했습니다.</p>
             <ul>{view.result.members.map((row) => <li key={row.strategyInstanceId}><strong>{row.symbol}</strong>
               {row.sampleBoundaries?.[0]?.boundaryUtc && <p>관측한 봉 시작 {row.sampleBoundaries[0].boundaryUtc} ~ {row.sampleBoundaries.at(-1).boundaryUtc}</p>}

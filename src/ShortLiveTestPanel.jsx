@@ -375,7 +375,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
       <Blockers values={snapshot.blockers} />
     </section>
 
-    <details className="short-live-details" open={!currentRun}>
+    <details className="short-live-details ts-disclosure" open={!currentRun}>
       <summary>{currentRun ? "이번 실행 설정 확인" : "시험 설정"}</summary>
     <section className="panel"><h3>1. 거래소·시간봉·시험 대상 선택</h3>
       <p className="short-live-meta">준비 검사한 설정은 다음 실행에도 기억합니다. 동의와 실거래 시작은 저장하지 않습니다.</p>
