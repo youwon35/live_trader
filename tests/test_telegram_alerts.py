@@ -30,7 +30,10 @@ class LiveTelegramAuditAlertTests(unittest.TestCase):
         send.assert_called_once()
         self.assertIn("Watchdog Fail Closed", send.call_args.args[0])
         self.assertEqual("critical", send.call_args.kwargs["severity"])
-        self.assertEqual(3600, send.call_args.kwargs["dedupe_seconds"])
+        self.assertEqual("failure", send.call_args.kwargs["event_type"])
+        self.assertEqual("live-health:Watchdog Fail Closed:global", send.call_args.kwargs["state_key"])
+        self.assertEqual("danger:실거래 중지", send.call_args.kwargs["state_value"])
+        self.assertNotIn("dedupe_seconds", send.call_args.kwargs)
 
     def test_recovery_drill_and_normal_watchdog_stay_quiet(self) -> None:
         with mock.patch.object(state, "persist_audit_event"), mock.patch.object(
