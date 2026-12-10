@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {runtimeRows, runtimeForDeployment, runtimeModeForDeployment, runningDeploymentIds, artifactIsRunning, runtimeActionInProgress} from "../src/runtimeSelection.js";
+import {runtimeRows, runtimeForDeployment, runtimeModeForDeployment, runningDeploymentIds, artifactIsRunning, runtimeActionInProgress, runningRuntimeIdentity} from "../src/runtimeSelection.js";
 
 const binance = {running: true, profileId: "crypto", brokerId: "binance", deploymentId: "binance-equal", portfolioId: "portfolio-b", strategyIds: ["strategy-b"], mode: "SMALL_LIVE"};
 const upbit = {running: true, profileId: "crypto", brokerId: "upbit", deploymentId: "upbit-equal", portfolioId: "portfolio-u", strategyIds: ["strategy-u"], mode: "MONITOR"};
@@ -19,6 +19,18 @@ test("unknown context and mismatched broker cannot select another running crypto
 });
 test("ambiguous exact deployment refuses selection", () => {
   assert.equal(runtimeForDeployment({runtimes: {b: binance, another: binance}}, {id: "binance-equal"}), null);
+});
+test("running identities distinguish two accounts with the same strategy name", () => {
+  const rows = [
+    { id: "d1", name: "공통 전략", brokerId: "kis", accountId: "synthetic-1234" },
+    { id: "d2", name: "공통 전략", brokerId: "kis", accountId: "synthetic-5678" },
+  ];
+  const first = runningRuntimeIdentity({ runtimeId: "fixture-a", deploymentId: "d1", brokerId: "kis", accountBindingId: "synthetic-1234" }, rows);
+  const second = runningRuntimeIdentity({ runtimeId: "fixture-b", deploymentId: "d2", brokerId: "kis", accountBindingId: "synthetic-5678" }, rows);
+  assert.match(first.target, /공통 전략 · 한국투자증권 · ••••1234 · 실행 fixture-a/);
+  assert.match(second.target, /공통 전략 · 한국투자증권 · ••••5678 · 실행 fixture-b/);
+  const unmatched = runningRuntimeIdentity({ runtimeId: "fixture-c", deploymentId: "unlisted", brokerId: "kis" }, rows);
+  assert.match(unmatched.target, /전략 이름 미확인.*계좌 미확인.*fixture-c/);
 });
 test("stopped or substring artifact identities are never marked running", () => {
   assert.equal(artifactIsRunning(runtime, "strategy-b"), true);

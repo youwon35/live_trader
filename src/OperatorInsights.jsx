@@ -236,7 +236,7 @@ export function DeploymentChanges({ snapshot, scope }) {
   const view = deploymentChanges(data);
   return <InlineDisclosure className="operator-insights" onToggle={event => setOpen(event.currentTarget.open)}><summary>기존 배포와 달라진 설정</summary>{data.loading ? <p>고정 구성 비교 중</p> : data.error ? <p>{data.error}</p> : <><p>{data.comparisonBasis || '비교 기준 미확인'} → 조회 배포의 현재 설정</p>{data.comparisonError && <p>{data.comparisonError}</p>}{view.changes.length ? <div className="operator-table-scroll"><table><thead><tr><th>변경 항목</th><th>이전</th><th>현재</th></tr></thead><tbody>{view.changes.map(row => <tr key={row.label}><th>{row.label}</th><td>{row.before}</td><td>{row.after}</td></tr>)}</tbody></table></div> : <p>{view.known ? '확인 가능한 항목에서 변경 없음' : '비교 기준 없음'}</p>}{view.unknown.length > 0 && <InlineDisclosure><summary>비교 근거가 부족한 항목 {view.unknown.length}</summary>{view.unknown.map(row => <p key={row}>{row}</p>)}</InlineDisclosure>}<small>종목·목표 비중·위험 설정의 확인된 변경만 표시합니다. 배포 교체나 실행 승인은 하지 않습니다.</small></>}{open && scope && <DeploymentBudgetReview key={scope} deploymentId={scope} />}</InlineDisclosure>;
 }
-export function OrderInvestigation({ snapshot, order }) {
+export function OrderInvestigation({ snapshot, order, children }) {
   const view = orderInvestigation(snapshot, order);
   const orderId = order.order_id;
   const [history, setHistory] = useState({ events: [], nextOffset: null, total: null });
@@ -271,7 +271,12 @@ export function OrderInvestigation({ snapshot, order }) {
     return () => { latestRead.current += 1; };
   }, [readHistory]);
   const audit = history.total == null ? view.audit : history.events;
-  return <InlineDisclosure className="operator-insights" open><summary>주문 조사 내역 · 마지막 대조</summary><p>{view.reason}</p><dl><div><dt>주문 기록 갱신</dt><dd>{stamp(view.lastUpdated)}</dd></div><div><dt>이 주문의 마지막 체결 이벤트</dt><dd>{stamp(view.lastExecution)}</dd></div><div><dt>전체 계좌 마지막 대조</dt><dd>{stamp(view.lastAccountReconciliation)} · 이 주문의 접수·취소 확정과는 별개</dd></div><div><dt>다음 재시도 기록</dt><dd>{view.nextRetry && view.nextRetry !== '-' ? stamp(view.nextRetry) : '예약 근거 없음'}</dd></div></dl>{audit.length ? <div className="operator-table-scroll" role="region" aria-label="저장 조사 기록 스크롤" tabIndex={0}>
+  return <>
+    {historyError && <div role="alert" className="ts-text-region">저장 조사 기록을 읽지 못했습니다. {historyError}
+      <button type="button" className="secondary-button" disabled={historyBusy} onClick={() => readHistory()}>조사 기록 다시 읽기</button>
+    </div>}
+    <InlineDisclosure className="operator-insights"><summary>주문 근거·이력</summary>
+    <InlineDisclosure><summary>주문 조사 내역 · 마지막 대조</summary><p>{view.reason}</p><dl><div><dt>주문 기록 갱신</dt><dd>{stamp(view.lastUpdated)}</dd></div><div><dt>이 주문의 마지막 체결 이벤트</dt><dd>{stamp(view.lastExecution)}</dd></div><div><dt>전체 계좌 마지막 대조</dt><dd>{stamp(view.lastAccountReconciliation)} · 이 주문의 접수·취소 확정과는 별개</dd></div><div><dt>다음 재시도 기록</dt><dd>{view.nextRetry && view.nextRetry !== '-' ? stamp(view.nextRetry) : '예약 근거 없음'}</dd></div></dl>{audit.length ? <div className="operator-table-scroll" role="region" aria-label="저장 조사 기록 스크롤" tabIndex={0}>
     <table aria-label="저장 조사 기록"><thead><tr><th scope="col">시각</th><th scope="col">조사 내용</th></tr></thead>
       <tbody>{audit.map((row, index) => <tr key={row.event_id || index}>
         <td>{stamp(row.timestamp || row.occurred_at)}</td><td>{row.message || row.detail || row.reason}</td>
@@ -280,13 +285,15 @@ export function OrderInvestigation({ snapshot, order }) {
   </div> : history.total === 0 ? <p>이 주문 번호에 직접 연결된 저장 조사 기록이 없습니다.</p> : !orderId && <p>저장 조사 기록을 찾을 주문 번호가 없습니다.</p>}
     {history.total != null && <small>저장 조사 기록 {audit.length}/{history.total}건</small>}
     {historyBusy && <p role="status">조사 기록을 읽는 중입니다.</p>}
-    {historyError && <p role="alert">저장 조사 기록을 읽지 못했습니다. {historyError}</p>}
     {orderId && <div className="operator-note-actions">
       {history.nextOffset != null && <button type="button" className="secondary-button" disabled={historyBusy} onClick={() => readHistory(history.nextOffset)}>이전 조사 기록 더 보기</button>}
-      <button type="button" className="secondary-button" disabled={historyBusy} onClick={() => readHistory()}>{history.total == null && historyError ? '조사 기록 다시 읽기' : '조사 기록 새로 읽기'}</button>
+      {!historyError && <button type="button" className="secondary-button" disabled={historyBusy} onClick={() => readHistory()}>조사 기록 새로 읽기</button>}
     </div>}
     <small>미확정 결과는 새 주문으로 재전송하지 말고 기존 상태 대조 절차로 확인하세요.</small>
-  </InlineDisclosure>;
+    </InlineDisclosure>
+    {children}
+    </InlineDisclosure>
+  </>;
 }
 export function OperatorNoteEditor({ recordKey }) {
   const [note,setNote] = useState(null), [text,setText] = useState(''), [message,setMessage] = useState(''), [busy,setBusy] = useState(false);

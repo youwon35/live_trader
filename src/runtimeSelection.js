@@ -7,6 +7,29 @@ export function runtimeRows(runtime = {}) {
   return runtime.profileId ? [runtime] : [];
 }
 
+export function runningRuntimeIdentity(runtime, deployments) {
+  const scope = (value) => value && value !== "-" && value !== "미확인" ? String(value) : "";
+  const runtimeId = scope(runtime.runtimeId);
+  const deploymentId = scope(runtime.deploymentId);
+  const brokerId = scope(runtime.brokerId);
+  const accountId = scope(runtime.accountId) || scope(runtime.accountBindingId);
+  const matches = deploymentId ? deployments.filter(item => item.id === deploymentId
+    && (!brokerId || item.brokerId?.toLowerCase() === brokerId.toLowerCase())
+    && (!accountId || accountId === item.accountId)) : [];
+  const match = matches.length === 1 ? matches[0] : null;
+  const broker = brokerId || scope(match?.brokerId);
+  const account = accountId || scope(match?.accountId);
+  const suffix = (runtimeId || deploymentId || scope(runtime.requestedStrategyId) || scope(runtime.profileId)).slice(-12);
+  const name = scope(runtime.portfolioName) || scope(runtime.strategyName)
+    || (match?.portfolioId && match.portfolioId === runtime.portfolioId ? scope(match.portfolioName) : "")
+    || scope(match?.name) || "전략 이름 미확인";
+  const brokerLabel = { toss: "토스증권", kis: "한국투자증권", binance: "Binance", upbit: "Upbit" }[broker] || broker || "브로커 미확인";
+  const accountMask = scope(runtime.accountAlias) || scope(runtime.maskedAccount)
+    || (account ? `••••${account.slice(-4)}` : "계좌 미확인");
+  const target = [name, brokerLabel, accountMask, suffix && `실행 ${suffix}`].filter(Boolean).join(" · ");
+  return { name, brokerLabel, accountMask, suffix, target };
+}
+
 export function runtimeForDeployment(runtime = {}, context = {}) {
   const deploymentId = String(context.id || context.deploymentId || "");
   if (!deploymentId) return null;

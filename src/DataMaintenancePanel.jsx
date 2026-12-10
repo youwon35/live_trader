@@ -1,5 +1,5 @@
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { planDataMaintenance, readDataMaintenance, runDataMaintenance } from "./api";
 
 const scopeOptions = [
@@ -9,7 +9,9 @@ const scopeOptions = [
   ["shared-strategies", "공유 전략·포트폴리오"],
 ];
 
-export default function DataMaintenancePanel() {
+const scopeLabel = Object.fromEntries(scopeOptions);
+
+export function useDataMaintenance() {
   const [scope, setScope] = useState("");
   const [plan, setPlan] = useState(null);
   const [receipt, setReceipt] = useState(null);
@@ -17,6 +19,7 @@ export default function DataMaintenancePanel() {
   const [operationId, setOperationId] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [completionCount, setCompletionCount] = useState(0);
   const inFlight = useRef(false);
 
   async function checkOperation(id) {
@@ -27,11 +30,15 @@ export default function DataMaintenancePanel() {
     try {
       const status = await readDataMaintenance(id);
       if (status.phase !== "ready") setReceipt(status);
+      if (scopeLabel[status.scope] && (status.phase === "running" || status.phase === "partial" || !scope)) setScope(status.scope);
+      if (status.phase === "running" && status.operationId) setOperationId(status.operationId);
       if (status.phase === "partial" || status.phase === "complete") setOperationId(null);
+      if (status.phase === "complete" && id && id === operationId) setCompletionCount(count => count + 1);
     } catch (error) {
       setError(error.message);
       if (error.code === "UNKNOWN_OPERATION") {
         setOperationId(null);
+        setReceipt(null);
         setConfirmation(false);
         setPlan(null);
       }
@@ -41,16 +48,17 @@ export default function DataMaintenancePanel() {
     }
   }
 
-  async function preview() {
-    if (!scope || inFlight.current || operationId) return;
+  async function preview(selectedScope = scope) {
+    if (!selectedScope || inFlight.current || operationId) return;
     inFlight.current = true;
     setBusy(true);
+    setScope(selectedScope);
     setPlan(null);
     setReceipt(null);
     setConfirmation(false);
     setError("");
     try {
-      setPlan(await planDataMaintenance(scope));
+      setPlan(await planDataMaintenance(selectedScope));
     } catch (error) {
       setError(error.message);
     } finally {
@@ -71,7 +79,8 @@ export default function DataMaintenancePanel() {
       setReceipt(result);
       setPlan(null);
       setConfirmation(false);
-      if (result.phase !== "running") setOperationId(null);
+      if (result.phase === "partial" || result.phase === "complete") setOperationId(null);
+      if (result.phase === "complete") setCompletionCount(count => count + 1);
     } catch (error) {
       setError(error.message);
       if (["PLAN_CHANGED", "PLAN_BLOCKED", "WORKSPACE_BUSY"].includes(error.code)) {
@@ -85,28 +94,45 @@ export default function DataMaintenancePanel() {
     }
   }
 
+  function chooseScope(value) {
+    setScope(value);
+    setPlan(null);
+    setReceipt(null);
+    setConfirmation(false);
+    setError("");
+  }
+  return { scope, plan, receipt, confirmation, operationId, error, busy, completionCount, checkOperation, preview, execute, chooseScope, setConfirmation };
+}
+
+export default function DataMaintenancePanel({ maintenance }) {
+  const { scope, plan, receipt, confirmation, operationId, error, busy, completionCount, checkOperation, preview, execute, chooseScope, setConfirmation } = maintenance;
+  const disclosure = useRef(null);
   const counts = receipt?.result ?? receipt?.counts;
-  return (
-    <details className="ts-disclosure" onToggle={(event) => {
-      if (event.currentTarget.open) checkOperation(operationId);
+  const pending = operationId || receipt?.phase === "running";
+  const partial = receipt?.phase === "partial";
+  const status = pending ? receipt?.phase === "running" ? "초기화 진행 중" : "같은 요청의 결과 확인 필요"
+    : partial ? "초기화 일부 완료" : receipt?.phase === "complete" ? "초기화 완료" : error ? "초기화 상태 확인 필요" : "";
+  const summary = [scopeLabel[receipt?.scope || scope], status,
+    partial && counts?.remaining != null ? `남은 파일 ${counts.remaining}개` : "",
+    partial && counts?.failed != null ? `실패 ${counts.failed}건` : "",
+  ].filter(Boolean).join(" · ");
+  useEffect(() => {
+    if (completionCount && disclosure.current) disclosure.current.open = false;
+  }, [completionCount]);
+  return <section className="data-maintenance-panel" aria-label="데이터 정리 작업 상태">
+    <details ref={disclosure} className="ts-disclosure" onToggle={(event) => {
+      if (event.currentTarget.open && !plan) checkOperation(operationId ?? receipt?.operationId);
     }}>
-      <summary className="ts-disclosure-summary"><strong>데이터 정리·초기화</strong></summary>
+      <summary className="ts-disclosure-summary"><strong>데이터 정리·초기화</strong>{summary && <span> · {summary}</span>}</summary>
       <div className="ts-disclosure-body">
         <label>
           정리할 자료
-          <select value={scope} disabled={busy || Boolean(operationId)} onChange={(event) => {
-            setScope(event.target.value);
-            setPlan(null);
-            setReceipt(null);
-            setConfirmation(false);
-            setError("");
-          }}>
+          <select value={scope} disabled={busy || Boolean(pending)} onChange={(event) => chooseScope(event.target.value)}>
             <option value="">범위 선택</option>
             {scopeOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
-        <button type="button" className="ghost-button" disabled={!scope || busy || Boolean(operationId)} onClick={preview}>삭제 범위 미리보기</button>
-        {error && <p role="alert">{error}</p>}
+        <button type="button" className="ghost-button" disabled={!scope || busy || Boolean(pending)} onClick={() => preview()}>삭제 범위 미리보기</button>
         {plan && <section aria-label="삭제 범위">
           <p>파일 {plan.inventory.fileCount.toLocaleString("ko-KR")}개 · {plan.inventory.bytes.toLocaleString("ko-KR")}바이트 · 자료 세대 {plan.generation}</p>
           <ul>{plan.inventory.locations.map(({ path, category }) => <li key={path}>{category} · <code>{path}</code></li>)}</ul>
@@ -119,15 +145,23 @@ export default function DataMaintenancePanel() {
             <button type="button" className="danger-button" disabled={!confirmation || busy || Boolean(operationId)} onClick={execute}>선택 자료 영구 삭제</button>
           </>}
         </section>}
-        {(operationId || receipt?.phase === "running") && <button type="button" className="ghost-button"
-          disabled={busy} onClick={() => checkOperation(operationId ?? receipt.operationId)}>같은 초기화 요청의 상태 확인</button>}
         {receipt && <section role="status" aria-label="초기화 결과">
           <p>{receipt.phase === "complete" ? (receipt.scope === "diagnostics-display-history" ? "진단 표시 기록 초기화 완료" : "시험 결과 초기화 완료") : receipt.phase === "partial" ? "남은 자료를 다시 미리보세요." : "초기화 진행 중"} · 자료 세대 {receipt.generation}</p>
           {counts && <p>삭제 {counts.deleted ?? "확인 필요"}개 · 남은 파일 {counts.remaining ?? "확인 필요"}개 · 실패 {counts.failed ?? "확인 필요"}건</p>}
+          {receipt.error && <p>{receipt.error}</p>}
           {counts?.failureReasons?.length > 0 && <ul>{counts.failureReasons.map(({ file, reason }) => <li key={file}>{file} · {reason}</li>)}</ul>}
         </section>}
       </div>
     </details>
-  );
+    {(pending || partial || error) && <div className="ts-text-region">
+      {error && <p role="alert">{error}</p>}
+      {pending && <button type="button" className="ghost-button" disabled={busy}
+        onClick={() => checkOperation(operationId ?? receipt?.operationId)}>같은 초기화 요청의 상태 확인</button>}
+      {!pending && partial && <button type="button" className="ghost-button" disabled={busy || !scopeLabel[receipt.scope]}
+        onClick={() => { if (disclosure.current) disclosure.current.open = true; preview(receipt.scope); }}>남은 자료 미리보기</button>}
+      {!pending && !partial && error && <button type="button" className="ghost-button" disabled={busy}
+        onClick={() => checkOperation()}>초기화 상태 다시 확인</button>}
+    </div>}
+  </section>;
 }
 

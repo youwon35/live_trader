@@ -806,6 +806,24 @@ export function projectOrderTimeline(order = {}, events = []) {
   };
 }
 
+export function orderDetailPresentation(order, projection) {
+  const state = normalizedToken(firstText(order, ["state", "status", "oms_status"]));
+  const filled = state === "filled";
+  const canceled = ["canceled", "cancelled"].includes(state);
+  const cancellationPending = !filled && !canceled && Boolean(order.cancel_request_id);
+  const cancelReason = !order.order_id ? "주문 번호를 확인한 뒤 취소를 요청할 수 있습니다."
+    : filled ? "전량 체결되어 취소할 잔량이 없습니다."
+      : canceled ? "이미 취소된 주문입니다."
+        : cancellationPending ? "취소 요청 결과를 대조하고 있습니다." : "";
+  const retryReason = !order.order_id ? "주문 번호를 확인한 뒤 재시도할 수 있습니다."
+    : projection.unknownSubmitResult ? "접수 결과 미확정 · 새로 보내기 전에 기존 주문을 대조하세요."
+      : !projection.directRetryAllowed ? "현재 주문 상태에서는 재시도할 수 없습니다." : "";
+  const latestEvent = projection.timeline
+    .filter(event => !event.synthetic && Number.isFinite(Date.parse(event.time)))
+    .reduce((latest, event) => !latest || Date.parse(event.time) >= Date.parse(latest.time) ? event : latest, null);
+  return { cancelReason, cancellationPending, retryReason, latestEvent };
+}
+
 function executionSlippageBps(row) {
   const explicit = numericFrom(row, ["slippageBps", "slippage_bps", "executionSlippageBps", "execution_slippage_bps"]).value;
   if (explicit != null) return explicit;

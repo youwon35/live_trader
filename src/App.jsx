@@ -15,7 +15,7 @@ import { submitReconciliationReview } from "./reconciliationReviewApi.js";
 import RuntimeSharedCashExecution from "./RuntimeSharedCashExecution.jsx";
 import PortfolioManagementReads from "./PortfolioManagementReads.jsx";
 import CapitalGrantAdjustmentPanel from "./CapitalGrantAdjustmentPanel.jsx";
-import DataMaintenancePanel from "./DataMaintenancePanel.jsx";
+import DataMaintenancePanel, { useDataMaintenance } from "./DataMaintenancePanel.jsx";
 import CoordinationRetirementNote from "./CoordinationRetirementNote.jsx";
 import SharedOrderHaltControls from "./SharedOrderHaltControls.jsx";
 import StartupProgress, { useStartupProgress } from "./StartupProgress.jsx";
@@ -24,7 +24,7 @@ import { createSnapshotResponseGate, createSnapshotReadCoordinator, initialAccou
 import { environmentStatus, ordinaryEntryStatus, ordinaryRuntimeActive, ordinaryRuntimeKnown, activeOrderCountLabel, brokerAccountObservation } from "./statusTruth.js";
 import { RunningSelection, PreflightChanges, NoOrderExplanation, StopEffects, ReconciliationEvidence, CapitalAllowance, DeploymentChanges, OrderInvestigation, OperatorNoteEditor } from "./OperatorInsights.jsx";
 import DirectStrategyPanel from "./DirectStrategyPanel";
-import { runtimeRows, runtimeForDeployment, runtimeModeForDeployment, runningDeploymentIds, artifactIsRunning, runtimeActionInProgress } from "./runtimeSelection.js";
+import { runtimeRows, runtimeForDeployment, runtimeModeForDeployment, runningDeploymentIds, artifactIsRunning, runtimeActionInProgress, runningRuntimeIdentity } from "./runtimeSelection.js";
 import { kisStopCleanupView, kisCleanupBlocksStart, kisManualStartPathSupported } from "./kisStopCleanup.js";
 import { KIS_PREPARATION_LABELS, kisSessionStatusMessage } from "./kisNativePreparation.js";
 import KisNativePreparationPanel from "./KisNativePreparationPanel.jsx";
@@ -136,6 +136,7 @@ import {
   projectAccountReconciliation,
   projectExecutionQuality,
   isOrderFillEvent,
+  orderDetailPresentation,
   projectOrderTimeline,
 } from "./liveWorkspaceModel";
 import {
@@ -1659,6 +1660,7 @@ export function shortLiveHeaderState(snapshot = {}) {
 }
 
 function App() {
+  const dataMaintenance = useDataMaintenance();
   const startup = useStartupProgress();
   const [preferencesAttempt, setPreferencesAttempt] = useState(0);
   const [currentSnapshot, setSnapshot] = useState(fallbackSnapshot);
@@ -2605,6 +2607,7 @@ function App() {
         </header>
 
         <WorkspaceContent
+          dataMaintenance={dataMaintenance}
           selectedNav={selectedNav}
           onNavigate={navigateWorkspace}
           snapshot={snapshot}
@@ -2859,6 +2862,7 @@ function downloadCsv(columns, rows, filename) {
 }
 
 function WorkspaceContent({
+  dataMaintenance,
   selectedNav,
   onNavigate,
   snapshot,
@@ -3149,7 +3153,7 @@ function WorkspaceContent({
           changeLayoutMode={changeLayoutMode}
           resetWorkspaceLayout={resetWorkspaceLayout}
         />
-        <DataMaintenancePanel />
+        <DataMaintenancePanel maintenance={dataMaintenance} />
       </section>,
     );
   }
@@ -3447,7 +3451,7 @@ function orderStateLabel(value) {
   const labels = {
     CREATED: "생성됨", RISK_CHECKING: "위험 점검", RISK_REJECTED: "위험 차단", SUBMITTING: "전송 중",
     UNKNOWN: "접수 결과 불확실", UNKNOWN_SUBMIT_RESULT: "접수 결과 불확실", ACKNOWLEDGED: "접수됨",
-    PARTIALLY_FILLED: "부분 체결", FILLED: "완전 체결", CANCEL_PENDING: "취소 확인 중", CANCELED: "취소됨",
+    PARTIALLY_FILLED: "부분 체결", FILLED: "완전 체결", CANCEL_PENDING: "취소 확인 중", CANCELED: "취소됨", CANCELLED: "취소됨",
     UNKNOWN_CANCEL_RESULT: "취소 결과 불확실",
     REJECTED: "거부됨", EXPIRED: "만료", FAILED: "실패", RISK_BLOCKED: "위험 차단", DRY_RUN: "Dry Run", SENT: "전송됨",
   };
@@ -3631,13 +3635,9 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
             const timelineProjection = projectOrderTimeline(order, events);
             const orderEvents = timelineProjection.fillEvents;
             const display = orderDisplay(order, strategies);
-            const status = String(order.state || "").toLowerCase();
-            const retryReason = !order.order_id ? "주문 번호를 확인한 뒤 재시도할 수 있습니다."
-              : !timelineProjection.directRetryAllowed ? "현재 주문 상태에서는 재시도할 수 없습니다. 주문 타임라인에서 접수 결과를 확인하세요." : "";
-            const cancelReason = !order.order_id ? "주문 번호를 확인한 뒤 취소를 요청할 수 있습니다."
-              : order.cancel_request_id ? "취소 요청 결과를 대조하고 있습니다."
-                : status === "filled" ? "전량 체결되어 취소할 잔량이 없습니다."
-                  : status === "canceled" ? "이미 취소된 주문입니다." : "";
+            const { cancellationPending, retryReason, cancelReason, latestEvent } = orderDetailPresentation(order, timelineProjection);
+            const uncertainReason = timelineProjection.unknownSubmitResult ? order.reconciliation_warning || order.reason
+              : cancellationPending ? order.cancel_reconciliation : "";
             return (
               <>
                 <section className="order-detail-summary" aria-label="주문 내용">
@@ -3646,16 +3646,19 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
                     <div><dt>요청 수량</dt><dd>{display.requested}</dd></div>
                     <div><dt>체결 수량</dt><dd>{display.filled}</dd></div>
                     <div><dt>상태</dt><dd><StatusPill tone={orderStateTone(order.state)}>{orderStateLabel(order.state)}</StatusPill></dd></div>
+                    <div><dt>최근 확인된 이벤트</dt><dd>{latestEvent ? `${latestEvent.label} · ${formatAuditTime({ timestamp: latestEvent.time })}` : "이 주문에 연결된 시각 기록 없음"}</dd></div>
                     <div><dt>위험</dt><dd>{order.risk_report?.can_submit === true ? "승인" : order.risk_report?.can_submit === false ? "차단" : "미확인"}</dd></div>
                   </dl>
                 </section>
+                {uncertainReason && <p className="ts-text-region" role="status">{uncertainReason}</p>}
                 <div className="operator-actions" aria-label="선택 주문 조치">
                   <div><button className="secondary-button" type="button" disabled={Boolean(retryReason)} onClick={() => onRetryOrder(order.order_id)}>상태 대조 후 재시도</button>
                     {retryReason && <p className="ts-text-region">{retryReason}</p>}</div>
-                  <div><button className="secondary-button" type="button" disabled={Boolean(cancelReason)} onClick={() => onCancelOrder(order.order_id)}>{order.cancel_request_id ? "취소 대조 중" : "취소 요청"}</button>
+                  <div><button className="secondary-button" type="button" disabled={Boolean(cancelReason)} onClick={() => onCancelOrder(order.order_id)}>{cancellationPending ? "취소 대조 중" : "취소 요청"}</button>
                     {cancelReason && cancelReason !== retryReason && <p className="ts-text-region">{cancelReason}</p>}</div>
                 </div>
-                <OrderInvestigation key={key} snapshot={snapshot} order={order} />
+                <OrderInvestigation key={key} snapshot={snapshot} order={order}>
+                <details className="ts-disclosure"><summary>주문 타임라인 · {timelineProjection.timeline.length}건</summary>
                 <section className="order-detail-section order-timeline-section">
                   <header><h4>주문 타임라인</h4><span>{timelineProjection.timeline.length}건</span></header>
                   {timelineProjection.timeline.length ? (
@@ -3668,13 +3671,17 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
                     </div>
                   ) : <p className="muted">체결 스트림 또는 REST 대조 결과를 기다리는 중입니다.</p>}
                 </section>
+                </details>
                 <OrderIdentifiers key={key} order={order} deploymentId={order.deployment_id} />
+                <details className="ts-disclosure"><summary>체결 원장 · {orderEvents.length}건</summary>
                 <section className="order-detail-section fill-ledger-panel">
                   <header><h4>체결 원장</h4><span>{orderEvents.length}건</span></header>
                   {orderEvents.length
                     ? <ExecutionEventTable events={orderEvents} label="선택한 주문의 체결 원장" />
                     : <EmptyRow text="최근 기록에서 이 주문에 연결된 체결이 없습니다." />}
                 </section>
+                </details>
+                </OrderInvestigation>
               </>
             );
           }}
@@ -5920,6 +5927,7 @@ function AutomationLauncherPanel({
     .filter(Boolean);
   const runnerText = runnerState?.last_profile === activeProfile.id ? runnerState.last_action : activeProfile.last_action;
   const accountRuntimes = runtimeRows(runtime).filter((row) => row.running === true);
+  const runtimeDeployments = (strategies ?? []).map(strategyDeploymentContext);
   const profileRuntime = runtimeForDeployment(runtime, deploymentContext) || {};
   const runtimeForProfile = profileRuntime?.profileId === activeProfile.id;
   const runtimeRunning = Boolean(profileRuntime?.running && runtimeForProfile);
@@ -5988,16 +5996,23 @@ function AutomationLauncherPanel({
         <div className="runtime-account-list" aria-label="실행 중인 계좌별 포트폴리오">
           {accountRuntimes.map((row) => {
             const stopPending = runtimeActionInProgress(runtimeActions, row, "stop");
+            const identity = runningRuntimeIdentity(row, runtimeDeployments);
+            const stopLabel = stopPending ? "중지 확인 중" : "이 실행 중지";
             return <div className="runtime-deployment-binding" key={row.runtimeId || row.deploymentId || row.profileId}>
-              <strong>{row.brokerId || row.profileId} · {row.portfolioId || row.requestedStrategyId || "관찰"}</strong>
+              <strong className="ts-text-region">{identity.target}</strong>
               <StatusPill tone={row.phase === "DEGRADED" ? "warning" : "success"}>{liveRuntimeModeLabel(row.mode)} · {row.phase}</StatusPill>
               <RuntimeSharedCashStatus observation={row.sharedCashRebalance} />
               <RuntimeSharedCashExecution execution={row.sharedCashExecution} onOpenReconciliation={onOpenReconciliation} />
               <button className="ts-action-button" type="button"
-                disabled={stopPending} aria-busy={stopPending}
+                disabled={stopPending} aria-busy={stopPending} aria-label={`${stopLabel} · ${identity.target}`}
                 onClick={() => onRuntimeStop(row.profileId, row.runtimeId || "", row.deploymentId || "", row.brokerId || "")}>
-                <CircleStop size={16} /><span>{stopPending ? "중지 확인 중" : "이 실행 중지"}</span>
+                <CircleStop size={16} /><span>{stopLabel}</span>
               </button>
+              {(row.runtimeId || row.deploymentId) && <details className="ts-disclosure">
+                <summary>실행 식별 정보</summary>
+                {row.runtimeId && <p>실행 ID <code>{row.runtimeId}</code></p>}
+                {row.deploymentId && <p>배포 ID <code>{row.deploymentId}</code></p>}
+              </details>}
             </div>;
           })}
         </div>

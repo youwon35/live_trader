@@ -1,8 +1,28 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { numberOrNull, preflightDelta, noOrderReasons, reconciliationEvidence, feeEvidence, capitalAllowance, deploymentChanges, orderInvestigation, stopEffects } from '../src/operatorInsights.js';
-import { projectOrderTimeline } from '../src/liveWorkspaceModel.js';
+import { orderDetailPresentation, projectOrderTimeline } from '../src/liveWorkspaceModel.js';
 const context = {id:'view',strategyId:'s1',brokerId:'kis',symbol:'005930'};
+
+test("terminal outcomes outrank historical cancellation IDs and latest event belongs to the order", () => {
+  const order = { order_id: "test-order", broker_id: "kis", cancel_request_id: "old-cancel", symbol: "005930", state: "FILLED", updated_at: "2026-01-02T10:03:00Z" };
+  const events = [
+    { order_id: "test-order", broker_id: "kis", stage: "FILLED", occurred_at: "2026-01-02T10:01:00Z" },
+    { order_id: "unrelated", broker_id: "kis", stage: "FILLED", occurred_at: "2026-01-02T10:09:00Z" },
+  ];
+  const view = (patch) => {
+    const row = { ...order, ...patch };
+    return orderDetailPresentation(row, projectOrderTimeline(row, events));
+  };
+  assert.match(view().cancelReason, /전량 체결/);
+  assert.equal(view().cancellationPending, false);
+  assert.equal(view().latestEvent.time, events[0].occurred_at);
+  assert.match(view({ state: "CANCELED" }).cancelReason, /이미 취소/);
+  assert.match(view({ state: "CANCEL_PENDING" }).cancelReason, /대조/);
+  assert.equal(view({ state: "PARTIALLY_FILLED", cancel_request_id: "" }).cancelReason, "");
+  assert.match(view({ state: "UNKNOWN_SUBMIT_RESULT", retryable: true }).retryReason, /접수 결과 미확정/);
+  assert.match(view({ order_id: null }).cancelReason, /주문 번호/);
+});
 const base = {api_connected:true, accounts:[{broker_id:'kis',currency:'KRW'}],positions:[{broker_id:'kis',symbol:'005930',currency:'KRW',broker_qty_value:2,current_price:100,program_qty_value:1}],orders:[]};
 test('missing/false/empty values never become zero',()=>{for(const value of [null,undefined,false,true,'',NaN,'wat'])assert.equal(numberOrNull(value),null);assert.equal(numberOrNull(0),0);});
 test('preflight new/resolved/escalated/removed are distinct',()=>{const view=preflightDelta([{checks:[{label:'new',status:'fail'},{label:'resolved',status:'pass'},{label:'worse',status:'fail'},{label:'same',status:'warn'}]},{checks:[{label:'resolved',status:'fail'},{label:'gone',status:'fail'},{label:'worse',status:'warn'},{label:'same',status:'warn'}]}]);assert.deepEqual(view.newIssues.map(x=>x.label),['new','worse']);assert.equal(view.resolved.length,1);assert.equal(view.removed.length,1);assert.equal(view.unchanged.length,1);});
