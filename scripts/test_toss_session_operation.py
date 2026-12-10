@@ -115,6 +115,9 @@ class ExtendedCashOperationTests(unittest.TestCase):
                 entry=fx.op.ledger.orders(fx.op.owner)[0]
                 self.assertEqual(entry['request']['stockSessionProfile']['segments'],[phase])
                 self.assertEqual(entry['request']['currency'],'USD')
-                fx.op.reconcile(cancel=True);fx.op._finish()
+                fx.op.reconcile(cancel=True)
+                fx.op.reconcile()
+                fx.post_buy_settlement(entry['ack']['orderId'], posted_debit='0', terminal_status='CANCELED')
+                fx.op._finish()
 
 if __name__=='__main__':unittest.main()

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from live_trader.brokers import LiveBrokerRouter, BrokerNotReadyError
 from trading_runtime.order_coordination import OrderCoordinator
 from test_toss_adapter import FakeToss, intent, order
+from test_toss_cash_operation import FixtureAPI
 
 
 class BrokerFixture(FakeToss):
@@ -16,8 +17,14 @@ class BrokerFixture(FakeToss):
         super().__init__()
         self.writes = []
         self.wrong_ack = False
+        self.cash = FixtureAPI(time.time)
+        self.cash.client_id = 'fixture-key'
+        self.cash.account_number = self.accounts()[0]['accountNo']
+        self.calls.clear()
 
-    def place_order(self, body):
+    def place_order(self, body, *, before_send=None):
+        if before_send is not None:
+            before_send()
         self.writes.append(("PLACE", body))
         return {"orderId": "exact-order", "clientOrderId": "wrong" if self.wrong_ack else body["clientOrderId"]}
 
@@ -37,8 +44,8 @@ class TossRouterTests(unittest.TestCase):
         self.api = BrokerFixture()
         self.coordinator = OrderCoordinator(Path(self.temp.name) / "coordination.sqlite3")
         self.router = LiveBrokerRouter(coordination_owner_id="live-runtime:fixture",
-            order_coordinator=self.coordinator,
-            coordination_funds_reader=lambda _: {"currency":"KRW", "available":"100000", "required":"70700", "observedAt":time.time(), "unitScale":8})
+            order_coordinator=self.coordinator, cash_proof_reader=self.api.cash.read_cash_proof,
+            coordination_funds_reader=lambda _: self.fail('Ordinary buying power cannot authorize a cash order'))
         self.client = patch("live_trader.toss_adapter.client", lambda **_: self.api)
         self.client.start()
 

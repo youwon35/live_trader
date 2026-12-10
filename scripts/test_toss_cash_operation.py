@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,9 +13,13 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+from trading_runtime.cash_reservations import CashReservationEvidence, CashSettlementEvidence, cash_order_cost_units
 from trading_runtime.continuous_runtime import ClosedBar, RuntimeStrategySpec, StrategyBarDecision
-from trading_runtime.order_coordination import OrderCoordinator
+from trading_runtime.order_coordination import (
+    CoordinationError, OrderCoordinator, canonical_request_hash, credential_account_identity, currency_units,
+)
 from trading_runtime.toss_budget import TossBudgetPool
+from live_trader.settled_cash_dispatch import OFFICIAL_CASH_PROOF, toss_buy_wire
 from live_trader.toss_cash_operation import TossCashOperation, stock_metadata, PURPOSE
 from live_trader.toss_cash_ledger import TossCashLedger, terminal_fill
 from live_trader.toss_cash_sources import validate_spec
@@ -36,11 +41,17 @@ def bar(s,end):
 
 
 class FixtureAPI:
+    client_id = 'fixture'
+    account_seq = '1'
+    account_number = '1234567890'
+
     def __init__(self,clock):
         self.clock=clock; self.positions={'005930':Decimal(4),'AAPL':Decimal(2)}
         self.original=dict(self.positions); self.calls=[]; self.book={}; self.fail_ack=False; self.fee_null=False
         self.fx_rate='1500'; self.receipt_offset=0; self.last_observation=None
-    def accounts(self): return [{'accountSeq':1,'accountNo':'1234567890','accountType':'BROKERAGE'}]
+        self.buy_wires = {}
+
+    def accounts(self): return [{'accountSeq':int(self.account_seq),'accountNo':self.account_number,'accountType':'BROKERAGE'}]
     def stocks(self,symbols):
         return [{'symbol':s,'currency':'KRW' if s=='005930' else 'USD','market':'KOSPI' if s=='005930' else 'NASDAQ',
                  'status':'ACTIVE','securityType':'STOCK' if s=='005930' else 'FOREIGN_STOCK'} for s in symbols]
@@ -59,7 +70,36 @@ class FixtureAPI:
         self.clock.advance(.01); now=self.clock()
         self.last_observation={'receivedAt':now+self.receipt_offset}
         return {'currency':'KRW' if symbol=='005930' else 'USD','timestamp':iso(now),'asks':[{'price':'100','volume':'100'}],'bids':[{'price':'99','volume':'100'}]}
-    def place_order(self,wire):
+    def read_cash_proof(self, wire):
+        # The simulated broker has complete evidence for this exact order.
+        # Official Toss reads in the production path cannot supply these facts.
+        identity = credential_account_identity(broker='toss', api_key=self.client_id,
+            account_number=self.account_number, account_product='VERIFIED_ACCOUNT_NUMBER')
+        currency = 'KRW' if wire.symbol == '005930' else 'USD'
+        if wire.symbol not in self.positions or (wire.broker, wire.account_identity, wire.currency) != ('toss', identity, currency):
+            raise AssertionError('Fixture buy does not match its account, symbol and currency')
+        settled = '800000' if currency == 'KRW' else '800'
+        obligations = sum(
+            Decimal(row['quantity']) * Decimal(row['price'])
+            for row in self.book.values()
+            if row['side'] == 'BUY' and row['currency'] == currency and row['status'] in {'PENDING', 'PARTIAL_FILLED'}
+        )
+        fee_bound = wire.quantity * wire.limit_price * Decimal('0.01')
+        self.buy_wires[wire.client_order_id] = wire
+        return CashReservationEvidence(
+            broker=wire.broker, account_identity=identity, currency=currency, unit_scale=8,
+            request_hash=wire.request_hash, observed_at=self.clock(),
+            settled_cash_units=currency_units(settled, unit_scale=8),
+            outstanding_buy_units=currency_units(obligations, unit_scale=8),
+            order_cost_units=cash_order_cost_units(wire.quantity, wire.limit_price, fee_bound, unit_scale=8),
+            evidence_hash=canonical_request_hash({'fixtureAccount': identity, 'currency': currency,
+                'settled': settled, 'outstandingBuys': str(obligations)}),
+            authority_hash=canonical_request_hash({'fixtureAllowedBuy': wire.symbol, 'requestHash': wire.request_hash}),
+        )
+
+    def place_order(self,wire,*,before_send=None):
+        if before_send is not None:
+            before_send()
         self.calls.append(('POST',dict(wire)))
         if self.fail_ack: raise RuntimeError('FIXTURE_LOST_ACK')
         oid='o'+str(len(self.book)+1)
@@ -99,6 +139,9 @@ class OperationTests(unittest.TestCase):
         self.tmp=TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root=Path(self.tmp.name)
         self.clock=Clock(); self.api=FixtureAPI(self.clock); self.specs=[spec()]; self.hash='c'*64
         self.settings={'TOSS_CLIENT_ID':'fixture','TOSS_CLIENT_SECRET':'not-real','TOSS_ACCOUNT_SEQ':'1'}
+        runtime_settings = patch.dict(os.environ, self.settings)
+        runtime_settings.start()
+        self.addCleanup(runtime_settings.stop)
         self.writable=[]
         def factory(values,readonly):
             self.writable.append(not readonly); return self.api
@@ -108,7 +151,11 @@ class OperationTests(unittest.TestCase):
         def boundary(): yield {'active':False}
         self.op=TossCashOperation(self.root/'op',settings=lambda:dict(self.settings),client_factory=factory,resolver=resolve,
             feed_factory=lambda specs,api:Feed(specs,self.clock),pool=TossBudgetPool(self.root/'pool.sqlite3',clock=self.clock),
-            coordinator=OrderCoordinator(self.root/'owners.sqlite3',clock=self.clock),clock=self.clock,monotonic=self.clock,boundary=boundary)
+            coordinator=OrderCoordinator(self.root/'owners.sqlite3',clock=self.clock),clock=self.clock,
+            monotonic=self.clock,boundary=boundary,cash_proof_reader=self.api.read_cash_proof)
+        notifications = patch.object(self.op, '_notify_new_terminal_fill')
+        notifications.start()
+        self.addCleanup(notifications.stop)
         self.open=patch('live_trader.toss_cash_operation.regular_open',return_value=True); self.open.start(); self.addCleanup(self.open.stop)
     def prepare(self):
         return self.op.prepare({'targets':[{'fixture':'immutable'}],'tossBindingConfirmed':True,'budgetKrwByMarket':{'KR':300000,'US':300000},'durationHours':6})
@@ -119,6 +166,23 @@ class OperationTests(unittest.TestCase):
         return StrategyBarDecision(s.strategy_instance_id,s.strategy_id,side,'fixture',bar(s,int(self.clock()//60)*60),'e')
     def dispatch(self,side='BUY'):
         return self.op.dispatch_signal(self.specs[0],self.decision(side=side),self.clock())
+
+    def post_buy_settlement(self, order_id, *, posted_debit, terminal_status):
+        """Supply an independent fixture cash posting to the shared coordinator."""
+        order = self.api.book[order_id]
+        wire = self.api.buy_wires[order['clientOrderId']]
+        owner = self.op.owner
+        intent, = [row for row in self.op.coordinator.list_owned(owner_id=owner)['intents']
+                   if row['clientOrderId'] == wire.client_order_id]
+        debit = currency_units(posted_debit, unit_scale=8)
+        return self.op.coordinator.reconcile_settled_cash_order(intent_id=intent['intentId'], owner_id=owner,
+            evidence=CashSettlementEvidence(
+                broker=wire.broker, account_identity=wire.account_identity, currency=wire.currency, unit_scale=8,
+                request_hash=wire.request_hash, client_order_id=wire.client_order_id, broker_order_id=order_id,
+                terminal_status=terminal_status, filled=debit > 0, settled_debit_units=debit,
+                observed_at=self.clock(), evidence_hash=canonical_request_hash({'fixturePosting': order_id,
+                    'account': wire.account_identity, 'debit': posted_debit, 'status': terminal_status}),
+            ))
 
     def seed_owned_fill(self):
         # A recovered run can already have a terminal buy. Create that ledger
@@ -140,6 +204,69 @@ class OperationTests(unittest.TestCase):
         self.assertFalse(result['nativePromotion']); self.assertEqual(self.api.calls,[])
         self.assertFalse(any(self.writable)); self.assertFalse(self.op.ledger.path.exists())
         self.assertFalse(self.op.pool.path.exists()); self.assertFalse(self.op.coordinator.path.exists())
+
+    def assert_no_buy_reserved_or_sent(self):
+        self.assertFalse(any(self.writable))
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.op.ledger.orders(self.op.owner), [])
+        self.assertEqual(self.op.coordinator.list_owned(owner_id=self.op.owner)['intents'], [])
+
+    def test_default_official_buying_power_is_not_complete_cash_proof(self):
+        self.op._cash_proof_reader = OFFICIAL_CASH_PROOF
+        self.start()
+        self.assertTrue(self.dispatch())
+        self.assertEqual(self.op.view['activity'][0]['kind'], 'ORDER_BLOCKED')
+        self.assertEqual(self.op.view['activity'][0]['detail'], 'STOCK_CASH_SETTLED_BALANCE_UNVERIFIED')
+        self.assert_no_buy_reserved_or_sent()
+
+    def test_absent_buy_proof_blocks_before_order_reservation(self):
+        self.op._cash_proof_reader = None
+        self.start()
+        self.assertTrue(self.dispatch())
+        self.assertEqual(self.op.view['activity'][0]['detail'], 'STOCK_CASH_EVIDENCE_REQUIRED')
+        self.assert_no_buy_reserved_or_sent()
+
+    def test_buy_proof_for_different_symbol_cannot_be_reused(self):
+        def read_wrong_symbol(wire):
+            other_order = {'symbol': '000660', 'clientOrderId': wire.client_order_id,
+                'side': 'BUY', 'orderType': 'LIMIT', 'timeInForce': 'DAY',
+                'quantity': str(wire.quantity), 'price': str(wire.limit_price)}
+            other_wire = toss_buy_wire(other_order, currency=wire.currency, identity=wire.account_identity)
+            return replace(self.api.read_cash_proof(wire), request_hash=other_wire.request_hash,
+                authority_hash=canonical_request_hash({'fixtureAllowedBuy': other_wire.symbol,
+                    'requestHash': other_wire.request_hash}))
+
+        self.op._cash_proof_reader = read_wrong_symbol
+        self.start()
+        self.assertTrue(self.dispatch())
+        self.assertEqual(self.op.view['activity'][0]['detail'], 'CASH_RESERVATION_WIRE_MISMATCH')
+        self.assert_no_buy_reserved_or_sent()
+
+    def test_expired_buy_proof_blocks_before_order_reservation(self):
+        self.op._cash_proof_reader = lambda wire: replace(self.api.read_cash_proof(wire), observed_at=self.clock() - 31)
+        self.start()
+        with self.assertRaisesRegex(CoordinationError, 'OBSERVATION_NOT_FRESH'):
+            self.dispatch()
+        self.assert_no_buy_reserved_or_sent()
+
+    def test_buy_proof_expiring_at_final_wire_sends_no_order(self):
+        self.start()
+        place_order = self.api.place_order
+
+        def delayed_place_order(wire, *, before_send):
+            self.clock.advance(31)
+            return place_order(wire, before_send=before_send)
+
+        with (patch.object(self.api, 'place_order', side_effect=delayed_place_order),
+              self.assertRaisesRegex(CoordinationError, 'OBSERVATION_NOT_FRESH')):
+            self.dispatch()
+        self.assertEqual([], self.api.calls)
+        intent, = self.op.coordinator.list_owned(owner_id=self.op.owner)['intents']
+        self.assertEqual('UNKNOWN', intent['state'])
+        self.assertFalse(intent['reconciled'])
+        self.assertEqual(1, self.op.ledger.project(self.op.owner)['unresolvedOrders'])
+        self.assertFalse(self.dispatch())
+        self.assertEqual([], self.api.calls)
 
     def test_preferences_save_without_credentials_or_network(self):
         self.op.factory=lambda *_:self.fail('preferences must not contact broker')
@@ -190,6 +317,17 @@ class OperationTests(unittest.TestCase):
 
     def test_post_uses_same_settings_snapshot_after_account_verification(self):
         self.start(); captured=[]; original=self.op.factory
+        def factory(values, read_only):
+            captured.append((read_only, dict(values)))
+            return original(values, read_only)
+
+        self.op.factory = factory
+        self.assertTrue(self.dispatch())
+        self.assertEqual(captured, [(True, self.settings), (False, self.settings)])
+        self.assertEqual(len(self.api.calls), 1)
+
+    def test_account_change_after_verification_blocks_final_buy_wire(self):
+        self.start(); captured=[]; original=self.op.factory
         def factory(values,read_only):
             if read_only:
                 api=original(values,read_only)
@@ -199,9 +337,10 @@ class OperationTests(unittest.TestCase):
                 return Checked()
             captured.append(dict(values)); return original(values,read_only)
         self.op.factory=factory
-        self.dispatch()
-        self.assertEqual(captured[0]['TOSS_ACCOUNT_SEQ'],'1')
-        self.assertEqual(len(self.api.calls),1)
+        with self.assertRaisesRegex(CoordinationError, 'ACCOUNT_PERMISSION_CHANGED'):
+            self.dispatch()
+        self.assertEqual([values['TOSS_ACCOUNT_SEQ'] for values in captured], ['1'])
+        self.assertEqual(len(self.api.calls), 0)
 
     def test_concurrent_cancel_claim_sends_only_once(self):
         self.start(); self.dispatch()
@@ -276,7 +415,11 @@ class OperationTests(unittest.TestCase):
     def test_owned_roundtrip_exact_terminal_amount_fees_and_existing_holdings_preserved(self):
         self.start(); self.dispatch(); self.api.fill('o1'); self.op.reconcile()
         p=self.op.ledger.project(self.op.owner); self.assertEqual(p['cash']['KRW'],'299899.9'); self.assertEqual(p['positions']['target-1:s1'],'1')
-        self.dispatch('SELL'); self.api.fill('o2'); self.op.reconcile(); self.op._finish()
+        self.dispatch('SELL'); self.api.fill('o2'); self.op.reconcile()
+        with self.assertRaisesRegex(CoordinationError, 'UNRESOLVED_INTENTS_PREVENT_RELEASE'):
+            self.op._finish()
+        self.post_buy_settlement('o1', posted_debit='100.1', terminal_status='FILLED')
+        self.op._finish()
         self.assertEqual(self.api.positions,self.api.original)
         self.assertEqual(self.op.ledger.project(self.op.owner)['cash']['KRW'],'299998.8')
         self.assertEqual(self.op.ledger.unfinished(),[])

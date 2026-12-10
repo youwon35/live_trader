@@ -60,7 +60,11 @@ jobs:
           $env:TEMP = $temp.FullName
           $env:TMP = $temp.FullName
           $env:LOCALAPPDATA = $profile.FullName
-          $env:PYTHONPATH = (Resolve-Path '..\..\packages\trading_runtime').Path
+          $sharedRuntime = (Resolve-Path '..\..\packages\trading_runtime').Path
+          $env:PYTHONPATH = (Resolve-Path 'scripts').Path + [IO.Path]::PathSeparator + $sharedRuntime
+          .\.venv\Scripts\python.exe -m unittest test_toss_cash_operation test_toss_session_operation test_toss_router test_toss_exit_quantity test_toss_zero_exit_sizing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PYTHONPATH = $sharedRuntime
           .\.venv\Scripts\python.exe -m unittest discover -s tests
       - name: Build EXE
         run: .\build_exe.ps1
