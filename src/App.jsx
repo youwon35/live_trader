@@ -15,6 +15,7 @@ import { submitReconciliationReview } from "./reconciliationReviewApi.js";
 import RuntimeSharedCashExecution from "./RuntimeSharedCashExecution.jsx";
 import PortfolioManagementReads from "./PortfolioManagementReads.jsx";
 import CapitalGrantAdjustmentPanel from "./CapitalGrantAdjustmentPanel.jsx";
+import DataMaintenancePanel from "./DataMaintenancePanel.jsx";
 import CoordinationRetirementNote from "./CoordinationRetirementNote.jsx";
 import SharedOrderHaltControls from "./SharedOrderHaltControls.jsx";
 import StartupProgress, { useStartupProgress } from "./StartupProgress.jsx";
@@ -3130,6 +3131,7 @@ function WorkspaceContent({
           changeLayoutMode={changeLayoutMode}
           resetWorkspaceLayout={resetWorkspaceLayout}
         />
+        <DataMaintenancePanel />
       </section>,
     );
   }

@@ -80,6 +80,7 @@ _FUNCTIONAL_STATUS_PATHS = frozenset(
         "/api/short-live-tests/snapshot",
         "/api/runtime/batches/status",
         "/api/notification-center/state",
+        "/api/data-maintenance/status",
         "/api/short-live-tests/catalog",
         "/api/direct-strategies",
         "/api/paper-candidates",
@@ -569,6 +570,14 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             require_origin=False
         ):
             return
+        if parsed.path == "/api/data-maintenance/status":
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            operation = query.get("operationId", [])
+            if set(query) - {"operationId"} or len(operation) > 1:
+                self.send_json({"ok": False, "reason": "정확한 작업 ID를 요청하세요."}, status=400)
+                return
+            self._respond_live_data_maintenance("status", {"operationId": operation[0]} if operation else {})
+            return
         if parsed.path == "/api/shared-order-halt":
             self._shared_order_control(parsed)
             return
@@ -885,6 +894,14 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/preparation/preview":
             self.send_json(state.read_only_order_preparation(payload))
+            return
+        if parsed.path in {"/api/data-maintenance/preview", "/api/data-maintenance/execute"}:
+            action = parsed.path.rsplit("/", 1)[1]
+            expected = {"scope", "planId", "operationId", "confirmation"} if action == "execute" else {"scope"}
+            if self.path != parsed.path or set(payload) != expected:
+                self.send_json({"ok": False, "reason": "정확한 초기화 범위를 요청하세요."}, status=400)
+                return
+            self._respond_live_data_maintenance(action, payload)
             return
         if parsed.path == "/api/monitor-trial/run":
             self.send_json(state.run_local_monitor_trial(payload))
@@ -1413,6 +1430,16 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _respond_live_data_maintenance(self, action: str, payload: dict) -> None:
+        from trading_runtime.workspace_maintenance import WorkspaceMaintenanceError
+
+        try:
+            self.send_json({"ok": True, **state.live_data_maintenance(action, payload)})
+        except WorkspaceMaintenanceError as error:
+            self.send_json({"ok": False, "reason": str(error), "reasonCode": error.code}, status=409)
+        except (OSError, ValueError) as error:
+            self.send_json({"ok": False, "reason": str(error)}, status=400)
+
     def _authorize_functional_http(self, *, require_origin: bool) -> bool:
         try:
             authority = self._functional_http_authority()
@@ -1492,7 +1519,9 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
 
     def read_json(self) -> dict[str, object]:
         shared_control = urlparse(self.path).path in {"/api/shared-order-halt", "/api/shared-order-reconciliation"}
-        return read_mutation_object(self.headers, self.rfile, maximum_bytes=512 if shared_control else 4 * 1024 * 1024)
+        maintenance = urlparse(self.path).path.startswith("/api/data-maintenance/")
+        return read_mutation_object(self.headers, self.rfile,
+                                    maximum_bytes=512 if shared_control or maintenance else 4 * 1024 * 1024)
 
     def serve_static(self, path: str) -> None:
         if path in {"", "/"}:
@@ -1552,7 +1581,9 @@ def prepare_server_state() -> None:
     from .daemon import read_daemon_status  # pylint: disable=import-outside-toplevel
 
     _assert_application_instance_lease_held()
+    from .data_maintenance import workspace
 
+    workspace(state.APP_DATA_ROOT).reconcile_interrupted()
     state.disarm_real_orders_for_process_start(persist=True)
     read_daemon_status(persist=True)
     state.restore_runtime_from_checkpoint()

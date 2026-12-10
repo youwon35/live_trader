@@ -537,7 +537,9 @@ export default function PaperCandidateEvidencePanel({ strategyId = "", onRegiste
     setBusy(true);
     setTrialResult(null);
     try {
-      const result = await runLocalMonitorTrial(selected.request);
+      const generation = inbox.monitorReportGeneration;
+      const result = await runLocalMonitorTrial(Number.isSafeInteger(generation)
+        ? { ...selected.request, reportGeneration: generation } : selected.request);
       if (result?.ok !== true || result.schemaVersion !== "live-local-monitor-trial-v1" || result.mode !== "MONITOR"
         || result.authorizationGranted !== false || result.promotionEligible !== false || result.ordersSubmitted !== 0
         || result.currentDeploymentChanged !== false || result.accountCalls !== 0 || result.tradingEnabled !== false

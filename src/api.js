@@ -1051,6 +1051,19 @@ export function getPaperCandidateEvidence() {
   return request("/api/paper-candidates");
 }
 
+export function readDataMaintenance(operationId) {
+  const query = operationId ? `?operationId=${encodeURIComponent(operationId)}` : "";
+  return request(`/api/data-maintenance/status${query}`);
+}
+
+export function planDataMaintenance(scope) {
+  return request("/api/data-maintenance/preview", { method: "POST", body: { scope } });
+}
+
+export function runDataMaintenance(body) {
+  return request("/api/data-maintenance/execute", { method: "POST", body, timeoutMs: 60000 });
+}
+
 export function runLocalMonitorTrial(requestBody) {
   return request("/api/monitor-trial/run", { method: "POST", body: requestBody, timeoutMs: 60_000 });
 }

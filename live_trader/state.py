@@ -29859,8 +29859,9 @@ def register_direct_strategy(payload):
 
 def paper_candidate_evidence_inbox() -> dict[str, Any]:
     """Read published Evidence without runtime or account observation hooks."""
+    from .data_maintenance import workspace
     from .paper_candidate_inbox import list_paper_candidates
-    return list_paper_candidates()
+    return {**list_paper_candidates(), "monitorReportGeneration": workspace(APP_DATA_ROOT).read()["generation"]}
 
 
 def import_paper_candidate_metadata(payload: dict[str, Any]) -> dict[str, Any]:
@@ -29913,11 +29914,64 @@ def review_paper_candidate_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def live_data_maintenance(action: str, payload: dict) -> dict:
+    from . import data_maintenance
+    from .env_loader import default_env_path
+    from .paper_candidate_inbox import configured_artifact_roots
+    from .process_safety import live_trader_instance_lease_status
+    from trading_runtime.workspace_maintenance import WorkspaceMaintenanceError
+
+    maintenance = data_maintenance.workspace(APP_DATA_ROOT)
+    if action == "status":
+        return maintenance.read(payload.get("operationId"))
+    scope = payload.get("scope")
+    if not isinstance(scope, str) or scope not in data_maintenance.SCOPES:
+        raise WorkspaceMaintenanceError("INVALID_SCOPE", "정리할 Live Trader 자료 범위를 선택하세요.")
+
+    def current_inventory():
+        preserved = [
+            {"category": name, "path": str(path.absolute())}
+            for name, path in (
+                ("브로커·연결 설정", default_env_path()),
+                ("운용 원장·미확정 주문", PROGRAM_LEDGER_PATH),
+                ("감사 기록", AUDIT_DB_PATH),
+                ("운용 증빙·주문 대조", OPERATIONAL_GOVERNANCE_PATH),
+                ("종결 증빙·중복 방지", APP_DATA_ROOT / "logs" / "verified_terminal_order_cache.sqlite3"),
+                ("운용 복구 기록", RUNTIME_RECOVERY_ROOT),
+            )
+        ]
+        return data_maintenance.inventory(
+            scope, data_root=APP_DATA_ROOT, preserved=preserved,
+            artifact_roots=configured_artifact_roots() if scope == data_maintenance.SCOPE_ARTIFACTS else (),
+            owner=live_trader_instance_lease_status().get("acquired") is True,
+            recovering=maintenance.read()["phase"] in {"partial", "running"},
+        )
+
+    if action == "preview":
+        return maintenance.preview(scope, current_inventory())
+    if scope != data_maintenance.SCOPE_REPORTS:
+        raise WorkspaceMaintenanceError("SCOPE_NOT_READY", "이 범위는 저장 위치와 관련 운용만 확인할 수 있습니다.")
+    if payload.get("confirmation") != "영구 삭제":
+        raise WorkspaceMaintenanceError("CONFIRMATION_REQUIRED", "선택한 시험 결과의 영구 삭제를 확인하세요.")
+    return maintenance.execute(
+        scope, payload.get("planId"), payload.get("operationId"), current_inventory,
+        lambda selected: data_maintenance.erase_reports(APP_DATA_ROOT, selected),
+    )
+
+
 def run_local_monitor_trial(payload: dict[str, Any]) -> dict[str, Any]:
     """Run an isolated local observer; no current runtime/deployment mutation."""
+    from . import data_maintenance
     from .monitor_trial import run_monitor_trial
+    from trading_runtime.workspace_maintenance import WorkspaceMaintenanceError
+
     try:
-        return run_monitor_trial(payload, report_root=APP_DATA_ROOT / "logs" / "monitor-trials")
+        request = dict(payload)
+        generation = request.pop("reportGeneration", None)
+        with data_maintenance.workspace(APP_DATA_ROOT).writer(generation):
+            return run_monitor_trial(request, report_root=data_maintenance.report_directory(APP_DATA_ROOT))
+    except WorkspaceMaintenanceError as exc:
+        return {"ok": False, "authorizationGranted": False, "reason": str(exc), "reasonCode": exc.code}
     except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
         return {"ok": False, "authorizationGranted": False, "reason": str(exc)}
 
