@@ -68,7 +68,7 @@ export function createMarketGapCoordinator({ begin, status, cancelRemote, onView
       if (!current(flow)) throw cancelledError();
       publish(flow, 'COMPLETE'); return result;
     } catch (error) {
-      if (current(flow)) publish(flow, error?.code === 'MARKET_GAP_CANCELLED' ? 'CANCELLED' : 'FAILED');
+      if (current(flow)) publish(flow, error?.code === 'MARKET_GAP_CANCELLED' ? 'CANCELLED' : error?.code === 'MARKET_GAP_EXPIRED' ? 'EXPIRED' : 'FAILED');
       throw error;
     } finally {
       if (active.get(scopeKey) === flow) active.delete(scopeKey);

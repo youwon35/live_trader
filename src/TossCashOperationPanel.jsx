@@ -374,8 +374,8 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
         <label className="toss-cash-check"><input type="checkbox" checked={consent} disabled={!ready || busy} onChange={e => setConsent(e.target.checked)} /><span>실제 자금으로 주문하며 손실이 발생할 수 있음을 확인했습니다.</span></label>
         <button className="primary" disabled={!ready || !consent || busy} onClick={() => act("start", { preparationId: preparation.preparationId, sourceHash: preparation.sourceHash, liveConsent: true })}>토스 실거래 시작</button>
       </div>}
-      {!active && unresolved.length > 0 && <details className="ts-disclosure toss-cash-options"><summary className="toss-cash-warning">이전 운용 정리 필요 · {unresolved.length}건</summary>
-        <p>소유 주문을 대조한 뒤 해당 운용의 보유분을 확인하고 매도할 수 있습니다.</p>
+      {!active && unresolved.length > 0 && <section className="toss-cash-options" aria-label="이전 운용 확인 필요">
+        <h3 className="toss-cash-warning">이전 운용 정리 필요 · {unresolved.length}건</h3>
         {unresolved.map(owner => {
           const row = ownerDetails.get(owner);
           const revision = row?.holdingsRevision;
@@ -383,22 +383,27 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
           const consented = canClose && Object.hasOwn(closeConsent, owner) && closeConsent[owner] === revision;
           const runLabel = `운용 ${owner.slice(-8)}`;
           return <article key={owner} className="toss-cash-recovery" aria-label={runLabel}>
-            <header><strong title={owner}>{runLabel}</strong><span>{row?.accountLabel || "계좌 미확인"}</span>
-              <span>{tossTime(row?.startedAt) || "시작 시각 기록 없음"}</span></header>
+            <header><strong>{runLabel}</strong><span>{row?.accountLabel || "계좌 미확인"}</span>
+              <span>{tossTime(row?.startedAt) || "시작 시각 기록 없음"}</span>
+              <span>미확정 주문 {Number.isSafeInteger(row?.unresolvedOrders) ? `${row.unresolvedOrders}건` : "미확인"}</span></header>
             {row?.positions?.length > 0 && <ul aria-label="운용 보유 주식">{row.positions.map(position =>
               <li key={position.strategyInstanceId}>{position.symbol} · {displayQuantity(position.quantity) ?? "수량 미확인"}주</li>
             )}</ul>}
-            {!canClose && <p className="muted">{row?.unresolvedOrders > 0 ? "미확정 소유 주문을 먼저 대조하세요." : "매도할 보유 수량을 확인해 주세요."}</p>}
-            <label className="toss-cash-check"><input type="checkbox" disabled={busy || !canClose} checked={consented}
-              onChange={event => setCloseConsent(current => ({ ...current, [owner]: event.target.checked ? revision : null }))} />
-              <span>{runLabel}에 표시된 보유 주식의 지정가 매도에 동의합니다.</span></label>
-            <div className="toss-cash-actions">
-              <button disabled={busy} onClick={() => act("recover", { ownerId: owner, cancelOwnedOrders: true })}>소유 주문 대조·미체결 취소</button>
+            {!canClose && <p className="muted">{row?.unresolvedOrders > 0 ? "미확정 소유 주문을 먼저 대조하세요." : "이 운용의 매도 가능 수량을 확인해 주세요."}</p>}
+            <button disabled={busy} onClick={() => act("recover", { ownerId: owner, cancelOwnedOrders: true })}>소유 주문 대조·미체결 취소</button>
+            <details className="ts-disclosure" onToggle={(event) => {
+              if (event.target === event.currentTarget && !event.currentTarget.open) setCloseConsent(current => ({ ...current, [owner]: null }));
+            }}><summary>보유분 정리 검토</summary>
+              <p>이번 운용의 화면에 표시된 보유분만 지정가로 매도합니다.</p>
+              <label className="toss-cash-check"><input type="checkbox" disabled={busy || !canClose} checked={consented}
+                onChange={event => setCloseConsent(current => ({ ...current, [owner]: event.target.checked ? revision : null }))} />
+                <span>{runLabel}에 표시된 보유 주식의 지정가 매도에 동의합니다.</span></label>
               <button disabled={busy || !consented} onClick={() => act("close_owned", { ownerId: owner, holdingsRevision: revision, liveConsent: true })}>이 운용의 보유분 매도·정리</button>
-            </div>
+              <small>운용 식별자 <code>{owner}</code></small>
+            </details>
           </article>;
         })}
-      </details>}
+      </section>}
     </>}
     {notice && <p className="toss-cash-good" role="status">{notice}</p>}
     {error && <p className="toss-cash-error" role="alert">{message(error)}</p>}

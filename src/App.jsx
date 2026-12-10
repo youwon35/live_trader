@@ -1677,6 +1677,7 @@ function App() {
   const [safetyConfirmation, setSafetyConfirmation] = useState(null);
   const [kisPreparationViews, setKisPreparationViews] = useState({});
   const [marketGapViews, setMarketGapViews] = useState({});
+  const inspectionDeploymentRef = useRef("");
   const [runtimeActions, setRuntimeActions] = useState([]);
   const [runtimeActionFailures, setRuntimeActionFailures] = useState([]);
   const [kisInitializationMethod, setKisInitializationMethod] = useState("REVIEWED_REST");
@@ -1725,7 +1726,13 @@ function App() {
       current[value.scopeKey]?.flowId > value.flowId ? current : { ...current, [value.scopeKey]: value }));
     return () => { unregister(); void cancelAllMarketGapPreparations(); };
   }, []);
-  useEffect(() => { void cancelAllMarketGapPreparations(); }, [selectedDeploymentId]);
+  useEffect(() => {
+    if (inspectionDeploymentRef.current && inspectionDeploymentRef.current === selectedDeploymentId) {
+      inspectionDeploymentRef.current = "";
+      return;
+    }
+    void cancelAllMarketGapPreparations();
+  }, [selectedDeploymentId]);
 
   useEffect(() => {
     const unregister = registerKisPreparationPresenter((value) => {
@@ -2605,6 +2612,11 @@ function App() {
           selectedStrategy={selectedStrategy}
           batchOptions={deploymentOptions.map(option => ({...option, context: strategyDeploymentContext(option.strategy), profileId: deploymentRuntimeProfile(strategyDeploymentContext(option.strategy)), running: runningDeploymentIds(snapshot.continuous_runtime).includes(option.id)}))}
           onDeploymentSelect={selectDeploymentContext}
+          onInspectDeployment={(id) => {
+            if (id !== selectedDeploymentId) inspectionDeploymentRef.current = id;
+            selectDeploymentContext(id);
+            navigateWorkspace("automation");
+          }}
           onDirectStrategyConnected={selectConnectedStrategy}
           searchQuery={searchQuery}
           pageContext={(
@@ -2642,7 +2654,9 @@ function App() {
                 </section>
               )}
 
-              {!showingProgramDiagnostics && selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews} onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
+              {!showingProgramDiagnostics && selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews}
+                compact={!["automation", "automation-batch"].includes(selectedNav)} onOpen={() => navigateWorkspace("progress")}
+                onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
               {selectedNav === "automation" && deploymentContext?.brokerId === "kis" && <section className="panel" aria-label="국내 시세 준비 방법">
                 <label>시세 준비 방법 <select value={kisInitializationMethod} onChange={(event) => { void cancelAllKisStartPreparations(); setKisInitializationMethod(event.target.value); }}>
                   <option value="REVIEWED_REST">기존 분봉 자료로 준비</option><option value="PUBLIC_H0STCNT0">장중 체결 자료를 직접 모으기</option>
@@ -2724,7 +2738,7 @@ function LiveEnvironmentBar({ context, deploymentOptions, onSelect, snapshot }) 
         <span className="live-environment-badge">실계좌</span>
         <label>
           <span>조회 중인 배포</span>
-          <select value={context.id} onChange={(event) => onSelect(event.target.value)}>
+          <select id="live-deployment-selector" value={context.id} onChange={(event) => onSelect(event.target.value)}>
             {(deploymentOptions || []).map((option) => (
               <option key={option.id} value={option.id}>{option.label}</option>
             ))}
@@ -2852,6 +2866,7 @@ function WorkspaceContent({
   selectedStrategy,
   batchOptions,
   onDeploymentSelect,
+  onInspectDeployment,
   onDirectStrategyConnected,
   searchQuery,
   kisPreparationViews,
@@ -2913,7 +2928,8 @@ function WorkspaceContent({
         </React.Suspense>
       </div>}
       {!monitoringPage && content}
-      <div hidden={selectedNav !== "automation-batch"}><RuntimeBatchLauncher options={batchOptions} onStartMember={onRuntimeStart} onOpenMonitor={() => onNavigate("monitor")} /></div>
+      <div hidden={selectedNav !== "automation-batch"}><RuntimeBatchLauncher options={batchOptions} onStartMember={onRuntimeStart} onOpenMonitor={() => onNavigate("monitor")}
+        onOpenMember={onInspectDeployment} /></div>
       {selectedNav === "automation-toss" && <TossCashOperationPanel />}
     </PageView>
   );
@@ -2937,6 +2953,7 @@ function WorkspaceContent({
           executionAvailability={ordinaryExecutionView(snapshot)}
           onValidationEvaluate={onValidationEvaluate}
           onRuntimeStart={onRuntimeStart}
+          onChooseDeployment={() => document.getElementById("live-deployment-selector")?.focus()}
           kisPreparationViews={kisPreparationViews}
           onRuntimeStop={onRuntimeStop}
           runtimeActions={runtimeActions}
@@ -3091,6 +3108,7 @@ function WorkspaceContent({
           items={snapshot.checklist}
           apiConnected={snapshot.api_connected === true}
           onChange={onChecklistChange}
+          onOpenAccounts={() => onNavigate("accounts")}
         />
         <CompactDisclosure
           className="live-grid-full"
@@ -3470,8 +3488,51 @@ function ExecutionQualitySummary({ quality }) {
   );
 }
 
+function maskOperatingAccount(value) {
+  const account = String(value || "").trim();
+  return account && account !== "미확인" ? `••••${account.slice(-4)}` : "계좌 미확인";
+}
+
+function orderDisplay(order, strategies) {
+  const strategy = strategies.find((item) => (order.deployment_id && order.deployment_id === strategyDeploymentIdentity(item))
+    || (order.strategy_id && order.strategy_id === item.strategy_id));
+  const direction = { BUY: "매수", SELL: "매도" }[String(order.side || "").toUpperCase()];
+  return {
+    strategy: order.strategy_name || strategy?.name || "전략 미확인",
+    account: [order.broker_id, maskOperatingAccount(order.account_id || order.accountId)].filter(Boolean).join(" · "),
+    instrument: `${order.symbol || "종목 미확인"} · ${direction || "매매 방향 미확인"}`,
+    requested: order.quantity ?? order.qty ?? "미확인",
+    filled: order.executed_quantity ?? order.executed_volume ?? "미확인",
+  };
+}
+
+function OrderIdentifiers({ order, deploymentId }) {
+  const [copyFeedback, setCopyFeedback] = useState("");
+  const identifiers = [
+    ["주문 번호", order.order_id], ["앱 주문 번호", order.client_order_id],
+    ["거래소 주문 번호", order.broker_order_id || order.broker_order_key],
+    ["중복 요청 방지 키", order.idempotency_key], ["운용 배포", deploymentId],
+  ];
+  async function copy(label, value) {
+    try {
+      await navigator.clipboard.writeText(String(value));
+      setCopyFeedback(`${label}을 복사했습니다.`);
+    } catch {
+      setCopyFeedback("복사하지 못했습니다. 화면에서 번호를 선택해 복사하세요.");
+    }
+  }
+  return <details className="order-detail-section">
+    <summary>주문 식별·추적 정보</summary>
+    <dl>{identifiers.map(([label, value]) => <div key={label}>
+      <dt>{label}</dt><dd><code>{value || "미확인"}</code>{value && <button type="button" className="mini-button" onClick={() => void copy(label, value)}>{label} 복사</button>}</dd>
+    </div>)}</dl>
+    {copyFeedback && <p role="status">{copyFeedback}</p>}
+  </details>;
+}
+
 function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, onCancelOrder }) {
   const orders = snapshot.orders ?? [];
+  const strategies = snapshot.strategies ?? [];
   const events = snapshot.execution_events?.recent ?? snapshot.program_ledger?.execution_events ?? [];
   const [query, setQuery] = useState("");
   const [stateFilter, setStateFilter] = useState("all");
@@ -3526,10 +3587,10 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
     <thead>
       <tr>
         <th scope="col">시각</th>
-        <th scope="col">거래소</th>
-        <th scope="col">주문 / 앱 주문 번호</th>
-        <th scope="col">운용 배포</th>
-        <th scope="col">종목</th>
+        <th scope="col">전략 · 계좌</th>
+        <th scope="col">종목 · 방향</th>
+        <th scope="col">요청 수량</th>
+        <th scope="col">체결 수량</th>
         <th scope="col">상태</th>
       </tr>
     </thead>
@@ -3549,7 +3610,7 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
           }}
           detailAriaLabel="선택한 주문 상세"
           detailHeader={selected ? (
-            <span>{selected.order_id || selected.client_order_id || "주문"} · {selected.symbol || "-"}</span>
+            <span>{orderDisplay(selected, strategies).instrument}</span>
           ) : undefined}
           emptyList={(
             <table aria-label="주문 상태 원장 목록" className="order-ledger-table" role="grid">
@@ -3569,20 +3630,31 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
           renderDetail={({ order, key }) => {
             const timelineProjection = projectOrderTimeline(order, events);
             const orderEvents = timelineProjection.fillEvents;
+            const display = orderDisplay(order, strategies);
+            const status = String(order.state || "").toLowerCase();
+            const retryReason = !order.order_id ? "주문 번호를 확인한 뒤 재시도할 수 있습니다."
+              : !timelineProjection.directRetryAllowed ? "현재 주문 상태에서는 재시도할 수 없습니다. 주문 타임라인에서 접수 결과를 확인하세요." : "";
+            const cancelReason = !order.order_id ? "주문 번호를 확인한 뒤 취소를 요청할 수 있습니다."
+              : order.cancel_request_id ? "취소 요청 결과를 대조하고 있습니다."
+                : status === "filled" ? "전량 체결되어 취소할 잔량이 없습니다."
+                  : status === "canceled" ? "이미 취소된 주문입니다." : "";
             return (
               <>
-                <section className="order-detail-summary" aria-label="주문 식별 정보">
+                <section className="order-detail-summary" aria-label="주문 내용">
                   <dl>
-                    <div><dt>거래소</dt><dd>{order.broker_id || "-"}</dd></div>
-                    <div><dt>주문 번호</dt><dd>{order.order_id || "-"}</dd></div>
-                    <div><dt>앱 주문 번호</dt><dd>{order.client_order_id || order.idempotency_key || "-"}</dd></div>
-                    <div><dt>운용 배포</dt><dd>{order.deployment_id || context.id || "-"}</dd></div>
-                    <div><dt>주문</dt><dd>{order.symbol || "-"} · {order.side || "-"} · {order.quantity ?? order.qty ?? "-"}</dd></div>
-                    <div><dt>체결</dt><dd>{order.executed_quantity ?? order.executed_volume ?? "-"}</dd></div>
+                    <div><dt>전략 · 계좌</dt><dd>{display.strategy} · {display.account}</dd></div>
+                    <div><dt>요청 수량</dt><dd>{display.requested}</dd></div>
+                    <div><dt>체결 수량</dt><dd>{display.filled}</dd></div>
                     <div><dt>상태</dt><dd><StatusPill tone={orderStateTone(order.state)}>{orderStateLabel(order.state)}</StatusPill></dd></div>
                     <div><dt>위험</dt><dd>{order.risk_report?.can_submit === true ? "승인" : order.risk_report?.can_submit === false ? "차단" : "미확인"}</dd></div>
                   </dl>
                 </section>
+                <div className="operator-actions" aria-label="선택 주문 조치">
+                  <div><button className="secondary-button" type="button" disabled={Boolean(retryReason)} onClick={() => onRetryOrder(order.order_id)}>상태 대조 후 재시도</button>
+                    {retryReason && <p className="ts-text-region">{retryReason}</p>}</div>
+                  <div><button className="secondary-button" type="button" disabled={Boolean(cancelReason)} onClick={() => onCancelOrder(order.order_id)}>{order.cancel_request_id ? "취소 대조 중" : "취소 요청"}</button>
+                    {cancelReason && cancelReason !== retryReason && <p className="ts-text-region">{cancelReason}</p>}</div>
+                </div>
                 <OrderInvestigation key={key} snapshot={snapshot} order={order} />
                 <section className="order-detail-section order-timeline-section">
                   <header><h4>주문 타임라인</h4><span>{timelineProjection.timeline.length}건</span></header>
@@ -3595,11 +3667,8 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
                       </table>
                     </div>
                   ) : <p className="muted">체결 스트림 또는 REST 대조 결과를 기다리는 중입니다.</p>}
-                  <div className="operator-actions">
-                    <button className="secondary-button" type="button" disabled={!order.order_id || !timelineProjection.directRetryAllowed} onClick={() => onRetryOrder(order.order_id)}>상태 대조 후 재시도</button>
-                    <button className="secondary-button" type="button" disabled={!order.order_id || Boolean(order.cancel_request_id) || ["filled", "canceled"].includes(String(order.state || "").toLowerCase())} onClick={() => onCancelOrder(order.order_id)}>{order.cancel_request_id ? "취소 대조 중" : "취소 요청"}</button>
-                  </div>
                 </section>
+                <OrderIdentifiers key={key} order={order} deploymentId={order.deployment_id} />
                 <section className="order-detail-section fill-ledger-panel">
                   <header><h4>체결 원장</h4><span>{orderEvents.length}건</span></header>
                   {orderEvents.length
@@ -3613,16 +3682,19 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
             <table aria-label="주문 상태 원장 목록" className="order-ledger-table" role="grid">
               {orderTableHeading}
               <tbody>
-                {items.map((row, index) => (
+                {items.map((row, index) => {
+                  const display = orderDisplay(row.order, strategies);
+                  return (
                   <tr {...getItemProps(row, index, { className: selectedKey === row.key ? "is-selected" : "" })} key={row.key}>
                     <td>{formatAuditTime(row.order)}</td>
-                    <td>{row.order.broker_id || "-"}</td>
-                    <td><strong>{row.order.order_id || "-"}</strong><small>{row.order.client_order_id || row.order.idempotency_key || "-"}</small></td>
-                    <td>{row.order.deployment_id || context.id || "-"}</td>
-                    <td>{row.order.symbol || "-"}</td>
+                    <td><strong>{display.strategy}</strong><small>{display.account}</small></td>
+                    <td>{display.instrument}</td>
+                    <td>{display.requested}</td>
+                    <td>{display.filled}</td>
                     <td><StatusPill tone={orderStateTone(row.order.state)}>{orderStateLabel(row.order.state)}</StatusPill></td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -5733,6 +5805,7 @@ function AutomationLauncherPanel({
   executionAvailability,
   onValidationEvaluate,
   onRuntimeStart,
+  onChooseDeployment,
   kisPreparationViews = {},
   onRuntimeStop,
   runtimeActions = [],
@@ -5741,7 +5814,7 @@ function AutomationLauncherPanel({
   soakReport,
 }) {
   const rows = profiles?.length ? profiles : fallbackSnapshot.automation_profiles;
-  const [assetTab, setAssetTab] = useState(rows[0]?.id ?? "stock");
+  const [assetTab, setAssetTab] = useState(() => deploymentRuntimeProfile(deploymentContext) || rows[0]?.id || "stock");
   const [validation, setValidation] = useState(null);
   const [validationLoading, setValidationLoading] = useState(false);
   const [selectedValidationId, setSelectedValidationId] = useState("");
@@ -5835,8 +5908,14 @@ function AutomationLauncherPanel({
     );
   }
 
-  const routeStrategies = strategies.filter((strategy) => (activeProfile.id === "stock" ? !isCryptoStrategy(strategy) : isCryptoStrategy(strategy)));
-  const routeSchedules = routeStrategies
+  const routeStrategies = (strategies || []).filter((strategy) => (activeProfile.id === "stock" ? !isCryptoStrategy(strategy) : isCryptoStrategy(strategy)));
+  const selectedMembers = (strategies || []).filter((strategy) => {
+    const context = strategyDeploymentContext(strategy);
+    return deploymentContext.id && (context.id === deploymentContext.id
+      || (deploymentContext.portfolioId && context.portfolioId === deploymentContext.portfolioId
+        && context.brokerId === deploymentContext.brokerId && context.accountId === deploymentContext.accountId));
+  });
+  const selectedSchedules = selectedMembers
     .map((strategy) => liveStrategyBarSchedule(strategy, activeProfile.provider))
     .filter(Boolean);
   const runnerText = runnerState?.last_profile === activeProfile.id ? runnerState.last_action : activeProfile.last_action;
@@ -5876,12 +5955,23 @@ function AutomationLauncherPanel({
   const preparingKis = activeProfile.id === "stock" && deploymentContext?.brokerId !== "toss" && preparation
     && !["COMPLETE", "CANCELLED", "FAILED", "EXPIRED"].includes(preparation.status);
   const runtimeBindingDetail = !deploymentContext?.id
-    ? "상단에서 실행할 Deployment를 먼저 선택하세요."
+    ? "실행할 전략을 선택하세요."
     : !expectedRuntimeProfile
-      ? `선택한 Deployment의 broker(${deploymentContext.brokerId || "미확인"})를 runtime profile에 매핑할 수 없습니다.`
+      ? "선택 전략의 거래소나 계좌 연결을 확인할 수 없습니다."
       : expectedRuntimeProfile !== activeProfile.id
-        ? `선택한 Deployment는 ${expectedRuntimeProfile === "stock" ? "주식/ETF" : "코인"} profile입니다. 같은 자산군 탭에서만 Run할 수 있습니다.`
-        : `${deploymentContext.name} · ${deploymentContext.symbol} · ${deploymentContext.id}`;
+        ? `선택 전략은 ${expectedRuntimeProfile === "stock" ? "주식 계좌" : "코인 계좌"}용입니다.`
+        : "";
+  const startConditions = [
+    runtimeBindingDetail && { text: runtimeBindingDetail, action: expectedRuntimeProfile && expectedRuntimeProfile !== activeProfile.id
+      ? () => setAssetTab(expectedRuntimeProfile) : onChooseDeployment,
+      label: expectedRuntimeProfile && expectedRuntimeProfile !== activeProfile.id ? "전략의 자산군으로 이동" : "운용 전략 선택" },
+    cleanupStartBlocked && { text: "이전 운용의 미체결 주문 정리 확인이 필요합니다.", action: () => document.getElementById("kis-runtime-cleanup")?.focus(), label: "정리 상태 보기" },
+    preparingKis && { text: KIS_PREPARATION_LABELS[preparation.status] || "선택 계좌의 시세 준비를 확인하는 중입니다." },
+    modeUnavailable && { text: executionAvailability?.detail || "현재 실행 방식의 지원 여부를 확인할 수 없습니다." },
+    starting && { text: "요청한 운용의 시작을 확인하는 중입니다." },
+    stopping && { text: "요청한 운용의 중지를 확인하는 중입니다." },
+    runtimeRunning && !stopping && { text: "선택한 운용이 실행 중입니다." },
+  ].filter(Boolean);
 
   return (
     <section className={`panel automation-panel ${className}`.trim()}>
@@ -5916,7 +6006,7 @@ function AutomationLauncherPanel({
         <RuntimeSharedCashExecution execution={profileRuntime.sharedCashExecution} onOpenReconciliation={onOpenReconciliation} />
       )}
       {cleanupView.blocked && (
-        <div {...semanticSurfaceProps("warning", "continuous-runtime-status")} role="status" aria-label="KIS 미체결 정리">
+        <div {...semanticSurfaceProps("warning", "continuous-runtime-status")} id="kis-runtime-cleanup" tabIndex={-1} role="status" aria-label="KIS 미체결 정리">
           <StatusPill tone="warning">주문 확인 필요</StatusPill>
           <span>{cleanupView.detail}</span>
           {cleanupView.scopes.map((scope) => (
@@ -5970,11 +6060,12 @@ function AutomationLauncherPanel({
           </StatusPill>
         </div>
         <p>{activeProfile.detail}</p>
-        <div className="runtime-deployment-binding" role="status">
+        <details className="runtime-deployment-binding">
+          <summary>지원되는 실행 방식</summary>
           <StatusPill tone="warning">{!executionAvailability?.known ? "실행 범위 미확인" : executionAvailability.liveDispatchAvailable ? "주문별 승인 필요" : "관찰만 가능 · 실주문 차단"}</StatusPill>
           <span>{executionAvailability?.detail}</span>
           <small>{executionAvailability?.nextAction}</small>
-        </div>
+        </details>
         <div className="automation-scope">
           {activeProfile.asset_scope.map((item) => (
             <span key={item}>{item}</span>
@@ -6033,11 +6124,16 @@ function AutomationLauncherPanel({
           })}
         </div>
         <div {...semanticSurfaceProps(runtimeBindingBlocked ? "danger" : "info", "runtime-deployment-binding")}>
-          <StatusPill tone={runtimeBindingBlocked ? "danger" : "info"}>
-            {runtimeBindingBlocked ? "RUN BLOCK" : "DEPLOYMENT BOUND"}
-          </StatusPill>
-          <span>{runtimeBindingDetail}</span>
-
+          {deploymentContext?.id && <div>
+            <strong>{deploymentContext.name}</strong>
+            <p>{deploymentContext.symbol} {deploymentContext.timeframe} · {deploymentContext.brokerId} · {maskOperatingAccount(deploymentContext.accountId)} · {liveRuntimeModeLabel(requestedMode)}</p>
+          </div>}
+          {!runtimeBindingBlocked && <StatusPill tone="info">선택 대상 연결됨</StatusPill>}
+          {startConditions.length > 0 && <ul aria-label="현재 시작 조건">{startConditions.map(({ text, action, label }) => (
+            <li key={text}>{text}{action && <button type="button" className="mini-button" onClick={action}>{label}</button>}</li>
+          ))}</ul>}
+          {kisManualStartPath && !startConditions.length && <p>시작 조건을 모두 점검한 뒤 Windows 확인창에서 실행을 승인합니다.</p>}
+          {deploymentContext?.id && <details><summary>운용 식별 정보</summary><code>{deploymentContext.id}</code></details>}
         </div>
         <div className="automation-actions">
           <span>{runtimeRunning ? `${liveRuntimeModeLabel(profileRuntime.mode)} · 확정 봉 ${profileRuntime.engine?.barCount ?? 0} · 판단 ${profileRuntime.engine?.decisionCount ?? 0} · ${profileRuntime.engine?.lastCycleAt || "새 봉 대기"}` : runnerText}</span>
@@ -6046,8 +6142,6 @@ function AutomationLauncherPanel({
             type="button"
             disabled={profileRuntime?.running || runtimeBindingBlocked || modeUnavailable || cleanupStartBlocked || preparingKis || starting || stopping}
             aria-busy={Boolean(preparingKis || starting)}
-            title={cleanupStartBlocked ? cleanupView.detail : modeUnavailable ? executionAvailability?.detail
-              : kisManualStartPath ? "시작 조건을 모두 점검한 뒤 Windows 확인창에서 실행을 승인합니다." : undefined}
             onClick={() => onRuntimeStart(activeProfile.id, requestedMode)}
           >
             <Play size={16} />
@@ -6064,6 +6158,12 @@ function AutomationLauncherPanel({
             <span>{stopping ? "중지 확인 중" : "실행 중지"}</span>
           </button>
         </div>
+        {selectedMembers.length > 0 && <section aria-label="이번 운용 구성">
+          <h3>이번 운용 구성 · 전략 {selectedMembers.length}개</h3>
+          <ul>{selectedMembers.map((strategy) => <li key={strategy.strategy_id || strategyDeploymentIdentity(strategy)}>{strategy.name || "전략 미확인"} · {strategy.symbol} {strategy.timeframe}</li>)}</ul>
+          <LiveClosedBarCountdown schedules={selectedSchedules} />
+        </section>}
+        <details><summary>전체 {activeProfile.id === "stock" ? "주식" : "코인"} 연결 전략 {routeStrategies.length}개</summary>
         <div className="automation-metrics">
           <div>
             <span>연결 브로커</span>
@@ -6079,12 +6179,12 @@ function AutomationLauncherPanel({
           </div>
         </div>
         <div className="automation-strategies">
-          {routeStrategies.slice(0, 4).map((strategy) => (
+          {routeStrategies.map((strategy) => (
             <span key={strategy.strategy_id}>{strategy.name} · {strategy.symbol}</span>
           ))}
           {!routeStrategies.length && <span>연결 가능한 전략 저장본이 없습니다.</span>}
         </div>
-        <LiveClosedBarCountdown schedules={routeSchedules} />
+        </details>
         <div {...semanticSurfaceProps(runtimeTone, "continuous-runtime-status")}>
           <StatusPill tone={runtimeTone}>
             {runtimeRunning ? `${liveRuntimeModeLabel(profileRuntime.mode)} 실행 중` : profileRuntime?.phase || "STOPPED"}

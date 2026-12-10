@@ -36,6 +36,16 @@ test('no-data is honest unknown and allows only original explicit user procedure
  const html=renderToStaticMarkup(Panel({views:{a:{...row(),result:null}},onCancel:()=>{},onContinue:()=>{}}));
  assert.match(html,/자료를 확인하지 못했습니다/);assert.match(html,/기존 시작 절차 계속/);assert.doesNotMatch(html,/검증 통과 완료|시작 승인 완료/);
 });
+test('other pages show a read-only link without duplicating review actions or evidence', () => {
+ const calls=[];
+ const tree=Panel({views:{a:row()},compact:true,onOpen:()=>calls.push('open'),onCancel:()=>assert.fail(),onContinue:()=>assert.fail()});
+ const html=renderToStaticMarkup(tree);
+ assert.match(html,/종목별 관측 검토 필요/);
+ assert.doesNotMatch(html,/94\.44%|시작 절차 계속|준비 취소/);
+ assert.equal(elements(tree,'button').length,1);
+ elements(tree,'button')[0].props.onClick();
+ assert.deepEqual(calls,['open']);
+});
 test('both actual App start paths integrate review without global busy during public preparation',()=>{
  const live=readFileSync(new URL('../src/App.jsx',import.meta.url),'utf8');
  const start=live.slice(live.indexOf('async function performRuntimeStart('),live.indexOf('function updateAppearance('));

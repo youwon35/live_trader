@@ -122,12 +122,11 @@ function harness({ rows = initialRows(), connected = true, acceptSnapshot = true
   return view;
 }
 
-test("mount is passive; automatic and unknown checks cannot dispatch even through handlers", async () => {
+test("mount is passive; only manual checks have controls", () => {
   const view = harness({ rows: [...initialRows(), item("future_manual_key", "pending")] });
   assert.equal(calls.length, 0);
   for (const key of ["api_keys_reviewed", "position_reconcile_reviewed", "future_manual_key"]) {
-    assert.equal(view.checkbox(key).props.disabled, true);
-    await view.change(key, true);
+    assert.equal(view.checkbox(key), undefined);
   }
   assert.equal(calls.length, 0);
   assert.equal(nativeSessions, 0);
@@ -226,10 +225,9 @@ test("missing or mismatched success snapshot cannot claim a saved acknowledgemen
   }
 });
 
-test("unexpected source blocks manual-looking keys and malformed rows remain renderable", async () => {
+test("unexpected source makes manual-looking keys read-only and malformed rows remain renderable", () => {
   const view = harness({ rows: [null, { key: "invalid" }, item("risk_limits_reviewed", "automatic")] });
-  assert.equal(view.inputs().length, 1);
-  assert.equal(view.checkbox("risk_limits_reviewed").props.disabled, true);
-  await view.change("risk_limits_reviewed", true);
+  assert.equal(view.inputs().length, 0);
+  assert.match(view.render(), /읽기 전용/);
   assert.equal(calls.length, 0);
 });

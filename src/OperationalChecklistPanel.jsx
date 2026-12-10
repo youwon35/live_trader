@@ -1,5 +1,4 @@
 import { useRef, useState } from "react";
-import { CheckCircle2, LockKeyhole } from "lucide-react";
 
 // Server-owned automatic checks can never be acknowledged by this UI.
 // Unknown future keys stay read-only until their operator contract is explicit.
@@ -22,6 +21,7 @@ export default function OperationalChecklistPanel({
   items = [],
   apiConnected = false,
   onChange,
+  onOpenAccounts,
 }) {
   const [pendingKey, setPendingKey] = useState("");
   const [feedback, setFeedback] = useState(null);
@@ -34,6 +34,9 @@ export default function OperationalChecklistPanel({
     && typeof item.required === "boolean"
   ));
   const remaining = rows.filter((item) => item.required && !item.checked).length;
+  const automaticRows = rows.filter((item) => !manualItem(item));
+  const manualRows = rows.filter(manualItem);
+  const automaticWaiting = apiConnected && automaticRows.some((item) => AUTOMATIC_CHECKLIST_KEYS.has(item.key) && !item.checked);
 
   async function changeItem(item, checked) {
     if (pending.current || !apiConnected || !manualItem(item)
@@ -78,40 +81,29 @@ export default function OperationalChecklistPanel({
             : remaining ? `필수 확인 ${remaining}개가 남아 있습니다.`
               : "필수 운영 확인이 완료되었습니다. 주문 승인은 별도 Preflight에서 확인합니다."}
       </p>
-      <div className="checklist-list">
-        {rows.map((item) => {
-          const editable = manualItem(item);
-          const automatic = AUTOMATIC_CHECKLIST_KEYS.has(item.key);
-          const checked = apiConnected && item.checked === true;
-          const detail = typeof item.detail === "string" ? item.detail : "";
-          return (
-            <label className={`checklist-row${checked ? " checked" : ""}`} key={item.key}>
-              <input
-                type="checkbox"
-                aria-label={item.label}
-                checked={checked}
-                disabled={!apiConnected || !editable || Boolean(pendingKey) || typeof onChange !== "function"}
-                onChange={(event) => changeItem(item, event.currentTarget.checked)}
-              />
-              {editable ? <CheckCircle2 size={16} aria-hidden="true" /> : <LockKeyhole size={16} aria-hidden="true" />}
-              <div>
-                <strong>{item.label} · {item.required ? "필수" : "선택"}</strong>
-                <span style={{ whiteSpace: "normal", overflow: "visible" }}>{detail}</span>
-              </div>
-              <small>
-                {pendingKey === item.key ? "저장 중"
-                  : !apiConnected ? "확인 불가"
-                    : editable ? (checked ? "운용자 확인" : "운용자 확인 필요")
-                      : automatic ? (checked ? "자동 확인" : "자동 확인 대기")
-                        : "읽기 전용"}
-              </small>
-            </label>
-          );
-        })}
-      </div>
-      {rows.some((item) => AUTOMATIC_CHECKLIST_KEYS.has(item.key)) && (
-        <p className="panel-action-line">자동 확인 대기 항목은 계좌·잔고에서 계좌를 갱신하고 시작 점검을 다시 실행하세요.</p>
-      )}
+      {automaticRows.length > 0 && <section aria-label="자동 검사">
+        <h3>자동 검사</h3>
+        <div className="checklist-list">{automaticRows.map((item) => <div className="checklist-row" key={item.key}>
+          <div><strong>{item.label}{item.required && " · 필수"}</strong>
+            {typeof item.detail === "string" && <p className="ts-text-region">{item.detail}</p>}</div>
+          <small>{!apiConnected ? "확인 불가" : item.checked ? "확인 완료" : AUTOMATIC_CHECKLIST_KEYS.has(item.key) ? "자동 확인 대기" : "읽기 전용"}</small>
+        </div>)}</div>
+        {automaticWaiting && <div className="panel-action-line">
+          <span>계좌 갱신 후 시작 점검을 다시 실행하세요.</span>
+          {onOpenAccounts && <button className="secondary-button" type="button" onClick={onOpenAccounts}>계좌·잔고 열기</button>}
+        </div>}
+      </section>}
+      {manualRows.length > 0 && <section aria-label="내가 확인할 항목">
+        <h3>내가 확인할 항목</h3>
+        <div className="checklist-list">{manualRows.map((item) => <label className={`checklist-row${apiConnected && item.checked ? " checked" : ""}`} key={item.key}>
+          <input type="checkbox" aria-label={item.label} checked={apiConnected && item.checked}
+            disabled={!apiConnected || Boolean(pendingKey) || typeof onChange !== "function"}
+            onChange={(event) => changeItem(item, event.currentTarget.checked)} />
+          <div><strong>{item.label}{item.required && " · 필수"}</strong>
+            {typeof item.detail === "string" && <p className="ts-text-region">{item.detail}</p>}</div>
+          <small>{pendingKey === item.key ? "저장 중" : !apiConnected ? "확인 불가" : item.checked ? "확인 완료" : "확인 필요"}</small>
+        </label>)}</div>
+      </section>}
       {feedback && <p className={`inline-state ts-text-region ${feedback.error ? "danger" : "success"}`} role={feedback.error ? "alert" : "status"}>{feedback.text}</p>}
     </section>
   );

@@ -6,19 +6,25 @@ import {runtimeBatchFromResponse,runtimeBatchReview,runtimeBatchReason} from './
 import './MonitorWorkspace.css';
 
 const label = state => ({PREPARED:'구성 확인됨 · 시작 전',STARTED:'시작 요청 완료',RUNNING:'실행 중',BLOCKED:'차단',UNKNOWN:'결과 미확인',STARTING:'시작 확인 중',NOT_STARTED:'미시작',STOPPED:'종료됨',FAILED:'실행 확인 필요',EXPIRED:'유효시간 만료'})[state] || state || '미확인';
-export default function RuntimeBatchLauncher({options=[],onStartMember,onOpenMonitor}) {
+function batchAccountLabel(value) {
+  const account = String(value || "").trim();
+  return account && account !== "미확인" ? `계좌 ••••${account.slice(-4)}` : "계좌 미확인";
+}
+
+export default function RuntimeBatchLauncher({options=[],onStartMember,onOpenMonitor,onOpenMember}) {
   const [ids,setIds]=useState([]), [mode,setMode]=useState('MONITOR');
   const [batch,setBatch]=useState(null), [busy,setBusy]=useState(false), [consent,setConsent]=useState(false);
   const [attempted,setAttempted]=useState(false),[error,setError]=useState(''),[now,setNow]=useState(Date.now);
   const flight=useRef(false);
   const [uncertainMember,setUncertainMember]=useState(null);
   const [statusError,setStatusError]=useState('');
+  const [memberContexts,setMemberContexts]=useState({});
   useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[]);
   const chosen=options.filter(option=>ids.includes(option.id));
   const expired=!batch || !Number.isFinite(Date.parse(batch.expiresAt)) || Date.parse(batch.expiresAt)<=now;
   const uncertain=Boolean(uncertainMember) || batch?.members?.some(member=>['UNKNOWN','STARTING'].includes(member.status));
   const review=runtimeBatchReview(batch);
-  const invalidate=()=>{setStatusError('');setUncertainMember(null);setBatch(null);setConsent(false);setAttempted(false);setError('');};
+  const invalidate=()=>{setStatusError('');setUncertainMember(null);setBatch(null);setMemberContexts({});setConsent(false);setAttempted(false);setError('');};
   function observeBatch(next) {
     if (!next) return;
     setBatch(next);
@@ -30,7 +36,12 @@ export default function RuntimeBatchLauncher({options=[],onStartMember,onOpenMon
     try {
       const result=await prepareRuntimeBatch(chosen.map(({context,profileId})=>({profile_id:profileId,mode,
         portfolio_id:context.portfolioId,deployment_id:context.id,strategy_id:context.strategyId})));
-      setBatch(runtimeBatchFromResponse(result));
+      const prepared = runtimeBatchFromResponse(result);
+      setMemberContexts(Object.fromEntries(prepared.members.flatMap((member) => {
+        const context = chosen.find((option) => option.context.id === member.selection?.deployment_id)?.context;
+        return context ? [[member.memberId, context]] : [];
+      })));
+      setBatch(prepared);
       if(result.ok!==true)setError(result.reason || '선택한 구성의 연결을 확인하지 못했습니다.');
     } catch(cause){setError(cause.message || '구성 확인 실패');}
     finally{flight.current=false;setBusy(false);}
@@ -81,13 +92,25 @@ export default function RuntimeBatchLauncher({options=[],onStartMember,onOpenMon
     <p className="monitor-chart-note">전략에 연결된 거래소와 계좌를 사용합니다. 경로별 자금·손익·운용은 분리하고 감시 화면에 함께 표시합니다. 이 기능은 일반 운용이며 6시간 주문 연결 시험의 시간·금액 조건을 대신하지 않습니다.</p>
     <div className="runtime-batch-options">{options.map(option=><label key={option.id} className="runtime-batch-option">
       <input type="checkbox" checked={ids.includes(option.id)} disabled={busy||uncertain||option.running||!option.profileId} onChange={event=>{invalidate();setIds(current=>event.target.checked?[...current,option.id]:current.filter(id=>id!==option.id));}}/>
-      <span><strong>{option.context.name}</strong><small>{routeName(option.context.brokerId)} · {option.context.symbol} · {option.context.timeframe}{option.running?' · 이미 실행 중':''}</small></span>
+      <span><strong>{option.context.name}</strong><small>{routeName(option.context.brokerId)} · {batchAccountLabel(option.context.accountId)} · {option.context.symbol} · {option.context.timeframe}{option.running?' · 이미 실행 중':''}</small></span>
     </label>)}{!options.length&&<p className="live-monitor-empty">운용 가능한 전략을 먼저 연결해 주세요.</p>}</div>
     <label className="runtime-batch-mode">실행 방식 <select value={mode} disabled={busy||uncertain} onChange={event=>{invalidate();setMode(event.target.value);}}>
       <option value="MONITOR">관찰 · 주문 없음</option><option value="SMALL_LIVE">제한 실거래</option><option value="FULL_LIVE">실전 운용</option></select></label>
     <div className="monitor-workspace-actions"><button type="button" disabled={!chosen.length||busy||uncertain} onClick={prepare}>선택 {chosen.length}개 구성 확인 · 주문 없음</button></div>
     {batch&&<div className="runtime-batch-review"><p role="status">{statusError ? '최근 실행 상태를 확인하지 못했습니다. 이전 표시만으로 시작하지 말고 실행 결과를 다시 조회하세요.' : review.message}</p>
-      <div className="runtime-batch-member-list">{batch.members?.map(member=><div key={member.memberId}><strong>{routeName(member.brokerId)} · {member.capitalCurrency || '통화 미확인'}</strong><span title={member.reasonCode || ''} className={`monitor-tone-${['BLOCKED','UNKNOWN'].includes(member.status)?'danger':member.status==='RUNNING'?'success':'neutral'}`}>{label(member.status)}{member.reasonCode?` · ${runtimeBatchReason(member.reasonCode)}`:''}</span></div>)}</div>
+      <div className="runtime-batch-member-list">{batch.members?.map(member => {
+        const context = memberContexts[member.memberId];
+        const deploymentId = member.selection?.deployment_id;
+        return <div key={member.memberId}>
+          <div><strong>{context?.name || "전략 미확인"}{context?.symbol && ` · ${context.symbol} ${context.timeframe || ""}`}</strong>
+            <p>{routeName(member.brokerId || context?.brokerId)} · {batchAccountLabel(context?.accountId)} · {member.capitalCurrency || "통화 미확인"}</p></div>
+          <div><span className={`monitor-tone-${['BLOCKED','UNKNOWN'].includes(member.status)?'danger':member.status==='RUNNING'?'success':'neutral'}`}>{label(member.status)}{member.reasonCode?` · ${runtimeBatchReason(member.reasonCode)}`:''}</span>
+            {onOpenMember && options.some((option) => option.context.id === deploymentId) && <button type="button" className="secondary-button"
+              onClick={() => onOpenMember(deploymentId)} aria-label={`${context?.name || "선택한 전략"} 운용 보기`}>이 운용 보기</button>}
+            <details><summary>실행 식별 정보</summary><p>구성 {member.memberId} · 배포 {deploymentId || "미확인"} · 요청 {batch.batchId}</p></details>
+          </div>
+        </div>;
+      })}</div>
       {mode!=='MONITOR'&&<label className="runtime-batch-consent"><input type="checkbox" checked={consent} disabled={busy||attempted} onChange={event=>setConsent(event.target.checked)}/>선택한 각 계좌에서 실제 주문과 손실이 발생할 수 있음을 확인했습니다.</label>}
       <p className="monitor-chart-note">선택한 순서대로 시작하며, 한 경로가 차단되거나 응답이 불명확하면 이후 경로는 시작하지 않습니다. 이미 시작한 운용은 자동 취소되지 않습니다. 전역 신규진입 차단과 각 운용 상태를 확인하고, ‘운용 설정’에서 해당 전략을 선택해 중지할 수 있습니다. 한국투자증권은 별도 계좌 확인창이 표시될 수 있습니다.</p>
       <div className="monitor-workspace-actions"><button type="button" disabled={busy||expired||attempted||uncertain||!review.canStart||Boolean(statusError)||(mode!=='MONITOR'&&!consent)} onClick={start}><Play size={15}/>{busy?'확인 중…':mode==='MONITOR'?'선택한 전략 함께 관찰':'선택한 전략 실거래 시작'}</button>
