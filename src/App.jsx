@@ -1662,7 +1662,6 @@ export function shortLiveHeaderState(snapshot = {}) {
 function App() {
   const dataMaintenance = useDataMaintenance();
   const startup = useStartupProgress();
-  const [preferencesAttempt, setPreferencesAttempt] = useState(0);
   const [currentSnapshot, setSnapshot] = useState(fallbackSnapshot);
   const [accountSwitchPending, setAccountSwitchPending] = useState(false);
   const snapshot = accountSwitchPending ? {
@@ -1703,7 +1702,10 @@ function App() {
   const snapshotResponseGateRef = useRef(null);
   if (!snapshotResponseGateRef.current) snapshotResponseGateRef.current = createSnapshotResponseGate();
   const accountRefreshRequestRef = useRef(null);
-  const startupSnapshotVerified = useRef(false);
+  const startupConnectionFlight = useRef(null);
+  const startupPreferencesFlight = useRef(null);
+  const startupAccountsFlight = useRef(null);
+  const restoredPreferences = useRef(false);
   const startupAccountReadRef = useRef(null);
   if (!startupAccountReadRef.current) startupAccountReadRef.current = createStartupAccountRead();
   const snapshotSafetyEpochRef = useRef(0);
@@ -1788,16 +1790,11 @@ function App() {
       const safetyEpoch = snapshotSafetyEpochRef.current;
       const responseToken = snapshotResponseGateRef.current.begin();
       setSnapshotRefreshing(true);
-      startup.begin("connection");
       try {
         const next = await getSnapshot();
         if (safetyEpoch !== snapshotSafetyEpochRef.current || !snapshotResponseGateRef.current.accept(responseToken, next)) return;
         setSnapshot({ ...next, api_connected: true });
         setConnectionError("");
-        startupSnapshotVerified.current = true;
-        startup.finish("connection", true, "프로그램 서버 응답을 확인했습니다.");
-        const strategyRead = startupStrategyObservation(next);
-        startup.finish("strategies", strategyRead.ok, strategyRead.detail, strategyRead);
         return next;
       } catch (err) {
         if (safetyEpoch !== snapshotSafetyEpochRef.current) return;
@@ -1805,11 +1802,6 @@ function App() {
         if (safetyEpoch !== snapshotSafetyEpochRef.current || !snapshotResponseGateRef.current.acceptFailure(responseToken)) return;
         setSnapshot((current) => disconnectedSnapshot(nativeEmergency, current));
         setConnectionError(err instanceof Error ? err.message : "API 연결 실패");
-        startup.finish("connection", false, "프로그램 서버 응답을 확인하지 못했습니다. 다시 읽거나 연결 상태를 확인하세요.");
-        if (!startupSnapshotVerified.current) {
-          startup.finish("strategies", false, "서버 연결 후 전략 목록을 확인할 수 있습니다.");
-          startup.finish("accounts", false, "서버 연결 후 계좌·잔고를 확인할 수 있습니다.", { route: "settings" });
-        }
       } finally {
         setSnapshotRefreshing(false);
       }
@@ -1821,7 +1813,6 @@ function App() {
     if (accountRefreshRequestRef.current) return accountRefreshRequestRef.current;
     if (emergencyActionInFlightRef.current) return Promise.resolve({ ok: false, busy: true });
     const safetyEpoch = snapshotSafetyEpochRef.current;
-    startup.begin("accounts");
     setAccountRefreshState((current) => ({ ...current, pending: true,
       waitingForSnapshot: snapshotReadCoordinatorRef.current.isSnapshotRunning(), error: "", warning: "" }));
     accountRefreshRequestRef.current = snapshotReadCoordinatorRef.current.runAccount(async () => {
@@ -1833,8 +1824,6 @@ function App() {
         if (safetyEpoch !== snapshotSafetyEpochRef.current
           || (result?.snapshot && !snapshotResponseGateRef.current.accept(responseToken, result.snapshot))) return result;
         setAccountRefreshState((current) => accountRefreshResultState(current, result));
-        const startupRead = startupAccountObservation(result);
-        startup.finish("accounts", startupRead.ok, startupRead.detail, startupRead);
         if (result?.snapshot) {
           setSnapshot({ ...result.snapshot, api_connected: true });
           setConnectionError("");
@@ -1844,7 +1833,6 @@ function App() {
         const reason = err instanceof Error ? err.message : "최신 계좌 상태를 확인하지 못했습니다.";
         if (safetyEpoch === snapshotSafetyEpochRef.current) {
           setAccountRefreshState((current) => ({ ...current, error: reason, warning: "" }));
-          startup.finish("accounts", false, "계좌 자료 읽기를 완료하지 못했습니다. 개별 계좌 결과를 확인한 뒤 다시 읽으세요.");
         }
         return { ok: false, reason };
       } finally {
@@ -1855,21 +1843,67 @@ function App() {
     return accountRefreshRequestRef.current;
   }
 
-  async function recheckStartup() {
-    if (emergencyActionInFlightRef.current) return;
-    startup.restart();
-    setPreferencesAttempt(value => value + 1);
-    const next = await refresh();
-    if (!next) {
-      startup.finish("connection", false, "프로그램 서버 응답을 확인하지 못했습니다. 다시 읽거나 연결 상태를 확인하세요.");
-      startup.finish("strategies", false, "서버 연결 후 전략 목록을 확인할 수 있습니다.");
-      startup.finish("accounts", false, "서버 연결 후 계좌·잔고를 확인할 수 있습니다.", { route: "settings" });
-      return;
-    }
-    const result = await refreshBrokerAccounts();
-    if (result?.busy) {
-      startup.finish("accounts", false, "계좌 조회가 중단되었습니다. 다시 조회하세요.");
-    }
+  function checkStartupAccounts(runId, first = false) {
+    if (startupAccountsFlight.current) return startupAccountsFlight.current;
+    const ticket = startup.begin('accounts', runId);
+    const safetyEpoch = snapshotSafetyEpochRef.current;
+    const read = first
+      ? startupAccountReadRef.current(true, refreshBrokerAccounts) ?? accountRefreshRequestRef.current
+      : refreshBrokerAccounts();
+    startupAccountsFlight.current = Promise.resolve(read).then(result => {
+      const observation = startupAccountObservation(safetyEpoch === snapshotSafetyEpochRef.current ? result : null);
+      startup.finish(ticket, observation);
+    }).finally(() => { startupAccountsFlight.current = null; });
+    return startupAccountsFlight.current;
+  }
+
+  function checkStartupConnection(runId, first = false) {
+    if (startupConnectionFlight.current) return startupConnectionFlight.current;
+    const connection = startup.begin('connection', runId);
+    const strategies = startup.begin('strategies', connection.runId);
+    startupConnectionFlight.current = refresh().catch(() => undefined).then(next => {
+      if (!next) {
+        startup.finish(connection, { unavailable: true, detail: '프로그램 서버 응답을 확인하지 못했습니다.' });
+        startup.finish(strategies, { unavailable: true, detail: '서버와 연결되면 전략 목록을 확인할 수 있습니다.' });
+        startup.block('accounts', connection.runId, '서버와 연결되면 계좌·잔고를 확인할 수 있습니다.', 'settings');
+        return undefined;
+      }
+      startup.finish(connection, { ok: true, detail: '프로그램 서버 응답을 확인했습니다.' });
+      startup.finish(strategies, { ...startupStrategyObservation(next), observedAt: next.generated_at });
+      return checkStartupAccounts(connection.runId, first);
+    }).finally(() => { startupConnectionFlight.current = null; });
+    return startupConnectionFlight.current;
+  }
+
+  function checkStartupPreferences(runId) {
+    if (startupPreferencesFlight.current) return startupPreferencesFlight.current;
+    const ticket = startup.begin('preferences', runId);
+    startupPreferencesFlight.current = getUiSettings().then(result => {
+      if (!result?.settings || typeof result.settings !== 'object' || Array.isArray(result.settings)) {
+        throw new Error('화면 설정 응답이 올바르지 않습니다.');
+      }
+      if (!restoredPreferences.current) {
+        restoreUiSettings(result.settings);
+        const savedAppearance = result.settings.appearance ?? readAppearance();
+        setAppearance(applyAppearance(savedAppearance));
+        setLayoutMode(readLayoutMode());
+        setSidebarCollapsed(readSidebarCollapsed());
+        window.dispatchEvent(new Event(LAYOUT_RESTORE_EVENT));
+        restoredPreferences.current = true;
+      }
+      startup.finish(ticket, { ok: true, detail: '저장된 화면 설정을 읽었습니다.' });
+    }).catch(() => {
+      startup.finish(ticket, { unavailable: true, detail: '저장된 화면 설정을 읽지 못했습니다. 현재 표시를 유지합니다.' });
+    }).finally(() => { startupPreferencesFlight.current = null; });
+    return startupPreferencesFlight.current;
+  }
+
+  function recheckStartup(first = false) {
+    if (emergencyActionInFlightRef.current || accountSwitchInFlightRef.current
+      || startupConnectionFlight.current || startupPreferencesFlight.current || startupAccountsFlight.current) return;
+    const runId = startup.restart();
+    void checkStartupPreferences(runId);
+    void checkStartupConnection(runId, first);
   }
 
   const liveRuntimeActive = Boolean(
@@ -1877,7 +1911,7 @@ function App() {
   );
   const pollingIntervals = livePollingIntervals(liveRuntimeActive);
 
-  useEffect(() => { void refresh(); }, []);
+  useEffect(() => { recheckStartup(true); }, []);
 
   useEffect(() => {
     const poll = createVisibleStatusPoll({ refresh, intervalMs: pollingIntervals.snapshotMs, readOnStart: false });
@@ -1908,31 +1942,6 @@ function App() {
     const frame = window.requestAnimationFrame(() => repairLivePanelOverlaps(workspaceRef.current));
     return () => window.cancelAnimationFrame(frame);
   }, [layoutMode, selectedNav]);
-
-  useEffect(() => {
-    let cancelled = false;
-    startup.begin("preferences");
-    getUiSettings()
-      .then((result) => {
-        if (cancelled) return;
-        if (!result?.settings || typeof result.settings !== "object" || Array.isArray(result.settings)) {
-          startup.finish("preferences", false, "저장된 화면 설정 응답을 확인하지 못했습니다.");
-          return;
-        }
-        restoreUiSettings(result.settings);
-        const savedAppearance = result.settings.appearance ?? readAppearance();
-        const restoredAppearance = applyAppearance(savedAppearance);
-        setAppearance(restoredAppearance);
-        setLayoutMode(readLayoutMode());
-        setSidebarCollapsed(readSidebarCollapsed());
-        window.dispatchEvent(new Event(LAYOUT_RESTORE_EVENT));
-        startup.finish("preferences", true, "저장된 표시 설정을 적용했습니다.");
-      })
-      .catch(() => { if (!cancelled) startup.finish("preferences", false, "화면 설정을 읽지 못했습니다. 기본 표시를 유지합니다."); });
-    return () => {
-      cancelled = true;
-    };
-  }, [preferencesAttempt]);
 
   useEffect(() => {
     applyLayoutMode(layoutMode);
@@ -2676,11 +2685,11 @@ function App() {
           )}
           startupContent={showingProgramDiagnostics && <StartupProgress
             view={startup}
-            onRecheck={recheckStartup}
+            onRecheck={() => recheckStartup()}
             recheckDisabled={snapshotRefreshing || accountRefreshState.pending}
-            onRetryConnection={refresh}
-            onRetryPreferences={() => setPreferencesAttempt(value => value + 1)}
-            onRetryAccounts={snapshot.api_connected ? refreshBrokerAccounts : undefined}
+            onRetryConnection={() => checkStartupConnection()}
+            onRetryPreferences={() => checkStartupPreferences()}
+            onRetryAccounts={snapshot.api_connected ? () => checkStartupAccounts() : undefined}
             onNavigate={navigateWorkspace}
           />}
           kisPreparationViews={kisPreparationViews}

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { probeRestoredUi, inspectRestoredTabs } from './font_restore_probe.mjs';
 const fontReview=process.env.FONT_RESTORE_REVIEW==='1';
 const settingsReview = process.env.LIVE_SETTINGS_REVIEW === '1';
+const diagnosticsOnly = process.env.LIVE_DIAGNOSTICS_ONLY === '1';
 const orderLayoutReview = process.argv.includes('--order-layout');
 const savedSearchReview = process.argv.includes('--saved-search-cleanup');
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
@@ -193,7 +194,9 @@ try {
       { viewport: { width: 1280, height: 800 }, theme: 'light' },
       { viewport: { width: 1920, height: 1080 }, theme: settingsReview ? 'dark' : 'light' },
     ];
-  if (orderLayoutReview || savedSearchReview) {
+  if (diagnosticsOnly) {
+    configurations.unshift({ viewport: { width: 780, height: 800 }, theme: 'light', deviceScaleFactor: 1.5 });
+  } else if (orderLayoutReview || savedSearchReview) {
     configurations.splice(0, configurations.length, ...[[1600, 1], [1280, 1.25], [1180, 1.5]].map(([width, deviceScaleFactor]) => ({ viewport: { width, height: 850 }, theme: 'dark', deviceScaleFactor })));
   } else if (settingsReview && process.env.LIVE_SETTINGS_NARROW === '1') {
     configurations.splice(0, configurations.length, { viewport: { width: 1180, height: 760 }, theme: 'dark' });
@@ -237,6 +240,10 @@ try {
         return;
       }
       report.apiRequests.push({ path: url.pathname, method: request.method(), viewport: viewport.width });
+      if (diagnosticsOnly && request.method() !== 'GET') {
+        assert.ok(['/api/execution-events', '/api/reconcile'].includes(url.pathname));
+        assert.equal(request.postDataJSON().display_only, true);
+      }
       let body = { ok: true };
       if(url.pathname === '/api/preparation/sources' && sealedPreparation) body = sealedPreparation.sources;
       else if(url.pathname === '/api/preparation/preview' && sealedPreparation) {
@@ -409,7 +416,7 @@ try {
     assert.ok(await diagnosticsTabs.locator('.ts-nested-tabs__label').evaluateAll(labels =>
       labels.every(label => label.scrollWidth <= label.clientWidth + 1)));
     const retry = startupPanel.getByRole('button', { name: '다시 점검' });
-    await startupPanel.getByText(/기본 준비 완료 · 4\/4단계 완료/).waitFor();
+    await startupPanel.getByText(/점검 종료 · 4\/4 처리 · 정상 4개/).waitFor();
     await page.screenshot({ path: resolve(output, `startup-diagnostics-${theme}-${viewport.width}.png`) });
     const priorRequests = report.apiRequests.length;
     failAccountRead = viewport.width === 1920;
@@ -424,12 +431,27 @@ try {
     assert.ok(!report.apiRequests.filter(request => request.viewport === viewport.width).some(request => request.path === '/api/preflight'));
     await page.getByRole('tab', { name: '프로그램 진단' }).click();
     if (failAccountRead) {
-      await startupPanel.getByText(/확인 필요 · 3\/4단계 완료/).waitFor();
+      await startupPanel.getByText(/점검 종료 · 4\/4 처리 · 정상 3개 · 오류 1개/).waitFor();
+      const timer = startupPanel.getByText(/초 경과/);
+      const elapsed = await timer.textContent();
+      const endedAt = await startupPanel.getByText(/마지막 확인/).locator('time').getAttribute('datetime');
+      await page.waitForTimeout(1200);
+      assert.equal(await timer.textContent(), elapsed, '실패한 회차가 종료되면 경과 시간을 멈춰야 합니다.');
+      await page.screenshot({ path: resolve(output, `startup-error-${theme}-${viewport.width}.png`) });
       failAccountRead = false;
       await startupPanel.getByRole('button', { name: '초기 계좌·잔고 조회 다시 조회' }).click();
+      await startupPanel.getByText(/점검 종료 · 4\/4 처리 · 정상 4개/).waitFor();
+      assert.notEqual(await startupPanel.getByText(/마지막 확인/).locator('time').getAttribute('datetime'), endedAt);
     }
-    await startupPanel.getByText(/기본 준비 완료 · 4\/4단계 완료/).waitFor();
+    await startupPanel.getByText(/점검 종료 · 4\/4 처리 · 정상 4개/).waitFor();
     report.views.push({ viewport: viewport.width, label: '프로그램 진단', rechecked: true, accountRetryExercised: viewport.width === 1920 });
+    if (diagnosticsOnly) {
+      assert.equal(await startupPanel.getByRole('listitem').count(), 4);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+      assert.deepEqual(errors, [], 'no runtime errors');
+      await context.close();
+      continue;
+    }
     const navLabels = ['실거래 점검', '운용 전략', '실거래 운용', '실시간 감시', '계좌·잔고', '주문·체결', '작업 상태', '작업 기록', '설정·진단'];
     assert.deepEqual(await page.locator('.nav-list .nav-item').allTextContents().then((items) => items.map((text) => text.trim())), navLabels);
     for (const label of (process.env.CARD_ACCENT_ONLY === '1' ? ['실거래 점검'] : [...navLabels, '주문 연결 시험'])) {
@@ -824,7 +846,7 @@ try {
     await context.close();
   }
   const tossCalls = report.apiRequests.filter(({ path }) => path.startsWith('/api/toss/') && !path.startsWith('/api/toss/operation/') );
-  if (!orderLayoutReview && !savedSearchReview && process.env.CARD_ACCENT_ONLY !== '1') {
+  if (!diagnosticsOnly && !orderLayoutReview && !savedSearchReview && process.env.CARD_ACCENT_ONLY !== '1') {
     assert.equal(tossCalls.length, configurations.length * 3);
     assert.ok(tossCalls.every(({ method, path }) => method === 'POST' && ['/api/toss/accounts', '/api/toss/prepare'].includes(path)));
   }
