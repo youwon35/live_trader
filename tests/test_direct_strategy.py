@@ -336,6 +336,8 @@ class DirectStrategyTests(unittest.TestCase):
         self.assertTrue(direct['ready'],direct)
         row={'direct_execution':direct,'lifecycle_status':'backtested'}
         spec=load_portfolio_runtime(self.root,'portfolio-one').specs[0]
+        self.assertEqual(direct["memberTargetWeights"][spec.strategy_instance_id], spec.target_weight)
+        self.assertNotIn("memberTargetWeights", direct["binding"])
         self.assertTrue(service.binding_covers_spec(row,spec))
         from dataclasses import replace
         self.assertFalse(service.binding_covers_spec(row,replace(spec,symbol='ETHUSDT')))

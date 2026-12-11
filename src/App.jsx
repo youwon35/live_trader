@@ -6659,8 +6659,10 @@ function LiveStrategySelectorPanel({
     (reason) => reason.includes("resume-current-paper-live-forward-repromotion-required"),
   );
   const facts = liveOperationFacts(selectedStrategy);
-  const savedSource = directConnection?.binding?.portfolioArtifact ?? directConnection?.binding?.strategyArtifact
-    ?? selectedStrategy?.deployment_strategy_reference;
+  const portfolioSource = directConnection?.binding?.portfolioArtifact;
+  const savedSource = portfolioSource?.contentHash ? portfolioSource
+    : directConnection?.binding?.strategyArtifact ?? selectedStrategy?.deployment_strategy_reference;
+  const targetWeights = directConnection?.memberTargetWeights ?? {};
   return (
     <section className="panel live-strategy-selector-panel">
       <PanelHeader title={`선택 운용 · ${facts.context.name}`} />
@@ -6689,10 +6691,13 @@ function LiveStrategySelectorPanel({
           </p>}
           {facts.members.length > 1 && <CompactDisclosure title={`포트폴리오 구성 ${facts.members.length}개`}>
             <div className="live-operation-table-scroll" tabIndex={0} aria-label="포트폴리오 구성">
-              <table className="live-operation-table"><thead><tr><th scope="col">구성 전략</th><th scope="col">종목</th><th scope="col">주기</th></tr></thead>
+              <table className="live-operation-table"><thead><tr><th scope="col">구성 전략</th><th scope="col">종목</th><th scope="col">주기</th><th scope="col">목표 비중</th></tr></thead>
                 <tbody>{facts.members.map((member, index) => <tr key={member.strategyInstanceId || `${member.symbol}:${index}`}>
                   <th scope="row">{member.name || member.strategyId || "저장 전략"}</th>
                   <td>{member.symbol || "미확인"}</td><td>{member.timeframe || "미확인"}</td>
+                  <td>{Number.isFinite(targetWeights[member.strategyInstanceId])
+                    ? new Intl.NumberFormat("ko-KR", { style: "percent", maximumFractionDigits: 2 }).format(targetWeights[member.strategyInstanceId])
+                    : "미확인"}</td>
                 </tr>)}</tbody>
               </table>
             </div>

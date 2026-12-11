@@ -146,6 +146,7 @@ def _catalog(root, *, unavailable=None):
             model_blocker = live_shared_cash_execution_blocker(portfolio.get("executionPolicy") or {}, runtime.specs)
             rows.append({"candidateId": "portfolio:" + ref["artifactId"], "name": portfolio.get("name") or ref["artifactId"],
                          "strategy": originals[0], "portfolio": portfolio, "members": members,
+                         "memberTargetWeights": {spec.strategy_instance_id: spec.target_weight for spec in runtime.specs},
                          "researchBlocker": _research_blocker(originals, portfolio), "sharedCashBlocker": model_blocker})
         except (ValueError, KeyError, TypeError, OSError) as exc:
             _review_failure(unavailable, "portfolio", artifact_id, items, exc)
@@ -257,6 +258,7 @@ def assess(root, source, deployment, *, settings=None):
         matches = [row for row in _catalog(Path(root)) if row["identity"] == expected]
         if len(matches) != 1:
             raise ValueError("direct-canonical-members-changed")
+        result["memberTargetWeights"] = matches[0].get("memberTargetWeights", {})
         result["backtesterQualified"] = not bool(matches[0]["researchBlocker"])
         if matches[0]["blockReason"]:
             raise ValueError(matches[0]["blockReason"])
