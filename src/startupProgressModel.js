@@ -52,6 +52,8 @@ export function startupAccountObservation(result) {
       || accounts.length !== summary.account_count
       || !accounts.every(row => row && typeof row === "object" && !Array.isArray(row))
       || !Number.isInteger(summary.account_count) || summary.account_count < 0
+      || !Number.isInteger(summary.error_count) || summary.error_count < 0
+      || !Number.isInteger(summary.api_required_count) || summary.api_required_count < 0
       || !Number.isFinite(Date.parse(summary.last_run || ""))) {
     return { ok: false, unavailable: true, detail: "계좌 조회 결과를 확인하지 못했습니다." };
   }

@@ -83,6 +83,10 @@ test('account reads do not grant reconciliation authority or infer cash changes'
   assert.equal(accountResult(summary).ok, false);
   assert.equal(summary.mismatch_count, 5);
   assert.equal(startupAccountObservation(accountResult(summary, [])).unavailable, true);
+  for (const key of ['error_count', 'api_required_count']) {
+    assert.equal(startupAccountObservation(accountResult({ ...summary, [key]: undefined })).unavailable, true);
+    assert.equal(startupAccountObservation(accountResult({ ...summary, [key]: -1 })).unavailable, true);
+  }
   for (const invalid of [null, {}, { ...summary, account_count: 0 }, { ...summary, account_count: '4' },
     { ...summary, error_count: 1 }, { ...summary, api_required_count: 1 },
     { ...summary, last_run: 'invalid' }, { ...summary, error_count: undefined }]) {
