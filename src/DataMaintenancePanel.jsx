@@ -173,15 +173,15 @@ export default function DataMaintenancePanel({ maintenance }) {
               : "백업 없이 종료된 로컬 연결 시험 결과를 영구 삭제합니다."}</label>
             <button type="button" className="danger-button" disabled={!confirmation || busy || Boolean(operationId)} onClick={execute}>선택 자료 영구 삭제</button>
           </>}>
-          <details><summary>파일 {plan.inventory.fileCount.toLocaleString("ko-KR")}개</summary>
+          <details className="ts-disclosure"><summary>파일 {plan.inventory.fileCount.toLocaleString("ko-KR")}개</summary>
             <PreviewTable title="범위 내 파일" columns={["파일명", "처리 방식", "현재 크기"]} searchable
               rows={plan.inventory.files.map(file => [file.name, plan.inventory.canExecute ? "삭제 대상" : "범위 조사", `${file.bytes.toLocaleString("ko-KR")} B`])} />
           </details>
-          {!!plan.inventory.locations.length && <details><summary>조사한 저장 위치</summary>
+          {!!plan.inventory.locations.length && <details className="ts-disclosure"><summary>조사한 저장 위치</summary>
             <PreviewTable title="조사한 저장 위치" columns={["자료 종류", { label: "경로", path: true }]}
               rows={plan.inventory.locations.map(row => [row.category, row.path ?? "—"])} />
           </details>}
-          <details><summary>유지할 자료</summary>
+          <details className="ts-disclosure"><summary>유지할 자료</summary>
             <PreviewTable title="유지할 자료" columns={["자료 종류", { label: "경로", path: true }]}
               rows={plan.inventory.preserved.map(row => [row.category, row.path ?? "—"])} />
           </details>

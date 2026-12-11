@@ -120,7 +120,7 @@ export default function RuntimeBatchLauncher({options=[],onStartMember,onOpenMon
             </span>,
             <div>{onOpenMember && options.some(option => option.context.id === deploymentId) && <button type="button" className="secondary-button"
               onClick={() => onOpenMember(deploymentId)} aria-label={`${context?.name || "선택한 전략"} 운용 보기`}>이 운용 보기</button>}
-              <details><summary>실행 식별 정보</summary><p>구성 {member.memberId} · 배포 {deploymentId || "미확인"} · 요청 {batch.batchId}</p></details>
+              <details className="ts-disclosure"><summary>실행 식별 정보</summary><p>구성 {member.memberId} · 배포 {deploymentId || "미확인"} · 요청 {batch.batchId}</p></details>
             </div>,
           ] };
         })} />
