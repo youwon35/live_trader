@@ -14,6 +14,7 @@ from .status_observation import broker_account_observation
 
 _DISPLAY_KEY = live_secret_name("TOSS_ACCOUNT_DISPLAY")
 _MASKED = re.compile(r"••••[0-9]{4}")
+_GENERIC_ACCOUNT_LABEL = "토스증권 종합매매 계좌"
 _ROUTES = (("KRW", "KR"), ("USD", "US"))
 _MAX_LOOKUP_AGE_SECONDS = 900
 _lookup_lock = Lock()
@@ -78,19 +79,37 @@ def toss_observed_account_label(row: Mapping[str, object]) -> str | None:
 
 
 def toss_scoped_display_positions(position_rows, broker_positions, display_accounts):
-    """Attach the masked scope only on the account allocation display."""
+    """Attach the verified account and instrument name to matching display rows."""
     verified_accounts = {(row["currency"], row["account"]) for row in display_accounts
-                         if row["account_identity_verified"]}
-    account_scopes = {}
+                         if row["account_identity_verified"]
+                         and (toss_observed_account_label(row) or row["account"] == _GENERIC_ACCOUNT_LABEL)}
+    observed = {}
     for row in broker_positions or []:
         if isinstance(row, Mapping) and row.get("broker_id") == "toss":
-            label = toss_observed_account_label(row)
-            if label and (row.get("currency"), label) in verified_accounts:
-                account_scopes.setdefault((row.get("symbol"), row.get("currency")), set()).add(label)
+            observed.setdefault((row.get("symbol"), row.get("currency")), []).append(row)
     result = []
     for row in position_rows:
-        candidates = account_scopes.get((row.get("symbol"), row.get("currency"))) if row.get("broker_id") == "toss" else None
-        result.append({**row, "account": next(iter(candidates))} if candidates and len(candidates) == 1 else row)
+        result.append(row)
+        if row.get("broker_id") != "toss":
+            continue
+        candidates = observed.get((row.get("symbol"), row.get("currency")), ())
+        if len(candidates) != 1:
+            continue
+        holding = candidates[0]
+        account = holding.get("account")
+        if (not isinstance(account, str)
+                or (row.get("currency"), account) not in verified_accounts
+                or row.get("account") not in (None, "", account)
+                or any(row[key] != holding.get(source) for key, source in (
+                    ("broker_qty_value", "broker_qty"),
+                    ("broker_value", "broker_value"),
+                ) if key in row)):
+            continue
+        name = holding.get("name")
+        display = {**row, "account": account}
+        if isinstance(name, str) and name.strip():
+            display["name"] = name.strip()
+        result[-1] = display
     return result
 
 
@@ -118,7 +137,7 @@ def toss_allocation_accounts(cache, settings, *, maximum_age_seconds):
         candidates = [row for row in accounts if row.get("currency") == currency]
         row = candidates[0] if len(candidates) == 1 and configured and selected and same_account and matching_scope else {}
         verified = bool(row)
-        label = (toss_observed_account_label(row) or "토스증권 종합매매 계좌") if verified else "계좌 미확인"
+        label = (toss_observed_account_label(row) or _GENERIC_ACCOUNT_LABEL) if verified else "계좌 미확인"
         available = row.get("buying_power") if lookup == "success" else None
         if type(available) not in (float, int) or not isfinite(available) or available < 0:
             available = None

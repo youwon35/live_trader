@@ -8,6 +8,7 @@ const settingsReview = process.env.LIVE_SETTINGS_REVIEW === '1';
 const diagnosticsOnly = process.env.LIVE_DIAGNOSTICS_ONLY === '1';
 const orderLayoutReview = process.argv.includes('--order-layout');
 const savedSearchReview = process.argv.includes('--saved-search-cleanup');
+const tossAllocationReview = process.argv.includes('--toss-allocation');
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -109,6 +110,23 @@ snapshot.positions = [
   { broker_id: 'upbit', broker_name: 'Upbit', asset: '코인', symbol: 'KRW-BTC', broker_qty_value: .1, broker_qty: '.1', program_qty: '.1', broker_value: 50000, current_price: 500000, currency: 'KRW', valuation_basis: 'market_value' },
   { broker_id: 'binance-futures', broker_name: 'Binance 선물', asset: '코인', symbol: 'BTCUSDT', position_side: 'LONG', broker_qty_value: .01, broker_qty: '.01', program_qty: '.01', broker_value: 400, current_price: 40000, currency: 'USDT', valuation_basis: 'market_notional' },
 ];
+if (tossAllocationReview) {
+  const account = {
+    broker_id: 'toss', account: '토스증권 ••••1234', observed_at: new Date().toISOString(),
+    account_identity_verified: true, toss_holdings_observed: true, lookup_status: 'success',
+    valuation_basis: 'buying_power_only', valuation_complete: false,
+  };
+  snapshot.accounts.push(
+    { ...account, currency: 'KRW', broker_available_cash_value: 672 },
+    { ...account, currency: 'USD', broker_available_cash_value: 0 },
+  );
+  const holding = { broker_id: 'toss', account: account.account, valuation_basis: 'market_value' };
+  snapshot.positions.push(
+    { ...holding, symbol: '005930', name: '삼성전자', currency: 'KRW', broker_qty_value: 2, broker_value: 150000 },
+    { ...holding, symbol: '035420', name: 'NAVER', currency: 'KRW', broker_qty_value: 1, current_price: 300000 },
+    { ...holding, symbol: 'AAPL', name: 'Apple', currency: 'USD', broker_qty_value: 1, broker_value: 220 },
+  );
+}
 const server = createServer(async (request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://127.0.0.1').pathname);
@@ -240,7 +258,7 @@ try {
         return;
       }
       report.apiRequests.push({ path: url.pathname, method: request.method(), viewport: viewport.width });
-      if (diagnosticsOnly && request.method() !== 'GET') {
+      if ((diagnosticsOnly || tossAllocationReview) && request.method() !== 'GET') {
         assert.ok(['/api/execution-events', '/api/reconcile'].includes(url.pathname));
         assert.equal(request.postDataJSON().display_only, true);
       }
@@ -344,6 +362,52 @@ try {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     });
     await page.goto(origin);
+    if (tossAllocationReview) {
+      await page.locator('.nav-list').getByRole('button', { name: '계좌·잔고', exact: true }).click();
+      const allocation = page.getByRole('region', { name: /^내 실계좌 구성(?: · 이전 관측값)?$/ });
+      const card = label => allocation.locator('.ts-allocation-card').filter({ has: page.getByText(label, { exact: false }) });
+      const kr = card('토스증권 국내');
+      const us = card('토스증권 미국');
+      const legendItems = account => account.locator('.ts-allocation-legend li');
+      await kr.getByRole('img', { name: /KRW 보유 주식 구성 450,000원/ }).waitFor();
+      await us.getByRole('img', { name: /USD 보유 주식 구성 220 USD/ }).waitFor();
+      assert.deepEqual(await legendItems(kr).allTextContents(), ['NAVER66.7%', '삼성전자33.3%']);
+      assert.deepEqual(await legendItems(us).allTextContents(), ['Apple100.0%']);
+      for (const [account, buyingPower] of [[kr, '672원'], [us, '0 USD']]) {
+        assert.equal(await account.locator('.ts-allocation-center-label').textContent(), '주식 소계');
+        assert.equal(await account.locator('.ts-allocation-holdings-basis div').filter({ hasText: '예수금·현금 비중' }).locator('dd').textContent(), '미확인');
+        assert.equal(await account.locator('.ts-allocation-holdings-basis div').filter({ hasText: '매수 가능 금액' }).locator('dd').textContent(), buyingPower);
+        assert.doesNotMatch(await account.locator('.ts-allocation-legend').innerText(), /현금|예수금|매수 가능/);
+      }
+      const kis = card('KIS 국내');
+      const upbit = card('Upbit 현물');
+      await kis.getByRole('img', { name: /KRW 자산 구성 400,000원/ }).waitFor();
+      await upbit.getByRole('img', { name: /KRW 자산 구성 100,000원/ }).waitFor();
+      assert.match((await legendItems(kis).allTextContents()).join(' '), /현금25.0%/);
+      assert.match((await legendItems(upbit).allTextContents()).join(' '), /현금50.0%/);
+      const scope = allocation.getByRole('combobox', { name: '계좌 범위' });
+      await scope.selectOption({ label: '토스증권 국내 · ••••1234' });
+      assert.equal(await allocation.locator('.ts-allocation-card').count(), 1);
+      const positions = allocation.locator('tbody tr');
+      assert.equal(await positions.count(), 2);
+      for (const [stock, value] of [['NAVER', '300,000원'], ['삼성전자', '150,000원']]) {
+        const row = positions.filter({ hasText: stock });
+        assert.equal(await row.getByRole('cell', { name: value, exact: true }).count(), 1);
+        assert.equal(await row.getByRole('cell').last().textContent(), '—', 'the account-wide ratio remains unknown');
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+      await allocation.screenshot({ path: resolve(output, `toss-holdings-kr-${viewport.width}.png`) });
+      await scope.selectOption({ label: '토스증권 미국 · ••••1234' });
+      assert.equal(await positions.count(), 1);
+      assert.match(await positions.first().innerText(), /Apple[\s\S]*220 USD/);
+      assert.equal(await positions.first().getByRole('cell').last().textContent(), '—');
+      await allocation.screenshot({ path: resolve(output, `toss-holdings-us-${viewport.width}.png`) });
+      assert.deepEqual(errors, [], 'no runtime errors');
+      report.views.push({ viewport: viewport.width, label: '토스증권 보유 주식 구성',
+        krHoldings: 2, krBuyingPower: 672, usHoldings: 1, usBuyingPower: 0, fullCashRatiosShown: false, kisAndUpbitPreserved: true });
+      await context.close();
+      continue;
+    }
     if (savedSearchReview) {
       await page.locator('.nav-list').getByRole('button', { name: '운용 전략', exact: true }).click();
       await page.getByRole('button', { name: /다른 전략 찾기/ }).click();
@@ -846,7 +910,9 @@ try {
     await context.close();
   }
   const tossCalls = report.apiRequests.filter(({ path }) => path.startsWith('/api/toss/') && !path.startsWith('/api/toss/operation/') );
-  if (!diagnosticsOnly && !orderLayoutReview && !savedSearchReview && process.env.CARD_ACCENT_ONLY !== '1') {
+  if (tossAllocationReview) {
+    assert.deepEqual(tossCalls, [], 'account composition consumes the observed snapshot without broker commands');
+  } else if (!diagnosticsOnly && !orderLayoutReview && !savedSearchReview && process.env.CARD_ACCENT_ONLY !== '1') {
     assert.equal(tossCalls.length, configurations.length * 3);
     assert.ok(tossCalls.every(({ method, path }) => method === 'POST' && ['/api/toss/accounts', '/api/toss/prepare'].includes(path)));
   }
@@ -856,7 +922,7 @@ try {
 } finally {
   await browser.close();
   await new Promise((done) => server.close(done));
-  const fileName = savedSearchReview ? 'saved-search-report.json' : orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
+  const fileName = tossAllocationReview ? 'toss-allocation-report.json' : savedSearchReview ? 'saved-search-report.json' : orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
   await writeFile(resolve(output, fileName), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
 }

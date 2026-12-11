@@ -34,13 +34,17 @@ function positionRow(position, currency, futures = false, nowMs = Date.now(), pr
   const display = spot && position.display_valuation && typeof position.display_valuation === "object" ? position.display_valuation : null;
   const price = allocationNumber(display ? display.current_price : position.current_price);
   const expectedCurrency = cashCurrency(provider);
+  const toss = provider === "toss";
   const observed = display ? Date.parse(display.observed_at || "") : NaN;
   const expires = display ? Date.parse(display.expires_at || "") : NaN;
   const quoteReady = display ? display.status === "OBSERVED" && display.order_authority_granted === false
     && display.currency === expectedCurrency && Number.isFinite(observed) && Number.isFinite(expires)
     && observed <= nowMs + 5000 && (preserveObserved || expires > nowMs) && expires > observed && expires - observed <= 61000
-    : ["market_value", "market_notional"].includes(position.valuation_basis);
-  const evaluated = quantity !== null && price !== null && price > 0 && (!spot || quantity >= 0) ? Math.abs(quantity) * price : null;
+    : position.valuation_basis === "market_value" || (!toss && position.valuation_basis === "market_notional");
+  const validQuantity = quantity !== null && (!spot || quantity >= 0) && (!toss || quantity > 0);
+  const reportedValue = toss && validQuantity ? allocationNumber(position.broker_value) : null;
+  const evaluated = reportedValue > 0 ? reportedValue
+    : validQuantity && price > 0 ? Math.abs(quantity) * price : null;
   const value = quoteReady && Number.isFinite(evaluated) ? evaluated : null;
   const side = String(position.position_side || position.positionSide || "").toUpperCase();
   return { id: `${position.symbol}:${side || "SPOT"}`, symbol: position.symbol,
@@ -49,7 +53,10 @@ function positionRow(position, currency, futures = false, nowMs = Date.now(), pr
     side: futures ? (["LONG", "SHORT"].includes(side) ? side : "UNKNOWN") : "SPOT" };
 }
 export function liveAllocationAccounts(accounts = [], positions = [], { nowMs = Date.now(), preserveObserved = false } = {}) {
-  const held = positions.filter(position => allocationNumber(position.broker_qty_value) !== 0 && !cashPosition(position));
+  const held = positions.filter(position => {
+    const quantity = allocationNumber(position.broker_qty_value);
+    return (providerOf(position) === "toss" ? quantity > 0 : quantity !== 0) && !cashPosition(position);
+  });
   const normalized = accounts.map(account => {
     const provider = providerOf(account), currency = currencyOf(account.currency), scope = accountScope(account);
     const scoped = account.account_id != null || account.accountId != null || accounts.filter(other => providerOf(other) === provider).length > 1;
@@ -60,6 +67,11 @@ export function liveAllocationAccounts(accounts = [], positions = [], { nowMs = 
     const provider = providerOf(position), scope = accountScope(position);
     let candidates = normalized.filter(account => account.provider === provider)
       .filter(account => !["kis", "toss"].includes(provider) || account.currency === currencyOf(position.currency));
+    if (provider === "toss" && !scope) {
+      for (const candidate of candidates) candidate.ambiguous = true;
+      unmatched.push(position);
+      continue;
+    }
     if (scope) candidates = candidates.filter(account => account.scope === scope);
     if (candidates.length === 1) candidates[0].positions.push(positionRow(position, candidates[0].currency, provider === "binance-futures", nowMs, preserveObserved));
     else {
@@ -77,7 +89,8 @@ export function liveAllocationAccounts(accounts = [], positions = [], { nowMs = 
     const tossPartial = toss && (account.valuation_basis === "buying_power_only" || account.valuation_complete === false);
     const cash = tossPartial ? null : allocationNumber(account.broker_cash_value);
     const equity = tossPartial ? null : allocationNumber(account.broker_equity_value);
-    const ready = tossPartial ? account.account_identity_verified === true && account.toss_holdings_observed === true && isTossCurrency(currency)
+    const ready = tossPartial ? !failed && lookupStatus === "success" && Boolean(scope)
+      && account.account_identity_verified === true && account.toss_holdings_observed === true && isTossCurrency(currency)
       : !failed && (cash !== null || equity !== null);
     return { id, label: repeated && !toss ? `${label} · ${scope || "계좌 미확인"}` : label, currency: /^[A-Z]{3,5}$/.test(currency) ? currency : "UNKNOWN",
       cash, equity,
@@ -85,6 +98,7 @@ export function liveAllocationAccounts(accounts = [], positions = [], { nowMs = 
       lookupStatus,
       cashOnly: !tossPartial && account.valuation_basis === "cash_only", futures: provider === "binance-futures",
       ready: ready && !ambiguous,
+      ...(tossPartial && ready && !ambiguous ? { holdingsComposition: { buyingPower: account.broker_available_cash_value } } : {}),
       positions: items, reason: ambiguous ? "보유 종목의 계좌 식별 정보가 없어 여러 계좌 중 어느 계좌에 속하는지 확인하지 못했습니다. 중복 배정하지 않습니다."
         : tossPartial ? tossPartialReason(account, currency, lookupStatus)
         : failed ? "계좌 조회가 실패했거나 미확인입니다. 저장된 금액을 새 조회 결과로 간주하지 않습니다."

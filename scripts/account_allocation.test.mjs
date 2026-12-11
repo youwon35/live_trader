@@ -125,7 +125,7 @@ test("Live observed_at remains account source time; attempts and global refresh 
  const normalized=liveAllocationAccounts(accounts,[],{nowMs:valuationNow});assert.equal(normalized[0].observedAt,accounts[0].observed_at);assert.equal(normalized[0].lookupStatus,"stale");assert.equal(normalized[1].observedAt,null);assert.equal(normalized[1].ready,false);assert.equal(normalized[1].lookupStatus,"error");const view=allocationView(normalized,{groupBy:"account"});assert.equal(view.groups.find(g=>g.accountId==="upbit").observedAt,null);
 });
 
-test("Toss verified accounts show the correct market, holdings and buying power without equity or weights", () => {
+test("Toss verified accounts show scoped holding weights, separate buying power, and unknown account totals", () => {
   const shared = {
     broker_id: "toss", account: "토스증권 ••••1234", account_identity_verified: true,
     toss_holdings_observed: true, lookup_status: "success", observed_at: "2026-10-28T03:00:00Z",
@@ -137,18 +137,27 @@ test("Toss verified accounts show the correct market, holdings and buying power 
   ];
   const positions = [
     { broker_id: "toss", account: shared.account, currency: "USD", symbol: "AAPL", broker_qty_value: 2, current_price: 200, valuation_basis: "market_value" },
-    { broker_id: "toss", account: shared.account, currency: "KRW", symbol: "005930", broker_qty_value: 1, current_price: 100, valuation_basis: "market_value" },
+    { broker_id: "toss", account: shared.account, currency: "KRW", symbol: "005930", name: "삼성전자", broker_qty_value: 1, current_price: 100, broker_value: 300, valuation_basis: "market_value" },
+    { broker_id: "toss", account: shared.account, currency: "KRW", symbol: "000660", name: "SK하이닉스", broker_qty_value: 1, broker_value: 100, valuation_basis: "market_value" },
+    { broker_id: "toss", account: shared.account, currency: "KRW", symbol: "MOCK", broker_qty_value: 1, broker_value: 50, valuation_basis: "cost_basis" },
   ];
   const normalized = liveAllocationAccounts(accounts, positions);
   const view = allocationView(normalized, { groupBy: "account" });
   assert.deepEqual(normalized.map(account => account.label), ["토스증권 국내 · ••••1234", "토스증권 미국 · ••••1234"]);
-  assert.deepEqual(normalized.map(account => account.positions.map(position => position.symbol)), [["005930"], ["AAPL"]]);
+  assert.deepEqual(normalized.map(account => account.positions.map(position => position.symbol)), [["005930", "000660", "MOCK"], ["AAPL"]]);
   assert.match(normalized[0].reason, /주문 가능 금액 1,200원/);
   assert.match(normalized[1].reason, /주문 가능 금액 0 USD/);
   assert.equal(view.holdingsComplete, true);
   assert.ok(normalized.every(account => account.cash === null && account.equity === null));
   assert.ok(view.groups.every(group => group.total === null && group.observedAt === shared.observed_at));
   assert.ok(view.rows.every(row => row.percent === null));
+  assert.deepEqual(view.groups.map(group => [group.holdings.total, group.holdings.buyingPower]), [[400, 1200], [400, 0]]);
+  assert.deepEqual(view.groups[0].holdings.items.map(item => [item.name, item.ratio]), [["삼성전자", 75], ["SK하이닉스", 25]]);
+  assert.equal(view.groups[0].holdings.unvaluedCount, 1);
+  assert.deepEqual(view.groups[1].holdings.items.map(item => item.ratio), [100]);
+  const unscoped = allocationView(liveAllocationAccounts(accounts, [...positions, { ...positions[1], symbol: "OTHER", account: undefined }]), { groupBy: "account" });
+  assert.ok(unscoped.groups.filter(group => group.currency === "KRW").every(group => !group.holdings));
+  assert.equal(unscoped.groups.find(group => group.currency === "USD").holdings.total, 400);
 });
 
 test("Toss unverified or expired accounts use safe lookup guidance and never expose an amount", () => {
@@ -162,6 +171,7 @@ test("Toss unverified or expired accounts use safe lookup guidance and never exp
   assert.deepEqual(view.groups.map(group => group.observationStatus), ["error", "stale"]);
   assert.deepEqual(view.groups.map(group => group.reason), accounts.map(account => account.detail));
   assert.ok(view.groups.every(group => group.total === null));
+  assert.ok(view.groups.every(group => !group.holdings));
   assert.equal(view.holdingsComplete, false);
 });
 

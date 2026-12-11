@@ -10,20 +10,21 @@ SETTINGS = {"TOSS_CLIENT_ID": "fixture-client", "TOSS_CLIENT_SECRET": "fixture-s
 
 
 class ReadOnlyToss:
-    def __init__(self, usd_error=None):
+    def __init__(self, usd_error=None, *, account_no="90001234"):
         self.usd_error = usd_error
+        self.account_no = account_no
         self.calls = []
 
     def accounts(self):
         self.calls.append("accounts")
-        return [{"accountSeq": 7, "accountNo": "90001234", "accountType": "BROKERAGE"}]
+        return [{"accountSeq": 7, "accountNo": self.account_no, "accountType": "BROKERAGE"}]
 
     def holdings(self):
         self.calls.append("holdings")
         return {"items": [
-            {"symbol": symbol, "marketCountry": country, "currency": currency, "quantity": "1",
+            {"symbol": symbol, "name": name, "marketCountry": country, "currency": currency, "quantity": "1",
              "marketValue": {"amount": "50"}, "averagePurchasePrice": "40", "lastPrice": "50"}
-            for symbol, country, currency in (("005930", "KR", "KRW"), ("AAPL", "US", "USD"))
+            for symbol, name, country, currency in (("005930", "삼성전자", "KR", "KRW"), ("AAPL", "Apple Inc.", "US", "USD"))
         ]}
 
     def buying_power(self, currency):
@@ -79,12 +80,43 @@ class TossAccountDisplayTests(unittest.TestCase):
         current_accounts = toss_allocation_accounts(cache, SETTINGS, maximum_age_seconds=60)
         current_positions = toss_scoped_display_positions(positions, cache["positions"], current_accounts)
         self.assertEqual([row["account"] for row in current_positions], ["토스증권 ••••1234"] * 2)
+        self.assertEqual([row["name"] for row in current_positions], ["삼성전자", "Apple Inc."])
         updated_settings = {**SETTINGS, "TOSS_ACCOUNT_SEQ": "8"}
         switched = toss_allocation_accounts(cache, updated_settings, maximum_age_seconds=60)
         self.assertTrue(all(not row["account_identity_verified"] and row["broker_available_cash_value"] is None for row in switched))
         self.assertTrue(all(row["lookup_status"] == "unknown" and not row["observed_at"] for row in switched))
         self.assertEqual(toss_scoped_display_positions(positions, cache["positions"], switched), positions)
         self.assertNotIn("1234", str(switched))
+
+    def test_verified_account_with_no_displayable_suffix_keeps_holding_label_and_name(self):
+        api = ReadOnlyToss(account_no="fixture-account-without-numeric-suffix")
+        cache = observation_cache(account_snapshot(api, SETTINGS, allow_partial_buying_power=True))
+        accounts = toss_allocation_accounts(cache, SETTINGS, maximum_age_seconds=60)
+        positions = [{"broker_id": "toss", "symbol": "AAPL", "currency": "USD",
+                      "broker_qty_value": 1.0, "broker_value": 50.0}]
+        scoped = toss_scoped_display_positions(positions, cache["positions"], accounts)
+        self.assertEqual(scoped, [{**positions[0], "account": "토스증권 종합매매 계좌", "name": "Apple Inc."}])
+        self.assertNotIn(api.account_no, str(scoped))
+
+    def test_ambiguous_wrong_or_changed_positions_do_not_receive_observation_scope(self):
+        cache = observation_cache(account_snapshot(ReadOnlyToss(), SETTINGS, allow_partial_buying_power=True))
+        accounts = toss_allocation_accounts(cache, SETTINGS, maximum_age_seconds=60)
+        holding = cache["positions"][0]
+        position = {"broker_id": "toss", "symbol": "005930", "currency": "KRW",
+                    "broker_qty_value": 1.0, "broker_value": 50.0}
+        wrong_label = {**holding, "account": "토스증권 ••••9999"}
+        cases = (
+            (position, [wrong_label]),
+            (position, [holding, wrong_label]),
+            (position, [holding, holding]),
+            (position, [{**holding, "currency": "USD"}]),
+            ({**position, "account": "토스증권 ••••9999"}, [holding]),
+            ({**position, "broker_qty_value": 2.0}, [holding]),
+            ({**position, "broker_value": 51.0}, [holding]),
+        )
+        for candidate, observed in cases:
+            with self.subTest(candidate=candidate, observed=observed):
+                self.assertEqual(toss_scoped_display_positions([candidate], observed, accounts), [candidate])
 
     def test_missing_setup_and_stale_read_have_distinct_safe_reasons(self):
         self.assertEqual(toss_allocation_accounts({}, {}, maximum_age_seconds=60), [])
