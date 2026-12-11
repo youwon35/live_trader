@@ -1,9 +1,12 @@
 import * as React from "react";
+import { createOperationPreviewTable } from "../../../packages/design/operation-preview.js";
+import "../../../packages/design/operation-preview.css";
 import {
   applyPortfolioCapitalChange, isApiConnectionFailure, isApiRequestTimeout,
   listPortfolioCapitalGrants, previewPortfolioCapitalChange,
 } from "./api.js";
 
+const PreviewTable = createOperationPreviewTable(React);
 const labels = { INCREASE: "증액", RECALL: "일부 회수", CLOSE: "종료", TRANSFER: "배정 간 이전" };
 const emptyDraft = { event: "INCREASE", sourceId: "", sourceQuote: "", destinationId: "", destinationQuote: "" };
 
@@ -206,10 +209,8 @@ export default function CapitalGrantAdjustmentPanel() {
     {review && <section className="capital-adjustment-review" aria-label="검증된 변경 내역">
       <strong>{labels[review.event]} 검토 결과</strong>
       <small>검토 만료 <time dateTime={review.expiresAt}>{new Date(review.expiresAt).toLocaleTimeString("ko-KR", { timeZone: "Asia/Seoul" })}</time></small>
-      <ul className="capital-adjustment-grants">
-        {review.changes.map((line) => <li key={line.grantId}><strong>{grantLabel(line)}</strong>
-          <span>{line.beforeQuote} → {line.afterQuote} USDT</span></li>)}
-      </ul>
+      <PreviewTable title="배정 전후 금액" columns={["배정", "현재 (USDT)", "변경 후 (USDT)"]}
+        rows={review.changes.map(line => ({ key: line.grantId, cells: [grantLabel(line), line.beforeQuote, line.afterQuote] }))} />
       <button className="primary-button" type="button" disabled={Boolean(busy)} onClick={apply}>
         {busy === "apply" ? "반영 확인 중…" : needsConfirmation ? "같은 검토 결과 확인" : "확인한 배정 변경 반영"}
       </button>

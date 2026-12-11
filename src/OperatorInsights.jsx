@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { createOperationPreviewTable } from "../../../packages/design/operation-preview.js";
+import "../../../packages/design/operation-preview.css";
 import { request } from './api';
 import { amount, stamp, preflightDelta, noOrderReasons, stopEffects, reconciliationEvidence, feeEvidence, capitalAllowance, deploymentChanges, orderInvestigation } from './operatorInsights';
 import './OperatorInsights.css';
@@ -12,6 +14,7 @@ function InlineDisclosure({ children, open = false, onToggle, ...props }) {
     <div id={id} hidden={!expanded}>{nodes.filter(node => node !== summary)}</div>
   </section>;
 }
+const PreviewTable = createOperationPreviewTable(React);
 const stateName = value => ({ MONITOR: '관찰', SMALL_LIVE: '제한 실거래', FULL_LIVE: '실전 운용', STARTING: '시작 중', RUNNING: '실행 중', DEGRADED: '확인 필요', DRAINING: '정리 중', STOPPING: '중지 중', STOPPED: '중지', FILLED: '체결 완료', PARTIALLY_FILLED: '부분 체결', ACKNOWLEDGED: '접수됨', CANCELED: '취소됨', UNKNOWN: '미확정' })[String(value || '').toUpperCase()] || value || '미확인';
 const hash = value => value ? String(value).slice(0, 12) : '미확인';
 function useReview(scope, token, enabled=true) {
@@ -221,7 +224,9 @@ function DeploymentBudgetReview({ deploymentId }) {
       </>}
       {transfer && <div role="status">
         <p>가용 현금 기준 {transfer.quoteBasis} USDT{transfer.quoteBasisObservedAt && ` (${stamp(transfer.quoteBasisObservedAt)})`} · 유효기간 {stamp(transfer.expiresAt)}</p>
-        <ul>{transfer.changes.map(row => <li key={row.grantId}>{row.mandateId} · {row.beforeQuote} → {row.afterQuote} USDT{row.grantRevision != null && ` · 배정 리비전 ${row.grantRevision} · 승인 한도 ${row.operatingMaxQuote} USDT`}</li>)}</ul>
+        <PreviewTable title="계획의 배정 전후 금액" columns={["운용 계획", "현재 (USDT)", "변경 후 (USDT)", "배정 리비전", "승인 한도 (USDT)"]}
+          rows={transfer.changes.map(row => ({ key: row.grantId, cells: [row.mandateId, row.beforeQuote, row.afterQuote,
+            row.grantRevision ?? "미확인", row.operatingMaxQuote ?? "미확인"] }))} />
         {transfer.applied ? <p>공용 운용 한도 재배정 완료</p> : <button className="secondary-button" type="button" disabled={busy} onClick={() => transferAction(true)}>표시된 두 운용 한도 재배정 확정</button>}
       </div>}
       <small>같은 Binance 현물 계좌에서 이미 승인된 Live 배정만 재조정합니다. 거래 이력이 있는 배정에서 회수하려면 별도 증빙이 필요합니다.</small>

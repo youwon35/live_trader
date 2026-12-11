@@ -20,7 +20,10 @@ import "./MonitorWorkspace.css";
 import { createNestedTabs } from "../../../packages/design/nested-tabs.js";
 import { createVisibleStatusPoll } from "./visibleStatusPoll.js";
 import { ordinaryRuntimeActive } from "./statusTruth.js";
+import { createOperationPreviewTable } from "../../../packages/design/operation-preview.js";
+import "../../../packages/design/operation-preview.css";
 
+const PreviewTable = createOperationPreviewTable(React);
 const MonitorTabs = createNestedTabs(React);
 const MONITOR_TABS = Object.freeze([
   { id: "ordinary", label: "실행 중인 전략과 거래소" },
@@ -35,13 +38,13 @@ const kindLabel = (kind) => kind === "portfolio" ? "포트폴리오" : "인스�
 const compactHash = (value) => value ? `${value.slice(0, 10)}…${value.slice(-6)}` : "원본 해시 없음";
 const remainingTime = (seconds) => `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
 const futuresPrice = (value) => value === null || value === undefined || value <= 0 ? "미확인" : `${new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 8 }).format(value)} USDT`;
-const preparedTargetText = (target) => [
+const preparedTargetCells = (target) => [
   sanitizeShortLiveText(target.label || target.selectionKey || target.id || "선택 대상"),
   (Array.isArray(target.routes) && target.routes.length ? target.routes : [target.route]).filter(Boolean)
     .map((id) => SHORT_LIVE_ROUTES.find((route) => route.id === id)?.label || sanitizeShortLiveText(id)).join(" / "),
   (Array.isArray(target.timeframes) && target.timeframes.length ? target.timeframes : [target.timeframe]).filter(Boolean)
     .map(sanitizeShortLiveText).join(" / "),
-].filter(Boolean).join(" · ");
+].map(item => item || "미확인");
 
 function Blockers({ values = [], label = "진행을 막는 사유" }) {
   const rows = [...new Set(values)];
@@ -490,7 +493,12 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
         </details>
         {visiblePreparation.futuresPolicy && <p>확정 선물 범위: {visiblePreparation.futuresPolicy.leverage}배 · 격리 · 보호 손절 가격 거리 {visiblePreparation.futuresPolicy.stopLossPercent}%</p>}
         {visiblePreparation.executionModelBinding && <div className="short-live-meta"><strong>증거금 예산 기준 · 적용 {visiblePreparation.executionModelBinding.executionLeverage}배 · 원본 허용 상한 {visiblePreparation.executionModelBinding.maxLeverageMultiplier == null ? "미지정 (거래소 한도 별도 확인)" : `${visiblePreparation.executionModelBinding.maxLeverageMultiplier}배`}</strong>
-          {visiblePreparation.brokerReadiness.flatMap(row => row.executionAccounting?.previews || []).map(row => <p key={row.symbol}>{row.symbol} · 거래소 적용 {row.exchangeLeverage}배 / 종목 최대 {row.exchangeSymbolMaximumLeverage}배 · 배정 자금 (증거금＋비용) {money(row.capitalBudgetKrw)} · 예상 초기증거금 {money(row.initialMarginKrw)} · 명목 {money(row.positionNotionalKrw)} · 진입 수수료 {money(row.entryFeeEstimateKrw)} · 청산·펀딩 예비금 {money(row.costReserveKrw)}<small>현재 가격의 수량 반올림 전 추정치입니다.</small></p>)}
+          <PreviewTable title="선물 증거금·비용 추정" columns={["종목", "적용 / 최대 배수", "배정 자금", "초기증거금", "명목", "진입 수수료", "청산·펀딩 예비금"]}
+            rows={visiblePreparation.brokerReadiness.flatMap(row => row.executionAccounting?.previews || []).map(row => [
+              row.symbol, `${row.exchangeLeverage}배 / ${row.exchangeSymbolMaximumLeverage}배`, money(row.capitalBudgetKrw),
+              money(row.initialMarginKrw), money(row.positionNotionalKrw), money(row.entryFeeEstimateKrw), money(row.costReserveKrw),
+            ])} />
+          <small>현재 가격의 수량 반올림 전 추정치입니다.</small>
         </div>}
         {visiblePreparation.executionModelBinding?.overrideRequired && <p className="short-live-error" role="status">선택 원본은 이 실제 거래 모형·배수로 검증된 증거가 없습니다. 아래 한 번의 시작 동의는 원본·적용 배수를 묶은 별도 기능시험에만 적용되며, 이전 Backtest/Paper 통과 결과를 재승인하지 않습니다.</p>}
         {!active && <div className={`short-live-expiry ${preparationValid ? "" : "is-expired"}`}><Clock3 size={17} /><span>{preparationValid ? `준비 유효시간 ${remainingTime(preparationWindow.remainingSeconds)} 남음` : preparationWindow.status === "EXPIRED" ? "준비 유효시간 만료 · 무주문 준비 검사를 다시 실행해 주세요." : "준비 유효시간 미확인 · 무주문 준비 검사가 필요합니다."}<small>유효 기한 {date(visiblePreparation.expiresAt)} · 시작 시 서버에서 다시 확인합니다.</small></span></div>}
@@ -501,7 +509,8 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
         <p>아래 버튼을 누르면 지금 확인한 거래소·전략·시간·한도로 실거래 시작에 동의합니다. 주문은 전략 신호와 거래소 조건이 충족될 때 전송됩니다.</p>
         {visiblePreparation && <>
           <p>준비된 시험: {visiblePreparation.durationHours}시간 · 거래소별 자본 상한 {money(visiblePreparation.budgetKrwPerBroker)} · 손실 중단 기준 {money(visiblePreparation.lossKrwPerBroker)}</p>
-          <ul>{visiblePreparation.targets.map((target, index) => <li key={`${target.selectionKey || target.id}:${index}`}>{preparedTargetText(target)}</li>)}</ul>
+          <PreviewTable title="동의할 시험 대상" columns={["전략", "거래 경로", "봉 주기"]}
+            rows={visiblePreparation.targets.map(preparedTargetCells)} />
           {visiblePreparation.executionModelBinding?.overrideRequired && <p>동의 범위에 원본 검증 모형과 다른 기능시험 조건 적용이 포함됩니다.</p>}
           <small>Binance 현물·선물은 같은 한도를 공유합니다. 급변·체결 지연으로 손실 중단 기준을 넘을 수 있습니다.</small>
         </>}

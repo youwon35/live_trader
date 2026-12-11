@@ -3,7 +3,10 @@ import { request } from "./api.js";
 import { useProgressLogTail } from "./useProgressLogTail.js";
 import { signalDiagnostics } from "./signalDiagnostics.js";
 import "./TossCashOperationPanel.css";
+import { createOperationPreviewTable } from "../../../packages/design/operation-preview.js";
+import "../../../packages/design/operation-preview.css";
 
+const PreviewTable = createOperationPreviewTable(React);
 const base = "/api/toss/operation/";
 const labels = { IDLE: "준비 전", PREPARING: "주문 없이 준비 중", PREPARED: "준비 완료", PREPARATION_FAILED: "준비 확인 필요", RUNNING: "토스 현금 운용 중", STOPPING: "소유 주문 정리 중", STOPPED: "종료·대조 완료", STOPPED_WITH_ERROR: "오류를 남기고 종료", RECOVERY_REQUIRED: "이전 운용 대조 필요", RECONCILIATION_REQUIRED: "소유 주문·보유분 확인 필요", CLOSING: "이번 운용 보유분 매도 중" };
 const reasons = {
@@ -386,9 +389,9 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
             <header><strong>{runLabel}</strong><span>{row?.accountLabel || "계좌 미확인"}</span>
               <span>{tossTime(row?.startedAt) || "시작 시각 기록 없음"}</span>
               <span>미확정 주문 {Number.isSafeInteger(row?.unresolvedOrders) ? `${row.unresolvedOrders}건` : "미확인"}</span></header>
-            {row?.positions?.length > 0 && <ul aria-label="운용 보유 주식">{row.positions.map(position =>
-              <li key={position.strategyInstanceId}>{position.symbol} · {displayQuantity(position.quantity) ?? "수량 미확인"}주</li>
-            )}</ul>}
+            {row?.positions?.length > 0 && <PreviewTable title="운용 보유 주식" columns={["종목", "보유 수량 (주)"]}
+              rows={row.positions.map(position => ({ key: position.strategyInstanceId,
+                cells: [position.symbol, displayQuantity(position.quantity) ?? "미확인"] }))} />}
             {!canClose && <p className="muted">{row?.unresolvedOrders > 0 ? "미확정 소유 주문을 먼저 대조하세요." : "이 운용의 매도 가능 수량을 확인해 주세요."}</p>}
             <button disabled={busy} onClick={() => act("recover", { ownerId: owner, cancelOwnedOrders: true })}>소유 주문 대조·미체결 취소</button>
             <details className="ts-disclosure" onToggle={(event) => {
