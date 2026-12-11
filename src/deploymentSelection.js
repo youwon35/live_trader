@@ -151,7 +151,7 @@ function optionBaseLabel(strategy) {
   return `${portfolio} · ${symbol} ${timeframe} · ${name} · 저장본: ${stageLabel} · 배포: ${liveDeploymentLifecycleLabel(strategy)}${needsLiveCheck ? " · 실거래 점검 필요" : ""}`;
 }
 
-export function buildCurrentDeploymentOptions(strategies = [], { pinnedDeploymentIds = [] } = {}) {
+export function buildCurrentDeploymentOptions(strategies = [], { pinnedDeploymentIds = [], includeReviewOnly = false } = {}) {
   const pinned = new Set((pinnedDeploymentIds || []).map((item) => String(item || "").trim()).filter(Boolean));
   const unique = new Map();
 
@@ -160,10 +160,12 @@ export function buildCurrentDeploymentOptions(strategies = [], { pinnedDeploymen
     const id = strategyDeploymentIdentity(strategy);
     if (!id) continue;
     const isPinned = pinned.has(id);
-    if (!isPinned && (isTerminalDeployment(strategy) || !isLiveWorkspaceCandidate(strategy))) continue;
+    const reviewOnly = isTerminalDeployment(strategy) || !isLiveWorkspaceCandidate(strategy);
+    const registered = strategy.deployment_source === "deployment-registry" || Boolean(strategy.deployment_id && strategy.deployment_revision);
+    if (!isPinned && reviewOnly && !(includeReviewOnly && registered)) continue;
     const current = unique.get(id);
     if (!current || candidateScore(strategy, isPinned) > candidateScore(current.strategy, current.pinned)) {
-      unique.set(id, { id, strategy, pinned: isPinned });
+      unique.set(id, { id, strategy, pinned: isPinned, ...(includeReviewOnly ? { reviewOnly } : {}) });
     }
   }
 

@@ -23,6 +23,10 @@ from .functional_http_session import (
     FunctionalHttpSessionError,
     normalize_loopback_bind_host,
 )
+from .runtime_action_receipts import (
+    REQUEST_ID_HEADER, RuntimeActionReceiptError, RuntimeActionReceipts,
+    exact_runtime_request_id, runtime_action_scope,
+)
 from trading_runtime.artifact_metadata import ArtifactMetadataStore
 from trading_runtime.http_mutation import MutationRequestError, read_mutation_object
 from trading_runtime.order_coordination import CoordinationError, OrderCoordinator
@@ -79,6 +83,7 @@ _FUNCTIONAL_STATUS_PATHS = frozenset(
         "/api/toss/operation/status", "/api/toss/operation/catalog", "/api/toss/operation/preferences",
         "/api/short-live-tests/snapshot",
         "/api/runtime/batches/status",
+        "/api/runtime/action-receipt",
         "/api/notification-center/state",
         "/api/data-maintenance/status",
         "/api/short-live-tests/catalog",
@@ -569,6 +574,9 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
         if parsed.path in _FUNCTIONAL_STATUS_PATHS and not self._authorize_functional_http(
             require_origin=False
         ):
+            return
+        if parsed.path == "/api/runtime/action-receipt":
+            self._respond_runtime_action_receipt(parsed)
             return
         if parsed.path == "/api/data-maintenance/status":
             query = parse_qs(parsed.query, keep_blank_values=True)
@@ -1238,48 +1246,7 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             self.send_json(state.runtime_batch_request(parsed.path.rsplit("/", 1)[-1], payload))
             return
         if parsed.path == "/api/runtime/start":
-            # An optional UI diagnostic note does not add execution authority.
-            # Its freshness/scope must still be true if the caller includes it.
-            if "marketGapPreparationId" in payload:
-                selection = {key: str(payload.get(key) or "") for key in (
-                    "profile_id", "mode", "portfolio_id", "deployment_id", "strategy_id")}
-                if not state.public_market_gap_start_note_current(payload["marketGapPreparationId"], selection):
-                    self.send_json({"ok": False, "reason": "선택한 구성의 체결 공백 점검이 변경됐거나 오래됐습니다. 다시 점검해 주세요.", "runtimeStarted": False, "brokerSubmissionPerformed": False})
-                    return
-            requested_purpose = str(
-                payload.get("execution_purpose")
-                or payload.get("executionPurpose")
-                or ""
-            ).strip().upper()
-            if requested_purpose == state.FUNCTIONAL_TEST_EXECUTION_PURPOSE:
-                self.send_json(
-                    {
-                        "ok": False,
-                        "reason": (
-                            "FUNCTIONAL_TEST runtime은 /api/functional-test/start "
-                            "전용 2단계 확인 경로만 사용할 수 있습니다."
-                        ),
-                        "runtimeStarted": False,
-                        "brokerSubmissionPerformed": False,
-                    }
-                )
-                return
-            self.send_json(state.start_continuous_runtime(
-                str(payload.get("profile_id", "stock")),
-                str(payload.get("mode", "MONITOR")),
-                str(payload.get("portfolio_id", "")),
-                str(payload.get("deployment_id", "")),
-                str(payload.get("strategy_id", "")),
-                requested_purpose,
-                (
-                    dict(payload.get("functional_test_context"))
-                    if isinstance(payload.get("functional_test_context"), dict)
-                    else dict(payload.get("functionalTestContext"))
-                    if isinstance(payload.get("functionalTestContext"), dict)
-                    else None
-                ),
-                safety_confirmation=(dict(payload["safety_confirmation"]) if isinstance(payload.get("safety_confirmation"), dict) else None),
-            ))
+            self._dispatch_runtime_action(parsed, payload, lambda: self._runtime_start_response(payload))
             return
         if parsed.path == "/api/runtime/kis-stop-and-reconcile":
             if (not isinstance(payload, dict) or set(payload) != {"profile_id", "runtime_id", "deployment_id"}
@@ -1288,11 +1255,13 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
                     for key in ("runtime_id", "deployment_id"))):
                 self.send_json({"ok": False, "reason": "kis-stop-and-reconcile-exact-stock-runtime-required", "runtimeStopped": False})
                 return
-            self.send_json(state.stop_continuous_runtime("stock", runtime_id=payload["runtime_id"],
-                deployment_id=payload["deployment_id"], cleanup_requested=True))
+            self._dispatch_runtime_action(parsed, payload, lambda: state.stop_continuous_runtime(
+                "stock", runtime_id=payload["runtime_id"], deployment_id=payload["deployment_id"],
+                cleanup_requested=True,
+            ))
             return
         if parsed.path == "/api/runtime/stop":
-            self.send_json(state.stop_continuous_runtime(
+            self._dispatch_runtime_action(parsed, payload, lambda: state.stop_continuous_runtime(
                 str(payload.get("profile_id", "")),
                 runtime_id=str(payload.get("runtime_id", "")),
                 deployment_id=str(payload.get("deployment_id", "")),
@@ -1379,6 +1348,89 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             )))
             return
         self.send_error(404, "Unknown API endpoint")
+
+    @staticmethod
+    def _runtime_start_response(payload):
+        # A diagnostic note must still match the exact current selection.
+        if "marketGapPreparationId" in payload:
+            selection = {key: str(payload.get(key) or "") for key in (
+                "profile_id", "mode", "portfolio_id", "deployment_id", "strategy_id")}
+            if not state.public_market_gap_start_note_current(payload["marketGapPreparationId"], selection):
+                return {"ok": False, "reason": "선택한 구성의 체결 공백 점검이 변경됐거나 오래됐습니다. 다시 점검해 주세요.",
+                        "runtimeStarted": False, "brokerSubmissionPerformed": False}
+        requested_purpose = str(payload.get("execution_purpose") or payload.get("executionPurpose") or "").strip().upper()
+        if requested_purpose == state.FUNCTIONAL_TEST_EXECUTION_PURPOSE:
+            return {"ok": False, "reason": "FUNCTIONAL_TEST runtime은 /api/functional-test/start 전용 2단계 확인 경로만 사용할 수 있습니다.",
+                    "runtimeStarted": False, "brokerSubmissionPerformed": False}
+        context = payload.get("functional_test_context")
+        if not isinstance(context, dict):
+            context = payload.get("functionalTestContext")
+        confirmation = payload.get("safety_confirmation")
+        return state.start_continuous_runtime(
+            str(payload.get("profile_id", "stock")), str(payload.get("mode", "MONITOR")),
+            str(payload.get("portfolio_id", "")), str(payload.get("deployment_id", "")),
+            str(payload.get("strategy_id", "")), requested_purpose,
+            dict(context) if isinstance(context, dict) else None,
+            safety_confirmation=dict(confirmation) if isinstance(confirmation, dict) else None,
+        )
+
+    def _dispatch_runtime_action(self, parsed, payload, perform):
+        headers = getattr(self, "headers", None)
+        request_ids = headers.get_all(REQUEST_ID_HEADER, []) if headers is not None else []
+        if not request_ids:
+            self.send_json(perform())
+            return
+        receipts = RuntimeActionReceipts(SETTINGS_DIR / "runtime-action-receipts-v1.sqlite3")
+        try:
+            if len(request_ids) != 1 or self.path != parsed.path:
+                raise RuntimeActionReceiptError("EXACT_RUNTIME_REQUEST_ID_REQUIRED")
+            request_id = exact_runtime_request_id(request_ids[0])
+            scope = runtime_action_scope(parsed.path.rsplit("/", 1)[1], payload)
+            claimed, receipt = receipts.claim(request_id, scope)
+        except RuntimeActionReceiptError as exc:
+            status = 409 if str(exc) == "RUNTIME_ACTION_RECEIPT_SCOPE_MISMATCH" else 400
+            self.send_json({"ok": False, "reasonCode": str(exc)}, status=status)
+            return
+        except (OSError, sqlite3.Error, ValueError):
+            self.send_json({"ok": False, "reasonCode": "RUNTIME_ACTION_RECEIPTS_UNAVAILABLE"}, status=503)
+            return
+        if not claimed:
+            self.send_json({"ok": False, "reasonCode": "RUNTIME_ACTION_RECEIPT_ALREADY_EXISTS", "receipt": receipt}, status=409)
+            return
+        try:
+            result = perform()
+        except Exception:
+            result = {"ok": False, "reasonCode": "RUNTIME_ACTION_RESULT_UNCONFIRMED"}
+            try:
+                receipts.complete(request_id, None)
+            except (OSError, sqlite3.Error, RuntimeActionReceiptError):
+                pass  # The earlier claim is still visible and cannot be reused.
+            self.send_json(result, status=503)
+            return
+        try:
+            receipts.complete(request_id, result)
+        except (OSError, sqlite3.Error, RuntimeActionReceiptError):
+            # A missing receipt does not undo or authorize redoing the existing operation.
+            result = {**result, "receiptStatus": "UNKNOWN"} if isinstance(result, dict) else result
+        self.send_json(result)
+
+    def _respond_runtime_action_receipt(self, parsed):
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        try:
+            ids = query.get("requestId", [])
+            if set(query) != {"requestId"} or len(ids) != 1:
+                raise RuntimeActionReceiptError("EXACT_RUNTIME_REQUEST_ID_REQUIRED")
+            request_id = exact_runtime_request_id(ids[0])
+            receipt = RuntimeActionReceipts(SETTINGS_DIR / "runtime-action-receipts-v1.sqlite3").lookup(request_id)
+        except RuntimeActionReceiptError as exc:
+            self.send_json({"ok": False, "reasonCode": str(exc)}, status=400)
+        except (OSError, sqlite3.Error, ValueError):
+            self.send_json({"ok": False, "reasonCode": "RUNTIME_ACTION_RECEIPTS_UNAVAILABLE"}, status=503)
+        else:
+            if receipt is None:
+                self.send_json({"ok": False, "reasonCode": "RUNTIME_ACTION_RECEIPT_NOT_FOUND"}, status=404)
+                return
+            self.send_json({"ok": True, "receipt": receipt})
 
     def do_OPTIONS(self) -> None:
         parsed = urlparse(self.path)

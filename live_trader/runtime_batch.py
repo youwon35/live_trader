@@ -277,12 +277,18 @@ class RuntimeBatchService:
             runtimes = observed.get("runtimes", {}) if isinstance(observed, Mapping) else {}
         except Exception:
             runtimes = {}
+        expired = self.clock() >= datetime.fromisoformat(group["expiresAt"].replace("Z", "+00:00"))
         rows = []
         for member in group["members"]:
             scope = (member.get("binding") or {}).get("scope", {})
             runtime_id = scope.get("runtimeScopeId", "")
             actual = runtimes.get(runtime_id)
             status = member["status"]
+            reason = member["reasonCode"]
+            if status == "PREPARED" and not member["attempted"] and expired:
+                claim = self.root / f"claim-{group['batchId']}-{member['memberId']}.json"
+                if not claim.exists():
+                    status, reason = "EXPIRED", "BATCH_PREPARATION_EXPIRED"
             observation = None
             if isinstance(actual, Mapping) and actual.get("runtimeScopeId") == runtime_id:
                 observation = {key: deepcopy(actual.get(key)) for key in (
@@ -297,7 +303,7 @@ class RuntimeBatchService:
             rows.append({"memberId": member["memberId"], "selection": deepcopy(member["selection"]),
                          "runtimeId": runtime_id, "brokerId": scope.get("brokerId", ""),
                          "capitalCurrency": scope.get("capitalCurrency", ""),
-                         "status": status, "reasonCode": member["reasonCode"],
+                         "status": status, "reasonCode": reason,
                          "attempted": member["attempted"], "runtimeObservation": observation})
         states = [row["status"] for row in rows]
         if states and all(state == "RUNNING" for state in states):
@@ -308,6 +314,8 @@ class RuntimeBatchService:
             status = "STARTING"
         elif "UNKNOWN" in states:
             status = "UNKNOWN"
+        elif "EXPIRED" in states:
+            status = "EXPIRED"
         elif all(state == "STOPPED" for state in states):
             status = "STOPPED"
         elif any(state == "BLOCKED" for state in states):

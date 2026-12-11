@@ -243,6 +243,48 @@ class DirectStrategyTests(unittest.TestCase):
         self.assertEqual('BTCUSDT', load_portfolio_runtime(self.root, 'portfolio-one').specs[0].symbol)
         self.assertEqual([], DeploymentStore(self.root).list())
 
+    def test_mixed_broker_portfolio_is_visible_without_enabling_registration(self):
+        source, portfolio = fixture(self.root, portfolio=True)
+        equity = qualify({**source, 'id': 'stock-source', 'name': '삼성전자 저장 전략',
+            'asset': 'STOCK', 'symbol': '005930', 'brokerId': 'kis', 'marketDataProvider': 'kis'})
+        template = seal_strategy_instance(runtime_instance_payload(
+            equity, artifact_reference(equity)['artifactHash'], 'stock-template',
+        ))
+        member = {**template, 'instanceId': 'stock-member', 'templateInstanceId': 'stock-template',
+            'sourceInstanceHash': assert_verified_strategy_instance(template)}
+        mixed = seal_portfolio_artifact({**portfolio, 'name': '비트코인·삼성전자',
+            'strategyInstances': [*portfolio['strategyInstances'], member]})
+        write(self.root/'stock.json', equity)
+        write(self.root/'strategy-instances/stock.json', template)
+        write(self.root/'portfolios/one.json', mixed)
+        self.assertEqual({spec.broker_id for spec in load_portfolio_runtime(self.root, 'portfolio-one').specs}, {'binance', 'kis'})
+
+        def assert_review(catalog):
+            self.assertNotIn('portfolio:portfolio-one', [row['candidateId'] for row in catalog['candidates']])
+            row = next(row for row in catalog['unavailable'] if row['candidateId'] == 'portfolio:portfolio-one')
+            self.assertEqual(row['name'], '비트코인·삼성전자')
+            self.assertIn('여러 거래소·증권사', row['reason'])
+            self.assertNotIn('identityHash', row)
+
+        assert_review(self.catalog())
+        with patch.object(service, 'load_portfolio_runtime', side_effect=ValueError('지원하지 않는 공유 현금 계약')):
+            assert_review(self.catalog())
+        with self.assertRaises(ValueError):
+            service.register({**self.request(), 'candidateId': 'portfolio:portfolio-one'}, roots=[self.root], settings=SETTINGS)
+        self.assertEqual([], DeploymentStore(self.root).list())
+
+    def test_unsupported_plugin_and_unverified_source_have_visible_reasons(self):
+        fixture(self.root, plugin='missing_plugin')
+        catalog = self.catalog()
+        self.assertEqual([], catalog['candidates'])
+        self.assertEqual('strategy:source-one', catalog['unavailable'][0]['candidateId'])
+        self.assertIn('지원하지 않는 실시간 전략 플러그인', catalog['unavailable'][0]['reason'])
+        value = json.loads((self.root/'source.json').read_text(encoding='utf-8'))
+        write(self.root/'copy.json', value)
+        catalog = self.catalog()
+        self.assertEqual([], catalog['candidates'])
+        self.assertIn('중복', catalog['unavailable'][0]['reason'])
+
     def test_same_bar_breakout_is_absent_from_live_catalog_and_rejects_old_standalone(self):
         source, _ = fixture(self.root, plugin="breakout")
         with self.assertRaisesRegex(ValueError, "같은 봉 진입·청산"):

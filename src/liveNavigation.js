@@ -8,30 +8,25 @@ export const LIVE_WORKSPACE_ROUTE_IDS = Object.freeze([
 ]);
 
 export function liveNavigationRoot(route) {
-  if (EXECUTION_TABS.some((tab) => tab.id === route)) return "automation";
+  if (isLiveOperationRoute(route)) return "automation";
   if (route === "audit") return "incidents";
-  if (route === LIVE_STARTUP_ROUTE) return "settings";
+  if ([LIVE_STARTUP_ROUTE, "functional-test"].includes(route)) return "settings";
   return LIVE_WORKSPACE_ROUTE_IDS.includes(route) ? route : "overview";
 }
 
 export function liveNavigationRoute(route) {
+  if (route === "gate") return "automation";
   return LIVE_WORKSPACE_ROUTE_IDS.includes(route) ? route : "overview";
 }
 
-const EXECUTION_TABS = Object.freeze([
-  Object.freeze({ id: "automation", label: "실행·중지" }),
-  Object.freeze({ id: "automation-batch", label: "여러 거래소 함께 실행" }),
-  Object.freeze({ id: "automation-toss", label: "토스 현금 운용" }),
-  Object.freeze({ id: "risk", label: "한도·안전장치" }),
-  Object.freeze({ id: "functional-test", label: "주문 연결 시험" }),
-]);
+export function isLiveOperationRoute(route) {
+  return ["gate", "automation", "automation-batch", "automation-toss", "risk"].includes(route);
+}
 const SETTINGS_TABS = Object.freeze([
   Object.freeze({ id: "settings", label: "연결·설정" }),
   Object.freeze({ id: LIVE_STARTUP_ROUTE, label: "프로그램 진단" }),
 ]);
 
 export function liveSectionTabs(route) {
-  const root = liveNavigationRoot(route);
-  if (root === "settings") return SETTINGS_TABS;
-  return root === "automation" ? EXECUTION_TABS : [];
+  return route === "settings" || route === LIVE_STARTUP_ROUTE ? SETTINGS_TABS : [];
 }

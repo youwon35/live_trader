@@ -18,6 +18,11 @@ from .account_profiles import direct_account_route_blocker, saved_account_profil
 
 SCHEMA = "DIRECT_BACKTESTER_V1"
 FIELDS = {"rootKey", "candidateId", "identityHash", "registryHash", "accountProfileId", "capitalPercent"}
+MIXED_BROKER_REASON = "여러 거래소·증권사가 포함된 포트폴리오는 하나의 운용으로 연결할 수 없습니다. 거래 경로별 운용을 따로 연결할 수 있습니다."
+
+
+class CatalogBlocker(ValueError):
+    """A verified source that is outside the current direct-connection scope."""
 
 
 def source_eligibility(source):
@@ -25,7 +30,7 @@ def source_eligibility(source):
     from trading_runtime.portfolio_runtime import _normalize_plugin
     supported = {"moving_average_cross", "rsi_revert", "breakout", "threshold_momentum", "strategy_builder_custom"}
     if _normalize_plugin(source.get("plugin") or source.get("pluginId") or "") not in supported:
-        raise ValueError("지원하지 않는 실시간 전략 플러그인입니다.")
+        raise CatalogBlocker("지원하지 않는 실시간 전략 플러그인입니다.")
     reference = artifact_reference(source)
     return strategy_runtime_eligibility(source, reference["artifactHash"])
 
@@ -58,11 +63,45 @@ def _research_blocker(sources, portfolio=None):
     return ""
 
 
-def _catalog(root):
+def _review_failure(unavailable, kind, artifact_id, items, error=None):
+    if unavailable is None:
+        return
+    source = items[0] if len(items) == 1 else {}
+    if error is None:
+        reason = "중복 또는 검증되지 않은 저장본입니다. Backtester에서 원본을 확인하세요."
+    elif isinstance(error, ValueError) and str(error).strip():
+        reason = str(error)
+    else:
+        reason = "구성 원본을 읽지 못했습니다. Backtester에서 저장본을 확인하세요."
+    name = source.get("name")
+    unavailable.append({"candidateId": f"{kind}:{artifact_id}",
+        "name": name.strip() if isinstance(name, str) and name.strip() else artifact_id, "reason": reason})
+
+
+def _mixed_portfolio_routes_for_review(root, portfolio):
+    """Review route identity without relaxing the production runtime loader."""
+    from trading_runtime.portfolio_runtime import _verify_portfolio_source_links
+    from trading_runtime.strategy_source_binding import resolve_strategy_source_route
+
+    try:
+        instances = {}
+        originals = _verify_portfolio_source_links(root, portfolio, verified_instances=instances)
+        routes = set()
+        for member in portfolio.get("strategyInstances") or []:
+            source_id = str(member.get("sourceStrategyId") or member.get("strategyId") or "").strip()
+            instance_id = str(member.get("templateInstanceId") or member.get("instanceId") or "").strip()
+            routes.add(resolve_strategy_source_route(originals[source_id], instances[instance_id])["brokerId"])
+        return len(routes) > 1
+    except (ValueError, KeyError, TypeError, OSError):
+        return False
+
+
+def _catalog(root, *, unavailable=None):
     sources = files._catalog(root, "strategy")
     rows = []
-    for items in sources.values():
+    for artifact_id, items in sources.items():
         if len(items) != 1 or not items[0]:
+            _review_failure(unavailable, "strategy", artifact_id, items)
             continue
         source = items[0]
         try:
@@ -73,19 +112,27 @@ def _catalog(root):
             rows.append({"candidateId": "strategy:" + ref["artifactId"], "name": source.get("name") or ref["artifactId"],
                          "strategy": source, "portfolio": None, "members": [member],
                          "researchBlocker": _research_blocker((source,))})
-        except (ValueError, KeyError, TypeError):
-            continue
-    for items in files._catalog(root, "portfolio").values():
+        except (ValueError, KeyError, TypeError) as exc:
+            _review_failure(unavailable, "strategy", artifact_id, items, exc)
+    for artifact_id, items in files._catalog(root, "portfolio").items():
         if len(items) != 1 or not items[0]:
+            _review_failure(unavailable, "portfolio", artifact_id, items)
             continue
         portfolio = items[0]
         try:
             from trading_runtime.lifecycle import resolve_artifact_lifecycle
             stage = resolve_artifact_lifecycle(portfolio)
             if stage["status"] in {"paused", "retired", "archived", "draft", "unknown"} or stage.get("conflicts"):
-                raise ValueError("Portfolio inactive")
+                raise CatalogBlocker("중지·보관됐거나 검증 상태를 확인할 수 없는 포트폴리오입니다.")
             ref = artifact_reference(portfolio)
-            runtime = load_portfolio_runtime(root, ref["artifactId"])
+            try:
+                runtime = load_portfolio_runtime(root, ref["artifactId"])
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                if unavailable is not None and _mixed_portfolio_routes_for_review(root, portfolio):
+                    raise CatalogBlocker(MIXED_BROKER_REASON) from exc
+                raise
+            if len({spec.broker_id for spec in runtime.specs}) > 1:
+                raise CatalogBlocker(MIXED_BROKER_REASON)
             members = []
             originals = []
             for spec in runtime.specs:
@@ -93,15 +140,15 @@ def _catalog(root):
                 original = files._exact_artifact(sources, spec.strategy_id, spec.artifact_hash)
                 originals.append(original)
                 members.append(_member(original, spec.strategy_instance_id, spec.symbol, spec.timeframe, spec.broker_id, spec.parameters))
-            if not members or len({item["brokerId"] for item in members}) != 1:
-                continue  # Account-scoped normal preflight cannot seal mixed-broker portfolios.
+            if not members:
+                raise CatalogBlocker("포트폴리오의 구성 전략을 확인하지 못했습니다.")
             from .native_shared_cash_rebalance import live_shared_cash_execution_blocker
             model_blocker = live_shared_cash_execution_blocker(portfolio.get("executionPolicy") or {}, runtime.specs)
             rows.append({"candidateId": "portfolio:" + ref["artifactId"], "name": portfolio.get("name") or ref["artifactId"],
                          "strategy": originals[0], "portfolio": portfolio, "members": members,
                          "researchBlocker": _research_blocker(originals, portfolio), "sharedCashBlocker": model_blocker})
-        except (ValueError, KeyError, TypeError, OSError):
-            continue
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            _review_failure(unavailable, "portfolio", artifact_id, items, exc)
     for row in rows:
         route_blocker = direct_account_route_blocker(row["members"][0]["brokerId"])
         row["blockReason"] = route_blocker or row.get("sharedCashBlocker") or row["researchBlocker"]
@@ -121,15 +168,18 @@ def list_candidates(*, roots=None, settings=None):
         if not root.exists():
             continue
         registry = files._registry(root)
-        for row in _catalog(root):
+        root_key = stable_sha256(str(root))
+        review_failures = []
+        for row in _catalog(root, unavailable=review_failures):
             if row["blockReason"]:
-                unavailable.append({"rootKey": stable_sha256(str(root)), "candidateId": row["candidateId"],
+                unavailable.append({"rootKey": root_key, "candidateId": row["candidateId"],
                     "name": row["name"], "reason": row["blockReason"]})
                 continue
-            candidates.append({"rootKey": stable_sha256(str(root)), "candidateId": row["candidateId"],
+            candidates.append({"rootKey": root_key, "candidateId": row["candidateId"],
                 "identityHash": row["identityHash"], "registryHash": stable_sha256(registry),
                 "name": row["name"], "members": row["members"], "brokerId": row["members"][0]["brokerId"],
                 "paperRequired": False})
+        unavailable.extend({"rootKey": root_key, **row} for row in review_failures)
     return {"ok": True, "candidates": candidates, "unavailable": unavailable,
             "accounts": saved_account_profiles(settings), "ordersSubmitted": 0}
 
@@ -169,7 +219,7 @@ def register(request, *, roots=None, settings=None, controls=None):
         deployment_id = "direct:" + binding["bindingHash"][:32]
         previous = store.get(deployment_id)
         if previous is not None:
-            raise ValueError("동일한 전략·계좌 설정이 이미 연결되어 있습니다. 운용 전략에서 선택하세요.")
+            raise ValueError("동일한 전략·계좌 설정이 이미 연결되어 있습니다. 자동매매의 내 운용에서 선택하세요.")
         from .paper_candidate_review import _review_execution_policies
         policies = _review_execution_policies(root, row["strategy"], row["portfolio"], account, controls or {})
         permissions = {**policies, "directExecutionBinding": binding,

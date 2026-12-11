@@ -19691,6 +19691,8 @@ def run_final_preflight(
         "reason": f"최종 점검 완료: hard stop {hard_stop_count}개, warning {warning_count}개",
         "preflight_snapshot": governance_preflight,
         "doctor_diagnostics": doctor_diagnostics,
+        "preflight_scope": doctor_data.get("preflight_scope"),
+        "preflight_checks": scoped_checks,
         "snapshot": snapshot(),
     }
 

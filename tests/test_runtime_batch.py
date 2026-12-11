@@ -126,6 +126,24 @@ class RuntimeBatchTests(unittest.TestCase):
             self.service.start_member(self.payload(batch))
         self.assertFalse(self.calls)
 
+    def test_exact_status_expires_only_members_without_a_claim(self):
+        batch = self.prepare("binance", "upbit", "kis")
+        self.failure = "unknown"
+        self.service.start_member(self.payload(batch))
+        # If a claim file exists without a clear in-memory result, expiry alone
+        # cannot supply evidence that the runtime was never dispatched.
+        uncertain = self.root / f"claim-{batch['batchId']}-{batch['members'][1]['memberId']}.json"
+        uncertain.write_text("")
+        self.now += timedelta(seconds=181)
+        files = list(self.root.glob("*"))
+        result = self.service.status(batch["batchId"])["batch"]
+        self.assertEqual([row["status"] for row in result["members"]], ["UNKNOWN", "PREPARED", "EXPIRED"])
+        self.assertFalse(result["members"][2]["attempted"])
+        self.assertEqual(result["members"][2]["reasonCode"], "BATCH_PREPARATION_EXPIRED")
+        self.assertEqual(result["scopeHash"], batch["scopeHash"])
+        self.assertEqual(sorted(files), sorted(self.root.glob("*")))
+        self.assertEqual(len(self.calls), 1)
+
     def test_binding_changed_after_prepare_cannot_inherit_authority(self):
         batch = self.prepare("binance")
         self.revision = "new-source-or-credentials"

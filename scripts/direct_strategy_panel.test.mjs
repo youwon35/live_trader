@@ -128,7 +128,7 @@ test("a successful save is preserved when list readback is unavailable", async (
   view.choose(0, "root-a:portfolio:alpha");
   view.choose(1, "account-kis");
   await view.button(1).props.onClick();
-  assert.match(view.render(), /전략과 계좌를 연결했습니다\. 운용 전략 목록을 다시 읽어 선택하세요/);
+  assert.match(view.render(), /전략과 계좌를 연결했습니다\. 내 운용 목록을 다시 읽어 선택하세요/);
   assert.match(view.render(), /role="alert"[^>]*>저장소 연결 확인/);
   assert.equal(view.button(1).props.disabled, true);
   assert.equal(writes, 1);
@@ -146,6 +146,28 @@ test("KIS standalone remains bindable for observation and the portfolio requirem
   view.choose(1, "account-kis");
   assert.match(view.render(), /KIS 실거래는 이 전략을 포함한 Backtester 포트폴리오를 연결하세요/);
   assert.equal(view.button(1).props.disabled, false);
+});
+
+test("unavailable saved sources show their reasons and cannot be used for a metadata write", async () => {
+  let writes = 0;
+  const view = harness({ api: {
+    getDirectStrategies: async () => ({ ok: true, candidates: [], accounts: [matchingAccount], unavailable: [
+      { rootKey: "root-a", candidateId: "portfolio:mix", name: "BTC·삼성전자", reason: "여러 거래소 혼합 구성 미지원" },
+      { rootKey: "root-a", candidateId: "strategy:plugin", name: "시험 전략", reason: "지원하지 않는 실시간 전략 플러그인입니다." },
+    ] }),
+    registerDirectStrategy: async () => { writes++; },
+  } });
+  await view.mountTwice();
+  const html = view.render();
+  assert.match(html, /저장본별 연결 차단 사유/);
+  assert.match(html, /BTC·삼성전자<\/th><td>여러 거래소 혼합 구성 미지원/);
+  assert.match(html, /지원하지 않는 실시간 전략 플러그인/);
+  assert.doesNotMatch(html, /연결할 저장본 없음/);
+  view.choose(0, "root-a:portfolio:mix");
+  view.choose(1, "account-kis");
+  assert.equal(view.button(1).props.disabled, true);
+  await view.button(1).props.onClick();
+  assert.equal(writes, 0);
 });
 
 test("post-registration readback waits for an in-progress account response before starting a fresh snapshot", async () => {

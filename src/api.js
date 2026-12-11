@@ -869,7 +869,7 @@ export async function startContinuousRuntime(
   portfolioId = "",
   deploymentId = "",
   strategyId = "",
-  { accountKey = profileId, label = "한국투자증권", brokerId = "", marketGapPreparationId = "", initializationOptions = null, batchContext = null } = {},
+  { accountKey = profileId, label = "한국투자증권", brokerId = "", marketGapPreparationId = "", initializationOptions = null, batchContext = null, beforeDispatch } = {},
 ) {
   const nativeKisStart = profileId === "stock" && brokerId !== "toss" && ["SMALL_LIVE", "FULL_LIVE"].includes(mode);
   const body = {
@@ -879,7 +879,7 @@ export async function startContinuousRuntime(
   if (marketGapPreparationId) body.marketGapPreparationId = marketGapPreparationId;
   if (nativeKisStart && initializationOptions !== null) body.initializationOptions = initializationOptions;
   const submitStart = async () => {
-    if (!batchContext) return request("/api/runtime/start", { method: "POST", body, timeoutMs: 30000 });
+    if (!batchContext) return request("/api/runtime/start", { method: "POST", body, timeoutMs: 30000, beforeDispatch });
     try {
       return await request("/api/runtime/batches/start-member", { method: "POST", body: {...batchContext, confirmed: true, ...(body.safety_confirmation ? {safety_confirmation: body.safety_confirmation} : {}), ...(body.marketGapPreparationId ? {marketGapPreparationId: body.marketGapPreparationId} : {})}, timeoutMs: 30000 });
     } catch (error) {
@@ -937,7 +937,11 @@ export function getRuntimeBatchStatus(batchId) {
   return request(`/api/runtime/batches/status?batchId=${encodeURIComponent(batchId)}`, {timeoutMs: 10000});
 }
 
-export async function stopContinuousRuntime(profileId = "", { runtimeId = "", deploymentId = "", brokerId = "" } = {}) {
+export function getRuntimeActionReceipt(requestId) {
+  return request(`/api/runtime/action-receipt?requestId=${encodeURIComponent(requestId)}`, { timeoutMs: 10000 });
+}
+
+export async function stopContinuousRuntime(profileId = "", { runtimeId = "", deploymentId = "", brokerId = "", beforeDispatch } = {}) {
   const reason = "실행 중지가 요청되어 준비를 취소했습니다.";
   if (!profileId && !runtimeId && !deploymentId) {
     void cancelAllMarketGapPreparations();
@@ -958,6 +962,7 @@ export async function stopContinuousRuntime(profileId = "", { runtimeId = "", de
     method: "POST",
     body: { profile_id: profileId, runtime_id: runtimeId, deployment_id: deploymentId },
     timeoutMs: 30000,
+    beforeDispatch,
   });
 }
 
@@ -991,6 +996,7 @@ export async function request(path, options = {}) {
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? API_DEFAULT_TIMEOUT_MS;
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  let dispatchedMutation = false;
   try {
     const method = options.method ?? "GET";
     const functionalHeaders = await new Promise((resolve, reject) => {
@@ -1008,9 +1014,12 @@ export async function request(path, options = {}) {
         });
     });
     controller.signal.throwIfAborted();
+    const runtimeRequestId = options.beforeDispatch?.();
+    dispatchedMutation = Boolean(runtimeRequestId);
     const response = await fetch(path, {
       method,
-      headers: { "Content-Type": "application/json", ...functionalHeaders },
+      headers: { "Content-Type": "application/json", ...functionalHeaders,
+        ...(runtimeRequestId ? { "X-Live-Runtime-Request-Id": runtimeRequestId } : {}) },
       credentials: "same-origin",
       body: ["GET", "HEAD"].includes(method.toUpperCase()) ? undefined : JSON.stringify(options.body ?? {}),
       signal: controller.signal,
@@ -1038,15 +1047,18 @@ export async function request(path, options = {}) {
     return result;
   } catch (error) {
     observeTaskError(path, options, taskStarted);
+    let failure = error;
     if (error?.name === "AbortError") {
       const seconds = Math.max(1, Math.round(timeoutMs / 1000));
-      throw new ApiRequestError(`API 응답 시간이 ${seconds}초를 초과했습니다.`, "TIMEOUT", { cause: error });
+      failure = new ApiRequestError(`API 응답 시간이 ${seconds}초를 초과했습니다.`, "TIMEOUT", { cause: error });
+    } else if (error instanceof TypeError) {
+      failure = new ApiRequestError("API 서버에 연결할 수 없습니다.", "NETWORK", { cause: error });
     }
-    if (error instanceof ApiRequestError) throw error;
-    if (error instanceof TypeError) {
-      throw new ApiRequestError("API 서버에 연결할 수 없습니다.", "NETWORK", { cause: error });
+    if (dispatchedMutation && failure instanceof Error
+      && (failure.code !== "HTTP" || failure.status >= 500)) {
+      failure.runtimeSubmissionOutcomeUnknown = true;
     }
-    throw error;
+    throw failure;
   } finally {
     window.clearTimeout(timeout);
   }

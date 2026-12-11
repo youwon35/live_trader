@@ -9,6 +9,7 @@ const diagnosticsOnly = process.env.LIVE_DIAGNOSTICS_ONLY === '1';
 const orderLayoutReview = process.argv.includes('--order-layout');
 const savedSearchReview = process.argv.includes('--saved-search-cleanup');
 const tossAllocationReview = process.argv.includes('--toss-allocation');
+const operationWorkspaceReview = process.argv.includes('--operation-workspace');
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -70,6 +71,7 @@ snapshot.strategies[0].artifactLifecycle = { status: 'backtested', source: 'life
 snapshot.strategies[0].artifact_reference = { artifactId: 'fixture-artifact', artifactHash: 'a'.repeat(64) };
 snapshot.strategies[0].deploymentLifecycle = { status: 'before-live-small', source: 'deployment-registry', updatedAt: '', history: [] };
 const originalStrategy = snapshot.strategies[0];
+originalStrategy.account_id = 'live-account:kis:fixture';
 const directCandidate = { rootKey: 'fixture-root', candidateId: 'portfolio:fixture', identityHash: 'fixture-identity',
   registryHash: 'fixture-registry', name: '합성 Backtester 포트폴리오', brokerId: 'kis', members: [{}], paperRequired: false };
 const directAccount = { profileId: 'fixture-account-kis', brokerId: 'kis', alias: '가상 KIS 계좌', maskedAccount: '••21' };
@@ -78,6 +80,11 @@ const directDeployment = { ...originalStrategy, name: directCandidate.name, stra
   deploymentLifecycle: { ...originalStrategy.deploymentLifecycle, status: 'backtested' }, live_small_eligible: true,
   live_eligible: true, paper_trader_verified: false, promotion: { stage: 'unknown' },
   direct_execution: { required: true, ready: true, binding: { brokerId: 'kis', portfolioArtifact: { artifactId: 'fixture' } } } };
+const cryptoAccount = 'live-account:binance:fixture';
+const operationA = { ...originalStrategy, account_id: cryptoAccount, strategy_id: 'fixture-strategy-a',
+  deployment_id: 'fixture-deployment-a', name: '시험 운용 A', broker_id: 'binance', asset: 'CRYPTO', symbol: 'BTCUSDT', timeframe: '1h' };
+const operationB = { ...operationA, strategy_id: 'fixture-strategy-b', deployment_id: 'fixture-deployment-b', name: '시험 운용 B' };
+const runtimeAId = 'runtime-fixture-operation-a';
 snapshot.automation_profiles = [{ id: 'stock', title: '화면 검증용 프로필', provider: 'kis', provider_label: 'KIS fixture', asset_scope: ['KR_STOCK'], broker_ids: ['kis'], strategy_count: 1, live_strategy_count: 0, ready: false, mode: 'MONITOR', enabled: false, detail: '브로커 연결 없는 화면 테스트', last_action: '대기' }];
 snapshot.continuous_runtime = { running: false, phase: 'STOPPED', profiles: {} };
 if (settingsReview) {
@@ -214,6 +221,8 @@ try {
     ];
   if (diagnosticsOnly) {
     configurations.unshift({ viewport: { width: 780, height: 800 }, theme: 'light', deviceScaleFactor: 1.5 });
+  } else if (operationWorkspaceReview) {
+    configurations.unshift({ viewport: { width: 780, height: 840 }, theme: 'light' });
   } else if (orderLayoutReview || savedSearchReview) {
     configurations.splice(0, configurations.length, ...[[1600, 1], [1280, 1.25], [1180, 1.5]].map(([width, deviceScaleFactor]) => ({ viewport: { width, height: 850 }, theme: 'dark', deviceScaleFactor })));
   } else if (settingsReview && process.env.LIVE_SETTINGS_NARROW === '1') {
@@ -221,6 +230,22 @@ try {
   }
   for (const {viewport,theme,deviceScaleFactor=1} of configurations) {
     snapshot.strategies = [originalStrategy];
+    if (operationWorkspaceReview) {
+      snapshot.strategies.push(operationA, operationB);
+      snapshot.automation_profiles = [snapshot.automation_profiles[0], { ...snapshot.automation_profiles[0], id: 'crypto', provider: 'upbit' }];
+      snapshot.continuous_runtime = { running: true, runtimes: { [runtimeAId]: {
+        profileId: 'crypto', running: true, phase: 'RUNNING', mode: 'MONITOR', brokerId: 'binance',
+        accountBindingId: cryptoAccount, deploymentId: operationA.deployment_id, strategyName: operationA.name,
+        engine: { barCount: 2, decisionCount: 1, recentCycles: [{ cycleId: 'operation-a-cycle', occurredAt: '2026-12-10T20:00:00Z',
+          decisions: [{ strategyId: operationA.strategy_id, signal: 'HOLD', reason: '운용 A 신호 기록', bar: { symbol: 'BTCUSDT' } }] }] },
+        dispatch: { recent: [{ command_id: 'operation-a-order-command' }] },
+      } } };
+      snapshot.orders = [{ order_id: 'operation-a-order', symbol: 'BTCUSDT', broker_id: 'binance', state: 'FILLED',
+        continuous_dispatch: { commandId: 'operation-a-order-command' }, side: 'BUY' },
+      { order_id: 'operation-b-order', symbol: 'BTCUSDT', broker_id: 'binance', state: 'REJECTED', side: 'SELL' }];
+      snapshot.execution_events = { recent: [{ event_id: 'operation-a-fill', order_id: 'operation-a-order', symbol: 'BTCUSDT',
+        broker_id: 'binance', state: 'filled', quantity: 2, price: 90000 }] };
+    }
     const context = await browser.newContext({ viewport, deviceScaleFactor, serviceWorkers: 'block' });
     await context.addInitScript(()=>{window.pywebview={api:{functional_http_session:async()=>({ok:true,available:true,csrfHeader:'X-LiveTrader-CSRF',csrfToken:'fixture-csrf-'.repeat(4)})}};});
     const page = await context.newPage();
@@ -228,6 +253,9 @@ try {
     let failAccountRead = false;
     let telegramChecks = 0;
     let directRegistrations = 0;
+    const runtimeMutations = [];
+    let lostStopReceipt;
+    let receiptLookups = 0;
     let tossCredentialSaves = 0;
     let tossSavedAccount = '1';
     let presets = savedSearchReview ? Array.from({ length: 10 }, (_, index) => ({
@@ -318,7 +346,44 @@ try {
       }
       else if (url.pathname === '/api/direct-strategies') {
         assert.equal(request.method(), 'GET');
-        body = { ok: true, candidates: [directCandidate], accounts: [directAccount], ordersSubmitted: 0 };
+        body = { ok: true, candidates: [directCandidate], accounts: [directAccount], ordersSubmitted: 0,
+          unavailable: operationWorkspaceReview ? [{ rootKey: 'fixture-root', candidateId: 'portfolio:mixed',
+            name: 'Binance와 KIS 혼합 포트폴리오', reason: '서로 다른 거래소를 포함하는 포트폴리오는 한 운용에 연결할 수 없습니다.' }] : [] };
+      }
+      else if (operationWorkspaceReview && ['/api/runtime/start', '/api/runtime/stop'].includes(url.pathname)) {
+        assert.equal(request.method(), 'POST');
+        const input = request.postDataJSON();
+        runtimeMutations.push({ path: url.pathname, input });
+        if (url.pathname.endsWith('/stop')) {
+          assert.equal(input.profile_id, 'crypto');
+          assert.equal(input.runtime_id, runtimeAId);
+          assert.equal(input.deployment_id, operationA.deployment_id);
+          snapshot.continuous_runtime.runtimes[runtimeAId].running = false;
+          snapshot.continuous_runtime.runtimes[runtimeAId].phase = 'STOPPED';
+          snapshot.continuous_runtime.running = false;
+          const requestId = request.headers()['x-live-runtime-request-id'];
+          assert.match(requestId ?? '', /^[a-f0-9-]{36}$/);
+          lostStopReceipt = { requestId, status: 'SUCCEEDED', scope: { action: 'stop', profileId: 'crypto',
+            runtimeId: runtimeAId, deploymentId: operationA.deployment_id } };
+          await route.abort('failed');
+          return;
+        } else {
+          assert.equal(input.profile_id, 'stock');
+          assert.equal(input.mode, 'MONITOR');
+          assert.equal(input.deployment_id, originalStrategy.deployment_id);
+          assert.equal(input.strategy_id, originalStrategy.strategy_id);
+          const id = 'runtime-fixture-stock';
+          snapshot.continuous_runtime.runtimes[id] = { runtimeId: id, profileId: 'stock', running: true, phase: 'RUNNING',
+            mode: 'MONITOR', brokerId: 'kis', accountBindingId: originalStrategy.account_id, deploymentId: originalStrategy.deployment_id };
+          snapshot.continuous_runtime.running = true;
+        }
+        body = { ok: true, snapshot };
+      }
+      else if (operationWorkspaceReview && url.pathname === '/api/runtime/action-receipt') {
+        assert.equal(request.method(), 'GET');
+        assert.equal(url.searchParams.get('requestId'), lostStopReceipt?.requestId);
+        receiptLookups++;
+        body = { ok: true, receipt: lostStopReceipt };
       }
       else if (url.pathname === '/api/direct-strategies/register') {
         assert.equal(request.method(), 'POST');
@@ -362,6 +427,75 @@ try {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     });
     await page.goto(origin);
+    if (operationWorkspaceReview) {
+      const nav = page.locator('.nav-list');
+      await nav.getByRole('button', { name: '자동매매', exact: true }).click();
+      const table = page.getByRole('table', { name: '내 운용', exact: true });
+      const selectA = table.getByRole('button', { name: operationA.name, exact: true });
+      const selectB = table.getByRole('button', { name: operationB.name, exact: true });
+      const selectStock = table.getByRole('button', { name: originalStrategy.name, exact: true });
+      const start = page.getByRole('button', { name: '관찰 (주문 없음) 시작', exact: true });
+      const activity = page.getByRole('region', { name: '선택 운용의 최근 기록' });
+      const topbar = page.locator('.topbar');
+      await selectA.waitFor();
+      assert.equal(await table.getByRole('button', { pressed: true }).count(), 0);
+      assert.equal(await start.isDisabled(), true);
+      await topbar.getByText('실행 중 1개', { exact: true }).waitFor();
+      assert.equal(await topbar.getByText(/조회 중인 배포/).count(), 0);
+      assert.equal(await page.getByRole('tablist', { name: '자동화 자산군' }).count(), 0);
+
+      await page.getByRole('button', { name: /전략·포트폴리오 추가/ }).click();
+      await page.getByRole('table', { name: '저장본별 연결 차단 사유' }).getByText(/서로 다른 거래소/).waitFor();
+      await page.getByRole('button', { name: /전략·포트폴리오 추가/ }).click();
+      await selectA.press('Enter');
+      await activity.getByText('운용 A 신호 기록', { exact: true }).waitFor();
+      await activity.getByText('2 @ 90000', { exact: true }).waitFor();
+      assert.equal(await activity.getByText('거부됨', { exact: true }).count(), 0);
+      await selectB.click();
+      await page.getByText(/같은 계좌에서 실행 중인 운용/).waitFor();
+      assert.equal(await start.isDisabled(), true);
+      assert.equal(await activity.getByText('운용 A 신호 기록', { exact: true }).count(), 0);
+      assert.equal(await selectB.getAttribute('aria-pressed'), 'true');
+      await topbar.getByText('실행 중 1개', { exact: true }).waitFor();
+      assert.equal(runtimeMutations.length, 0);
+
+      await page.getByRole('button', { name: /^이 실행 중지 · 시험 운용 A/ }).click();
+      const receiptCheck = page.getByRole('button', { name: '같은 요청 결과 확인', exact: true });
+      await receiptCheck.waitFor();
+      await page.reload();
+      await nav.getByRole('button', { name: '자동매매', exact: true }).click();
+      await receiptCheck.waitFor();
+      await page.getByText(lostStopReceipt.requestId, { exact: true }).waitFor();
+      assert.equal(await selectB.getAttribute('aria-pressed'), 'true');
+      assert.equal(runtimeMutations.length, 1);
+      await receiptCheck.click();
+      await page.getByText('운용 중지 · 상태 확인', { exact: true }).waitFor();
+      await topbar.getByText('실행 대기', { exact: true }).waitFor();
+      assert.equal(receiptLookups, 1);
+      assert.equal(runtimeMutations.length, 1);
+      await selectStock.click();
+      assert.equal(await start.isEnabled(), true);
+      await start.click();
+      await topbar.getByText('실행 중 1개', { exact: true }).waitFor();
+      assert.deepEqual(runtimeMutations.map(({ path }) => path), ['/api/runtime/stop', '/api/runtime/start']);
+
+      for (const [tool, destination] of [['여러 운용 함께 검토', '#live-operation-batch'],
+        ['토스 현금 운용 도구', '#live-operation-toss'], ['한도·안전장치', '#live-operation-risk']]) {
+        await page.getByRole('button', { name: tool, exact: true }).click();
+        await page.locator(destination).waitFor();
+        assert.equal(await nav.getByRole('button', { name: '자동매매', exact: true }).getAttribute('aria-current'), 'page');
+        assert.equal(await selectStock.getAttribute('aria-pressed'), 'true');
+      }
+      await page.getByRole('button', { name: '내 운용', exact: true }).click();
+      await page.screenshot({ path: resolve(output, `operation-workspace-${viewport.width}.png`) });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+      assert.equal(runtimeMutations.length, 2);
+      assert.deepEqual(errors, []);
+      report.views.push({ viewport: viewport.width, label: '자동매매', selectionChangedWithoutStarting: true,
+        sameAccountBlocked: true, mixedBrokerRejected: true, exactStartAndStopMockCalls: runtimeMutations.length, originalReceiptLookups: receiptLookups });
+      await context.close();
+      continue;
+    }
     if (tossAllocationReview) {
       await page.locator('.nav-list').getByRole('button', { name: '계좌·잔고', exact: true }).click();
       const allocation = page.getByRole('region', { name: /^내 실계좌 구성(?: · 이전 관측값)?$/ });
@@ -409,8 +543,8 @@ try {
       continue;
     }
     if (savedSearchReview) {
-      await page.locator('.nav-list').getByRole('button', { name: '운용 전략', exact: true }).click();
-      await page.getByRole('button', { name: /다른 전략 찾기/ }).click();
+      await page.locator('.nav-list').getByRole('button', { name: '자동매매', exact: true }).click();
+      await page.getByRole('button', { name: /운용 검색·저장한 검색/ }).click();
       const manager = page.locator('.saved-strategy-search-manager');
       await manager.locator('summary').click();
       const boxes = manager.locator('li input[type=checkbox]');
@@ -516,12 +650,16 @@ try {
       await context.close();
       continue;
     }
-    const navLabels = ['실거래 점검', '운용 전략', '실거래 운용', '실시간 감시', '계좌·잔고', '주문·체결', '작업 상태', '작업 기록', '설정·진단'];
+    const navLabels = ['실거래 점검', '자동매매', '실시간 감시', '계좌·잔고', '주문·체결', '작업 상태', '작업 기록', '설정·진단'];
     assert.deepEqual(await page.locator('.nav-list .nav-item').allTextContents().then((items) => items.map((text) => text.trim())), navLabels);
     for (const label of (process.env.CARD_ACCENT_ONLY === '1' ? ['실거래 점검'] : [...navLabels, '주문 연결 시험'])) {
-      const parent = label === '주문 연결 시험' ? '실거래 운용' : label;
+      const parent = label === '주문 연결 시험' ? '설정·진단' : label;
       await page.locator('.nav-list').getByRole('button', { name: parent, exact: true }).click();
-      if (parent !== label) await page.getByRole('tab', { name: label, exact: true }).click();
+      if (label === '주문 연결 시험') {
+        await page.getByRole('tab', { name: '연결·설정', exact: true }).click();
+        await page.getByRole('button', { name: /고급 검증 도구/ }).click();
+        await page.getByRole('button', { name: '주문 연결 시험 열기', exact: true }).click();
+      }
       await page.getByRole('heading', { name: label, exact: true }).waitFor();
       if (label === '실거래 점검') {
         await page.getByRole('button', { name: /시작 점검·실행 엔진 기술 근거/ }).click();
@@ -534,7 +672,7 @@ try {
       assert.equal(await page.getByText('TradingView 추가 분석·차트', { exact: true }).count(), 0);
       assert.equal(await page.getByRole('region', { name: '토스증권 계좌·종목 확인' }).count(), 0);
       assert.equal(await page.getByRole('heading', { name: '저장된 일반 운용 진단', exact: true }).count(), Number(label === '작업 기록'));
-      if (label === '운용 전략' || label === '실거래 운용') {
+      if (label === '자동매매') {
         await page.getByRole('button', { name: '기능 설명', exact: true }).click();
         const help = page.getByRole('dialog', { name: label + ' 기능 설명' });
         await help.getByRole('heading', { name: '주식 정규장·시간외 지원 범위' }).waitFor();
@@ -545,7 +683,7 @@ try {
         await help.getByText(/실제 자금과 별도 시작 승인이 필요합니다/).waitFor();
         await help.getByText(/약 1~2시간/).waitFor();
         await help.getByRole('button', { name: '닫기', exact: true }).click();
-      } else {
+      } else if (!['실시간 감시', '계좌·잔고'].includes(label)) {
         assert.equal(await page.getByRole('button', { name: '기능 설명', exact: true }).count(), 0, label);
       }
       assert.equal(await page.locator('.live-page-purpose').count(), 0);
@@ -608,9 +746,11 @@ try {
           await technical.screenshot({ path: resolve(output, `korean-log-${viewport.width}.png`) });
         }
       }
-      if (settingsReview && label === '운용 전략') {
+      if (settingsReview && label === '자동매매') {
         const fromRequest = report.apiRequests.length;
-        await page.getByRole('button', { name: /Backtester 전략 직접 연결/ }).click();
+        await page.getByRole('table', { name: '내 운용', exact: true }).getByRole('button', { name: originalStrategy.name, exact: true }).click();
+        await page.getByRole('button', { name: /전략·포트폴리오 추가/ }).click();
+        await page.getByText('계좌 연결 기준', { exact: true }).click();
         await page.getByText(/Paper Trader 모의운용은 선택 사항/).waitFor();
         const selector = page.locator('.live-strategy-selector-panel');
         await selector.getByRole('button', { name: /^기존 배포 검증 기록/ }).click();
@@ -621,12 +761,11 @@ try {
         await page.getByRole('combobox', { name: /^사용할 계좌/ }).selectOption(directAccount.profileId);
         assert.equal(directRegistrations, 0);
         await page.getByRole('button', { name: '전략과 계좌 연결', exact: true }).click();
-        await selector.getByText('연결 완료', { exact: true }).waitFor();
+        await page.getByRole('heading', { name: `선택 운용 · ${directDeployment.name}`, exact: true }).waitFor();
         assert.equal(await selector.getByRole('button', { name: /^기존 배포 검증 기록/ }).count(), 0);
         assert.equal(await legacyApproval.count(), 0);
         await page.screenshot({ path: resolve(output, `direct-connection-${viewport.width}.png`) });
-        await selector.getByRole('button', { name: '실거래 시작 점검 열기', exact: true }).click();
-        await page.getByRole('heading', { name: '실거래 시작 점검', exact: true }).waitFor();
+        await page.locator('#live-operation-start-review').waitFor();
         assert.equal(directRegistrations, 1);
         assert.ok(!report.apiRequests.slice(fromRequest).some((request) =>
           /^\/api\/(paper-candidates|preflight|runtime\/start|short-live-tests\/start)/.test(request.path)));
@@ -662,7 +801,7 @@ try {
         await readAccounts.click();
         await accountSelect.locator('option[value="1"]').waitFor({ state: 'attached' });
         assert.equal(await accountSelect.inputValue(), '');
-        await accountSelect.selectOption('1');
+        await accountSelect.selectOption('2');
         await toss.getByRole('button', { name: '선택한 계좌 저장', exact: true }).click();
         await toss.getByText('••••2222', { exact: true }).waitFor();
         assert.equal(await toss.getByLabel('종목', { exact: true }).count(), 0);
@@ -677,7 +816,7 @@ try {
         await settings.getByText(/‘사용할 계좌’에서 계좌를 확인하세요/).waitFor();
         await accountSelect.waitFor({ state: 'detached' });
         await readAccounts.click();
-        await accountSelect.locator('option[value="0"]').waitFor({ state: 'attached' });
+        await accountSelect.locator('option[value="3"]').waitFor({ state: 'attached' });
         assert.equal(await accountSelect.locator('option[value="1"]').count(), 0);
         assert.equal(await accountSelect.inputValue(), '');
         const requests = report.apiRequests.filter(request => request.viewport === viewport.width &&
@@ -757,9 +896,11 @@ try {
         }
         await page.screenshot({path:resolve(output,`selected-doctor-${theme}-${viewport.width}.png`)});
       }
-      if (label === '운용 전략') {
-        await page.getByRole('button', { name: /^기존 배포 검증 기록/ }).click();
-        assert.deepEqual(await page.locator('.live-lifecycle-timeline strong').allTextContents(), ['백테스트', '모의 검증', '제한 실거래', '실전 운용']);
+      if (label === '자동매매') {
+        await page.getByRole('table', { name: '내 운용', exact: true }).getByRole('button', { name: originalStrategy.name, exact: true }).click();
+        const legacyReview = page.getByRole('button', { name: /^기존 배포 검증 기록/ });
+        if (await legacyReview.getAttribute('aria-expanded') !== 'true') await legacyReview.click();
+        assert.deepEqual(await page.locator('.live-lifecycle-timeline strong').allTextContents(), ['백테스트', '모의 운용', '실거래 준비', '실거래 운용']);
         assert.equal(await page.locator('.live-lifecycle-timeline article.current strong').textContent(), '백테스트');
         const cards = page.locator('.live-strategy-summary-grid');
         assert.equal(await cards.getByText('저장본 검증 단계', { exact: true }).count(), 1);
@@ -799,7 +940,7 @@ try {
         }
 
       }
-      if (label === '실거래 운용') {
+      if (label === '자동매매') {
         assert.equal(report.apiRequests.filter(({ path, viewport: width }) => path.includes('validation-small-live') && width === viewport.width).length, 0, 'advanced diagnostics must not load passively');
         const before = report.apiRequests.length;
         await page.getByRole('button', { name: '제한 실거래', exact: true }).click();
@@ -807,28 +948,30 @@ try {
         assert.equal(await page.getByRole('button', { name: '1회 진단', exact: true }).count(), 0);
         assert.equal(await page.getByText('API 요청 미리보기', { exact: true }).count(), 0);
         assert.ok(report.apiRequests.slice(before).every(({ method }) => method === 'GET'), 'mode selection alone must not mutate runtime');
-        await page.getByRole('tab', { name: '한도·안전장치', exact: true }).click();
+        const safety = page.getByRole('button', { name: '한도·안전장치', exact: true });
+        await safety.click();
         await page.getByRole('heading', { name: '현재 리스크 사용량', exact: true }).waitFor();
         const checklist = page.getByRole('region', { name: '운영 체크리스트', exact: true });
-        assert.equal(await checklist.getByRole('checkbox').count(), 5);
-        assert.equal(await checklist.getByRole('checkbox').first().isDisabled(), true);
-        const manualCheck = checklist.getByRole('checkbox').nth(1);
+        assert.equal(await checklist.getByRole('checkbox').count(), 3);
+        const automatic = checklist.getByRole('region', { name: '자동 검사', exact: true });
+        assert.equal(await automatic.getByRole('checkbox').count(), 0);
+        await automatic.getByText(/API·계좌 자동 확인/).waitFor();
+        const manualCheck = checklist.getByRole('checkbox', { name: '위험 한도 검토', exact: true });
         const originalCheck = await manualCheck.isChecked();
         // This controlled checkbox changes only after the API acknowledges it.
         await manualCheck.click();
         await page.getByText(/위험 한도 검토 .*저장했습니다/).waitFor();
         assert.equal(await manualCheck.isChecked(), !originalCheck);
-        assert.equal(await page.getByRole('tab', { name: '한도·안전장치', exact: true }).getAttribute('aria-selected'), 'true');
-        await page.locator('.live-section-tabs').evaluate(async (element) => Promise.all(element.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => undefined))));
-        report.views.push({ viewport: viewport.width, label: '한도·안전장치', tabs: await page.locator('.live-section-tabs [role="tab"]').evaluateAll((nodes) => nodes.map((node) => ({ text: node.textContent, selected: node.getAttribute('aria-selected'), className: node.className, background: getComputedStyle(node).backgroundColor }))) });
-        assert.equal(await page.locator('.nav-list [aria-current="page"]').textContent().then((value) => value.trim()), '실거래 운용');
+        assert.equal(await safety.isDisabled(), true);
+        report.views.push({ viewport: viewport.width, label: '한도·안전장치', currentTool: await safety.isDisabled() });
+        assert.equal(await page.locator('.nav-list [aria-current="page"]').textContent().then((value) => value.trim()), '자동매매');
         await page.screenshot({ path: resolve(output, `safety-${viewport.width}.png`) });
-        await page.reload();
-        await page.getByRole('tab', { name: '한도·안전장치', exact: true }).waitFor();
-        assert.equal(await page.getByRole('tab', { name: '한도·안전장치', exact: true }).getAttribute('aria-selected'), 'true');
+        await page.getByRole('button', { name: '내 운용', exact: true }).click();
+        assert.equal(await page.getByRole('table', { name: '내 운용', exact: true })
+          .getByRole('button', { name: originalStrategy.name, exact: true }).getAttribute('aria-pressed'), 'true');
       }
       if (label === '계좌·잔고') {
-        const allocation = page.getByRole('region', { name: '내 실계좌 구성', exact: true });
+        const allocation = page.getByRole('region', { name: /^내 실계좌 구성(?: · 이전 관측값)?$/ });
         await allocation.getByLabel('계좌 범위', { exact: true }).selectOption('kis');
         assert.equal(await allocation.locator('tbody tr').count(), 2);
         assert.equal(await allocation.locator('.ts-allocation-center-value').textContent(), '400,000원');
@@ -856,8 +999,10 @@ try {
         await allocation.getByRole('button', { name: '계좌 새로고침', exact: true }).click();
         await allocation.locator('.ts-allocation-center-value').filter({ hasText: '400,000원' }).waitFor();
         report.views.push({ viewport: viewport.width, label: '시세·총액 누락 계좌', missingValueHidden: true });
-        assert.equal(await page.locator('.three-way-reconciliation-panel').getByText('조회됨', { exact: true }).count(), 0);
-        await page.locator('.three-way-reconciliation-panel').getByText('대조 미확인', { exact: true }).waitFor();
+        await page.getByRole('button', { name: /^계좌 조회·대조 상세/ }).click();
+        const reconciliation = page.locator('.three-way-reconciliation-panel');
+        assert.equal(await reconciliation.getByText('조회됨', { exact: true }).count(), 0);
+        await reconciliation.getByText(/대조 미확인/).first().waitFor();
       }
       if (label === '주문 연결 시험') {
         await page.getByRole('button', {name:'기존 개별 연결 시험 열기',exact:true}).click();
@@ -898,7 +1043,7 @@ try {
     }
     if (settingsReview && process.env.CARD_ACCENT_ONLY !== '1') {
       const fromRequest = report.apiRequests.length;
-      await page.locator('.nav-list').getByRole('button', { name: '실거래 운용', exact: true }).click();
+      await page.locator('.nav-list').getByRole('button', { name: '자동매매', exact: true }).click();
       const execution = page.getByRole('group', { name: '공유 현금 재조정 주문·정산' });
       await execution.getByText('주문·체결 대조 필요', { exact: true }).waitFor();
       await execution.getByRole('button', { name: '계좌·주문 대조 보기', exact: true }).click();
@@ -912,7 +1057,7 @@ try {
   const tossCalls = report.apiRequests.filter(({ path }) => path.startsWith('/api/toss/') && !path.startsWith('/api/toss/operation/') );
   if (tossAllocationReview) {
     assert.deepEqual(tossCalls, [], 'account composition consumes the observed snapshot without broker commands');
-  } else if (!diagnosticsOnly && !orderLayoutReview && !savedSearchReview && process.env.CARD_ACCENT_ONLY !== '1') {
+  } else if (!diagnosticsOnly && !orderLayoutReview && !savedSearchReview && !operationWorkspaceReview && process.env.CARD_ACCENT_ONLY !== '1') {
     assert.equal(tossCalls.length, configurations.length * 3);
     assert.ok(tossCalls.every(({ method, path }) => method === 'POST' && ['/api/toss/accounts', '/api/toss/prepare'].includes(path)));
   }
@@ -922,7 +1067,7 @@ try {
 } finally {
   await browser.close();
   await new Promise((done) => server.close(done));
-  const fileName = tossAllocationReview ? 'toss-allocation-report.json' : savedSearchReview ? 'saved-search-report.json' : orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
+  const fileName = operationWorkspaceReview ? 'operation-workspace-report.json' : tossAllocationReview ? 'toss-allocation-report.json' : savedSearchReview ? 'saved-search-report.json' : orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
   await writeFile(resolve(output, fileName), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
 }

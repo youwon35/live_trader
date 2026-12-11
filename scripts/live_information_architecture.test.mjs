@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { liveNavigationRoot, liveNavigationRoute, liveSectionTabs } from "../src/liveNavigation.js";
 
 const appSource = await readFile(new URL("../src/App.jsx", import.meta.url), "utf8");
 const functionalSource = await readFile(new URL("../src/FunctionalTestWorkspace.jsx", import.meta.url), "utf8");
@@ -20,8 +21,7 @@ test("operator navigation follows the live decision sequence", () => {
   const labels = [...navigation.matchAll(/\{ id: "[^"]+", label: "([^"]+)"/g)].map((match) => match[1]);
   assert.deepEqual(labels, [
     "실거래 점검",
-    "운용 전략",
-    "실거래 운용",
+    "자동매매",
     "실시간 감시",
     "계좌·잔고",
     "주문·체결",
@@ -31,7 +31,7 @@ test("operator navigation follows the live decision sequence", () => {
   ]);
 
   const groups = between(appSource, "const navGroups = [", "function formatKeyValueMap");
-  assert.match(groups, /label: "실거래", itemIds: \["overview", "gate", "automation", "monitor"\]/);
+  assert.match(groups, /label: "실거래", itemIds: \["overview", "automation", "monitor"\]/);
   assert.match(groups, /label: "조회", itemIds: \["accounts", "orders", "progress", "incidents"\]/);
   assert.match(groups, /label: "관리", itemIds: \["settings"\]/);
   assert.match(appSource, /aria-current=\{selectedNavRoot === item\.id \? "page" : undefined\}/);
@@ -40,6 +40,14 @@ test("operator navigation follows the live decision sequence", () => {
 });
 
 test("merged sections preserve old routes and keep broker testing separate from promotion", () => {
+  assert.equal(liveNavigationRoute("gate"), "automation");
+  for (const route of ["automation", "automation-batch", "automation-toss", "risk"]) {
+    assert.equal(liveNavigationRoute(route), route);
+    assert.equal(liveNavigationRoot(route), "automation");
+    assert.deepEqual(liveSectionTabs(route), []);
+  }
+  assert.equal(liveNavigationRoute("functional-test"), "functional-test");
+  assert.equal(liveNavigationRoot("functional-test"), "settings");
   assert.match(appSource, /const \[selectedNav, setSelectedNav\] = useState\(LIVE_STARTUP_ROUTE\)/);
   assert.doesNotMatch(appSource, /readGuidedFlowStep/);
   assert.match(appSource, /const route = liveNavigationRoute\(navId\)/);
@@ -72,36 +80,34 @@ test("advanced one-shot diagnostics load only on explicit opening", () => {
   assert.match(appSource, /if \(nextOpen && !hasOpened\) \{[\s\S]*?onFirstOpen\?\.\(\)/);
 });
 
-test("persistent hierarchy reads scoped status presentation, not an inferred global lock", () => {
-  const environment = between(appSource, "function LiveEnvironmentBar", "function CompactDisclosure");
-  assert.match(environment, /environmentStatus\(snapshot, context.id\)/);
-  assert.match(environment, /safety.map/);
-  assert.doesNotMatch(environment, /launchLocked|orderRouteEnabled/);
+test("persistent hierarchy reads actual runtime status independent of the inspected operation", () => {
+  const environment = between(appSource, '<div className="topbar-actions">', '<div className="notification-wrap"');
+  assert.match(environment, /ordinaryRuntimeKnown\(snapshot\)/);
+  assert.match(environment, /activeRuntimeCount/);
+  assert.match(environment, /activeOrderCountLabel\(snapshot\)/);
+  assert.doesNotMatch(environment, /deploymentContext|조회 중인 배포|launchLocked|orderRouteEnabled/);
 });
 
 test("default pages prioritize decisions and move technical evidence into disclosures", () => {
   const workspace = between(appSource, "function WorkspaceContent", "function compactHash");
-  const automation = between(workspace, 'if (selectedNav === "automation")', 'if (monitoringPage)');
-  const gate = between(workspace, 'if (selectedNav === "gate")', 'if (selectedNav === "accounts")');
-  const risk = between(workspace, 'if (selectedNav === "risk")', 'if (selectedNav === "incidents" || selectedNav === "audit")');
+  const automation = between(workspace, 'if (isLiveOperationRoute(selectedNav))', 'if (monitoringPage)');
+  const preparation = between(appSource, 'function LivePreparationPanel', 'const FUTURES_FILL_SOAK_BLOCKER_LABELS');
   const settings = between(workspace, 'if (selectedNav === "settings")', "<OperationsOverviewPage");
 
   assert.doesNotMatch(automation, /DeploymentContextPanel/);
   assert.match(automation, /title="실행 구성 요소·자동 상태 점검"[\s\S]*?<RuntimeComponentStatusPanel[\s\S]*?<WatchdogPanel[\s\S]*?<\/CompactDisclosure>/);
   assert.match(automation, /title="Binance 선물·자본 확대 도구"/);
-  assert.match(workspace, /hidden=\{selectedNav !== "automation-batch"\}[\s\S]*?<RuntimeBatchLauncher/);
-  assert.match(workspace, /selectedNav === "automation-toss" && <TossCashOperationPanel/);
+  assert.match(workspace, /<RuntimeBatchLauncher[\s\S]*?visible=\{selectedNav === "automation-batch"\}/);
+  assert.match(workspace, /hidden=\{selectedNav !== "automation-toss"\}><TossCashOperationPanel/);
 
-  assert.doesNotMatch(gate, /DeploymentContextPanel|LivePromotionReadinessQueue|DataLineagePanel|PortfolioArtifactPanel/);
-  assert.match(gate, /LivePreparationPanel/);
-  assert.match(gate, /<CompactDisclosure[^>]*title="Backtester 전략 직접 연결">\s*<DirectStrategyPanel/);
-  assert.match(gate, /\{!hasDeployment && directConnection\}[\s\S]*?<LivePreparationPanel[\s\S]*?선택할 전략이 없습니다\.[\s\S]*?\{hasDeployment && directConnection\}/);
-  assert.match(gate, /title="운용 배포 상세 근거"/);
+  assert.doesNotMatch(automation, /LivePromotionReadinessQueue|DataLineagePanel|PortfolioArtifactPanel/);
+  assert.match(automation, /<LivePreparationPanel[\s\S]*?<RunningSelection[\s\S]*?<AutomationLauncherPanel/);
+  assert.match(preparation, /<CompactDisclosure[^>]*title="전략·포트폴리오 추가"[\s\S]*?<DirectStrategyPanel/);
+  assert.match(preparation, /<LiveOperationTable/);
+  assert.match(automation, /startReview=\{deploymentContext.id[\s\S]*?<PreflightScopePanel[\s\S]*?<PreflightChanges/);
 
-  assert.doesNotMatch(risk, /DeploymentContextPanel|WatchdogPanel/);
-  assert.match(risk, /RiskUsagePanel/);
-  assert.match(risk, /OperationalSafeguardsPanel/);
-  assert.match(risk, /title="리스크 정책·재시도·선물 계산"/);
+  assert.match(automation, /hidden=\{selectedNav !== "risk"\}[\s\S]*?<RiskUsagePanel[\s\S]*?<OperationalSafeguardsPanel/);
+  assert.match(automation, /title="리스크 정책·재시도·선물 계산"/);
 
   assert.match(settings, /<BrokerConnectionAssistant[\s\S]*?<TelegramConnectionPanel \/>[\s\S]*?<AppearanceControlPanel/);
   assert.doesNotMatch(settings, /DoctorHistoryPanel|TossConnectionCheck|StockSessionGuide|ExternalResearchPanel/);
@@ -112,7 +118,7 @@ test("default pages prioritize decisions and move technical evidence into disclo
   assert.match(brokerAssistant, /account=\{activeGroup === "toss" \? \(\s*<TossAccountSelection/);
   assert.match(appSource, /<FeatureHelp[^>]*>[\s\S]*?<StockSessionGuide \/>[\s\S]*?<\/FeatureHelp>/);
   assert.match(settings, /ts-settings-stack/);
-  assert.doesNotMatch(settings, /CompactDisclosure/);
+  assert.match(settings, /<CompactDisclosure title="고급 검증 도구">[\s\S]*?주문 연결 시험 열기/);
 
   const overview = between(appSource, "function OperationsOverviewPage", "function RuntimeComponentStatusPanel");
   assert.doesNotMatch(overview, /DeploymentContextPanel/);
@@ -124,6 +130,16 @@ test("default pages prioritize decisions and move technical evidence into disclo
   assert.doesNotMatch(accounts, /onBaseline|현재 계좌를 기준 원장으로 승인/);
   assert.match(accounts, /onRefresh=\{onRefresh\}/);
   assert.match(accounts, /title="내 실계좌 구성"/);
+});
+
+test("the selected operation defines the start and the actual runtime defines the stop", () => {
+  const automation = between(appSource, "function AutomationLauncherPanel", "function OperationRuntimeActivity");
+  assert.match(automation, /operationRuntimeProfile\(deploymentContext\?\.brokerId\)/);
+  assert.match(automation, /runtimeBindingBlocked = selectionReviewOnly[\s\S]*?!sawSelectedDeployment/);
+  assert.match(automation, /onRuntimeStart\(expectedRuntimeProfile, requestedMode, deploymentContext\)/);
+  assert.match(automation, /onRuntimeStop\(stopScope.profileId, stopScope.runtimeId, stopScope.deploymentId, stopScope.brokerId\)/);
+  assert.match(automation, /operationAccountConflict\(accountRuntimes, deploymentContext\)/);
+  assert.doesNotMatch(automation, /setAssetTab|provider-toggle|최근 적격/);
 });
 
 test("functional tests expose explicit KIS and crypto routes without passive crypto mounting", () => {
