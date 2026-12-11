@@ -47,6 +47,14 @@ let unregisterSafetyPresenter = null;
 globalThis.window = globalThis;
 
 try {
+  globalThis.fetch = async () => Response.json({ reason: "계획이 변경됨", reasonCode: "PLAN_CHANGED" }, { status: 409 });
+  await assert.rejects(request("/api/data-maintenance/status"), (error) => error.code === "HTTP"
+    && error.status === 409 && error.reasonCode === "PLAN_CHANGED" && error.message === "계획이 변경됨");
+  globalThis.fetch = async () => new Response("{", { status: 500, headers: { "content-type": "application/json" } });
+  await assert.rejects(request("/api/data-maintenance/status"), (error) => error.code === "HTTP"
+    && error.status === 500 && error.reasonCode === undefined);
+  globalThis.fetch = async () => new Response("{", { status: 200, headers: { "content-type": "application/json" } });
+  await assert.rejects(request("/api/data-maintenance/status"), (error) => error.code === "INVALID_RESPONSE");
   let nativeEngagements = 0;
   globalThis.pywebview = {
     api: {

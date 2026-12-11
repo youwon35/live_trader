@@ -125,6 +125,8 @@ export class ApiRequestError extends Error {
     this.name = "ApiRequestError";
     this.code = code;
     this.details = options.details;
+    this.status = options.status;
+    this.reasonCode = options.reasonCode;
   }
 }
 
@@ -1014,11 +1016,19 @@ export async function request(path, options = {}) {
       signal: controller.signal,
     });
     const contentType = response.headers.get("content-type") ?? "";
-    const result = contentType.includes("application/json") ? await response.json() : null;
+    let result = null;
+    if (contentType.includes("application/json")) {
+      try {
+        result = await response.json();
+      } catch (error) {
+        if (error?.name === "AbortError" || !(error instanceof SyntaxError)) throw error;
+      }
+    }
     if (!response.ok) {
       throw new ApiRequestError(
         result?.reason || result?.message || `요청 실패 (${response.status})`,
         "HTTP",
+        { status: response.status, reasonCode: typeof result?.reasonCode === "string" ? result.reasonCode : undefined },
       );
     }
     if (!result) {

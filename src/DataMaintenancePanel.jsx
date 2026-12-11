@@ -10,6 +10,18 @@ const scopeOptions = [
 ];
 
 const scopeLabel = Object.fromEntries(scopeOptions);
+const preExecutionRejections = ["PLAN_CHANGED", "PLAN_BLOCKED", "WORKSPACE_BUSY"];
+
+function isMaintenanceConflict(error, codes) {
+  return error?.code === "HTTP" && error.status === 409 && codes.includes(error.reasonCode);
+}
+
+function verifyMaintenanceStatus(value, id, allowReady = false) {
+  const validPhase = ["running", "partial", "complete"].includes(value?.phase);
+  if (value?.ok === true && ((validPhase && value.operationId && (!id || id === value.operationId))
+    || (allowReady && !id && value.phase === "ready"))) return value;
+  throw new Error("초기화 결과 응답을 확인할 수 없습니다. 같은 요청의 결과를 다시 확인하세요.");
+}
 
 export function useDataMaintenance() {
   const [scope, setScope] = useState("");
@@ -28,19 +40,21 @@ export function useDataMaintenance() {
     setBusy(true);
     setError("");
     try {
-      const status = await readDataMaintenance(id);
+      const status = verifyMaintenanceStatus(await readDataMaintenance(id), id, true);
       if (status.phase !== "ready") setReceipt(status);
       if (scopeLabel[status.scope] && (status.phase === "running" || status.phase === "partial" || !scope)) setScope(status.scope);
       if (status.phase === "running" && status.operationId) setOperationId(status.operationId);
       if (status.phase === "partial" || status.phase === "complete") setOperationId(null);
       if (status.phase === "complete" && id && id === operationId) setCompletionCount(count => count + 1);
     } catch (error) {
-      setError(error.message);
-      if (error.code === "UNKNOWN_OPERATION") {
+      if (id && id === (operationId ?? receipt?.operationId) && isMaintenanceConflict(error, ["UNKNOWN_OPERATION"])) {
+        setError(`이 요청의 작업 기록이 없습니다. ${error.message} 삭제 범위를 다시 미리보세요.`);
         setOperationId(null);
         setReceipt(null);
         setConfirmation(false);
         setPlan(null);
+      } else {
+        setError(error.message);
       }
     } finally {
       inFlight.current = false;
@@ -68,25 +82,27 @@ export function useDataMaintenance() {
   }
 
   async function execute() {
-    if (inFlight.current || operationId || !plan || !confirmation || plan.inventory.blockers.length) return;
+    if (inFlight.current || operationId || !plan || !confirmation || !plan.inventory.canExecute || plan.inventory.blockers.length) return;
     const id = crypto.randomUUID();
     inFlight.current = true;
     setBusy(true);
     setOperationId(id);
+    setPlan(null);
+    setConfirmation(false);
     setError("");
     try {
-      const result = await runDataMaintenance({ scope, planId: plan.planId, operationId: id, confirmation: "영구 삭제" });
+      const result = verifyMaintenanceStatus(
+        await runDataMaintenance({ scope, planId: plan.planId, operationId: id, confirmation: "영구 삭제" }), id,
+      );
       setReceipt(result);
-      setPlan(null);
-      setConfirmation(false);
       if (result.phase === "partial" || result.phase === "complete") setOperationId(null);
       if (result.phase === "complete") setCompletionCount(count => count + 1);
     } catch (error) {
-      setError(error.message);
-      if (["PLAN_CHANGED", "PLAN_BLOCKED", "WORKSPACE_BUSY"].includes(error.code)) {
+      if (isMaintenanceConflict(error, preExecutionRejections)) {
         setOperationId(null);
-        setPlan(null);
-        setConfirmation(false);
+        setError(`${error.message} 삭제 범위를 다시 미리보세요.`);
+      } else {
+        setError(error.message);
       }
     } finally {
       inFlight.current = false;
