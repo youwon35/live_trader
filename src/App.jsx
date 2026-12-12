@@ -2656,12 +2656,12 @@ function App() {
               <IconButton
                 className="notification-button"
                 active={notificationsOpen}
-                aria-label={`알림 · 현재 확인할 사항 ${notifications.currentCount}건`}
+                aria-label={notifications.unreadCount > 0 ? `알림 · 읽지 않은 알림 ${notifications.unreadCount}건` : "알림"}
                 aria-expanded={notificationsOpen}
                 onClick={() => setNotificationsOpen(open => !open)}
               >
                 <Bell size={17} />
-                {notifications.currentCount > 0 && <span className="notification-count" aria-hidden="true">{notifications.currentCount}</span>}
+                {notifications.unreadCount > 0 && <span className="notification-count" aria-hidden="true">{notifications.unreadCount}</span>}
               </IconButton>
               {notificationsOpen && createPortal(
                 <div className="notification-panel" data-testid="notification-panel" ref={notificationPanelRef} tabIndex={-1}>
