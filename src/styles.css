@@ -3442,6 +3442,25 @@ body {
   border-block-end: 0;
 }
 
+.doctor-check-table-wrap .live-diagnostic-table tbody th {
+  min-inline-size: 9rem;
+}
+
+.doctor-check-table-wrap .doctor-category-button {
+  white-space: nowrap;
+}
+
+.doctor-check-table-wrap .live-diagnostic-table :is(th, td):last-child {
+  min-inline-size: 17rem;
+}
+
+.doctor-check-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
 .live-diagnostic-table .live-diagnostic-status {
   width: 4.25rem;
   min-width: 4.25rem;

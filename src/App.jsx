@@ -4792,7 +4792,7 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
         />
       </div>
       {!running && (visibleItems.length ? (
-        <div className="live-diagnostic-table-wrap doctor-check-table-wrap">
+        <div className="live-diagnostic-table-wrap doctor-check-table-wrap" role="region" aria-label="시작 점검 항목 목록" tabIndex={0}>
           <table className="live-diagnostic-table" aria-label="실거래 시작 점검 항목">
             <thead><tr><th scope="col">점검 항목</th><th scope="col" className="live-diagnostic-status">상태</th><th scope="col">확인 결과</th></tr></thead>
             <tbody>{visibleItems.map((item) => {
@@ -4807,7 +4807,7 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
                     onClick={() => setSelectedDoctorId(item.id)}
                   >{item.title}</button></th>
                   <td className="live-diagnostic-status"><StatusPill tone={item.tone}>{item.status}</StatusPill></td>
-                  <td>{item.detail}</td>
+                  <td><span className="doctor-check-summary" title={item.detail}>{item.detail}</span></td>
                 </tr>
               );
             })}</tbody>
@@ -4823,6 +4823,7 @@ function PreTradeDoctorPanel({ snapshot, selectedDeploymentId, onNavigate, onRec
             </button>
           </div>
           <details className="doctor-history-record"><summary>선택한 점검 근거</summary>
+          <p>{selectedItem.detail}</p>
           <div className="live-diagnostic-table-wrap">
             <table className="live-diagnostic-table" aria-label="선택한 점검 상세">
               <thead><tr><th scope="col">항목</th><th scope="col" className="live-diagnostic-status">상태</th><th scope="col">확인 결과</th></tr></thead>
