@@ -3024,7 +3024,7 @@ function WorkspaceContent({
       <RuntimeBatchLauncher options={batchOptions} onStartMember={onRuntimeStart} onOpenMonitor={() => onNavigate("monitor")}
         onOpenMember={onInspectDeployment} visible={selectedNav === "automation-batch"}
         renderSelection={typeof content === "function" ? content : null} />
-      {(tossVisited || selectedNav === "automation-toss") && <div id="live-operation-toss" hidden={selectedNav !== "automation-toss"}><TossCashOperationPanel /></div>}
+      {(tossVisited || selectedNav === "automation-toss") && <div id="live-operation-toss" hidden={selectedNav !== "automation-toss"}><TossCashOperationPanel activeView={selectedNav === "automation-toss"} /></div>}
     </PageView>
   );
 

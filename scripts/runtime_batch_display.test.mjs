@@ -230,6 +230,7 @@ function loadTossPanel() {
   Function('require','module','exports',code)(id=>{
     if(id==='react')return {};if(id==='./api.js')return {request:()=>{throw Error('No real API');}};
     if(id==='./useProgressLogTail.js')return {useProgressLogTail:()=>{throw Error('No component effects in the presentation tests');}};
+    if(id==='./useVisibleStatusPoll.js')return {useVisibleStatusPoll:()=>{throw Error('No component effects in the presentation tests');}};
     if(id==='./signalDiagnostics.js')return {signalDiagnostics};
     if(id==='../../../packages/design/operation-preview.js')return operationPreview;
     if(id.endsWith('.css'))return {};throw Error('Unexpected import '+id);

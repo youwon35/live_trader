@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BadgeCheck,
@@ -28,6 +28,7 @@ import {
   normalizeFunctionalTestWorkspace,
   preferredFunctionalTestCandidate,
 } from "./functionalTestModel";
+import { useVisibleStatusPoll } from "./useVisibleStatusPoll.js";
 const CryptoFirstLivePanel = React.lazy(() => import("./CryptoFirstLivePanel"));
 
 
@@ -54,6 +55,15 @@ const BLOCKER_LABELS = {
   "functional-test-kis-reconciliation-unresolved": "KIS 계좌·주문·포지션 대조 미완료",
 };
 
+const settledStatuses = new Set(["STOPPED", "PAUSED", "PERMIT_READY"]);
+const observedAuthorityBlockers = new Set([
+  "functional-test-authority-runtime-active",
+  "functional-test-authority-session-active",
+  "functional-test-working-orders-unresolved",
+  "functional-test-durable-order-truth-unavailable",
+  "functional-test-kis-reconciliation-unresolved",
+]);
+
 function compactHash(value = "") {
   const text = String(value || "");
   return text.length > 18 ? `${text.slice(0, 10)}…${text.slice(-6)}` : text || "-";
@@ -72,7 +82,7 @@ function blockerLabel(value) {
   return BLOCKER_LABELS[value] || String(value || "확인 필요");
 }
 
-export default function FunctionalTestWorkspace({ snapshot = {} }) {
+export default function FunctionalTestWorkspace({ snapshot = {}, activeView = true }) {
   const [testRoute, setTestRoute] = useState("kis");
   const [cryptoSafety, setCryptoSafety] = useState({
     statusKnown: false,
@@ -88,46 +98,45 @@ export default function FunctionalTestWorkspace({ snapshot = {} }) {
   const [durationUnit, setDurationUnit] = useState("HOURS");
   const [authorizedBy, setAuthorizedBy] = useState("desktop-operator");
   const [busyAction, setBusyAction] = useState("");
+  const [awaitingOutcome, setAwaitingOutcome] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [startAcknowledged, setStartAcknowledged] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const routeTabRefs = useRef({});
+  const readState = useRef({ generation: 0, flight: null, mutating: false });
+  useEffect(() => () => { readState.current.generation += 1; }, []);
 
-  async function refresh({ quiet = false } = {}) {
+  const updateClock = useCallback(() => setNow(new Date()), []);
+  const refresh = useCallback(({ quiet = false, keepMessage = false } = {}) => {
+    const reads = readState.current;
+    if (reads.mutating || reads.flight) return reads.flight;
+    const generation = reads.generation;
+    const current = () => generation === reads.generation;
     if (!quiet) setBusyAction("refresh");
-    try {
-      const result = normalizeFunctionalTestWorkspace(await getFunctionalTestWorkspace());
-      setWorkspace(result);
-      setError("");
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "기능시험 상태를 불러오지 못했습니다.");
-    } finally {
-      if (!quiet) setBusyAction("");
-    }
-  }
+    const flight = getFunctionalTestWorkspace().then(result => {
+      if (!current()) return;
+      if (result?.ok !== true) throw new Error(result?.reason || "기능시험 상태를 확인하지 못했습니다.");
+      setWorkspace(normalizeFunctionalTestWorkspace(result));
+      setAwaitingOutcome(false);
+      if (!keepMessage) setError("");
+      updateClock();
+    }).catch(requestError => {
+      if (current() && !keepMessage) setError(requestError instanceof Error ? requestError.message : "기능시험 상태를 불러오지 못했습니다.");
+    }).finally(() => {
+      if (reads.flight === flight) reads.flight = null;
+      if (!quiet && current()) setBusyAction("");
+    });
+    reads.flight = flight;
+    return flight;
+  }, [updateClock]);
 
-  useEffect(() => {
-    if (testRoute !== "kis") return undefined;
-    let cancelled = false;
-    getFunctionalTestWorkspace()
-      .then((result) => {
-        if (!cancelled) setWorkspace(normalizeFunctionalTestWorkspace(result));
-      })
-      .catch((requestError) => {
-        if (!cancelled) {
-          setError(requestError instanceof Error ? requestError.message : "기능시험 상태를 불러오지 못했습니다.");
-        }
-      });
-    const timer = window.setInterval(() => {
-      setNow(new Date());
-      void refresh({ quiet: true });
-    }, 60_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [testRoute]);
+  const observeQuietly = useCallback(() => refresh({ quiet: true }), [refresh]);
+  const observationRequired = awaitingOutcome || workspace.runtime.functionalTestRunning
+    || !settledStatuses.has(workspace.status)
+    || workspace.authorityMutation.workingOrderCount > 0
+    || workspace.authorityMutation.blockers.some(blocker => observedAuthorityBlockers.has(blocker));
+  useVisibleStatusPoll(observeQuietly, 60_000, activeView && testRoute === "kis", observationRequired, updateClock);
 
   const selectedCandidate = useMemo(
     () => preferredFunctionalTestCandidate(workspace, selectedKey),
@@ -187,30 +196,33 @@ export default function FunctionalTestWorkspace({ snapshot = {} }) {
           : "전송 잠금";
 
   async function runCommand(actionName, command) {
+    const reads = readState.current;
+    if (reads.mutating) return;
+    reads.mutating = true;
+    const generation = ++reads.generation;
+    setAwaitingOutcome(true);
     setBusyAction(actionName);
     setMessage("");
     setError("");
+    let result;
     try {
-      const result = await command();
-      let nextWorkspace = result.workspace;
-      try {
-        nextWorkspace = await getFunctionalTestWorkspace();
-      } catch {
-        // Keep the safe command snapshot; the periodic refresh retries.
-      }
-      if (nextWorkspace) {
-        setWorkspace(normalizeFunctionalTestWorkspace(nextWorkspace));
-      }
-      if (result.ok === false) {
-        setError(result.reason || "기능시험 요청이 차단되었습니다.");
-      } else {
-        setMessage(result.reason || "처리했습니다.");
-      }
+      result = await command();
+      if (reads.generation !== generation) return;
+      if (result.workspace) setWorkspace(normalizeFunctionalTestWorkspace(result.workspace));
+      if (result.ok === false) setError(result.reason || "기능시험 요청이 차단되었습니다.");
+      else setMessage(result.reason || "처리했습니다.");
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "기능시험 요청에 실패했습니다.");
+      if (reads.generation === generation) setError(requestError instanceof Error ? requestError.message : "기능시험 요청에 실패했습니다.");
     } finally {
-      setBusyAction("");
-      setNow(new Date());
+      await reads.flight;
+      reads.mutating = false;
+      if (reads.generation === generation) {
+        await refresh({ quiet: true, keepMessage: true });
+        if (reads.generation === generation) {
+          setBusyAction("");
+          updateClock();
+        }
+      }
     }
   }
 
@@ -355,7 +367,7 @@ export default function FunctionalTestWorkspace({ snapshot = {} }) {
           <React.Suspense
             fallback={<div className="functional-test-empty ts-text-region" role="status">코인 기능시험 화면을 불러오는 중입니다.</div>}
           >
-            <CryptoFirstLivePanel onSafetyStateChange={setCryptoSafety} />
+            <CryptoFirstLivePanel activeView={activeView} onSafetyStateChange={setCryptoSafety} />
           </React.Suspense>
         </div>
       ) : (

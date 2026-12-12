@@ -14,6 +14,7 @@ import {
   stopUpbitFunctional,
 } from "./api";
 import { cryptoFirstCombinedStatus } from "./cryptoFirstLiveModel";
+import { useVisibleStatusPoll } from "./useVisibleStatusPoll.js";
 
 
 const EMPTY_STATUS = Object.freeze({
@@ -23,6 +24,7 @@ const EMPTY_STATUS = Object.freeze({
   terminalState: "UNAVAILABLE",
   reason: "상태를 아직 읽지 않았습니다.",
 });
+const settledLaneStates = new Set(["IDLE", "FINALIZED"]);
 
 function compact(value = "") {
   const text = String(value || "");
@@ -109,13 +111,14 @@ function LaneCard({ lane, status, controls, busy, onStart, onStop, onRecover }) 
   );
 }
 
-export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
+export default function CryptoFirstLivePanel({ activeView = true, onSafetyStateChange }) {
   const [upbit, setUpbit] = useState(EMPTY_STATUS);
   const [binance, setBinance] = useState(EMPTY_STATUS);
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
   const [actionError, setActionError] = useState("");
   const [statusError, setStatusError] = useState("");
+  const [awaitingOutcome, setAwaitingOutcome] = useState(false);
   const reads = useRef({ mounted: false, generation: 0, pending: false, action: false });
 
   const controls = useMemo(
@@ -143,6 +146,9 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
       setUpbit(upbitStatus && typeof upbitStatus === "object" ? upbitStatus : EMPTY_STATUS);
       setBinance(binanceStatus && typeof binanceStatus === "object" ? binanceStatus : EMPTY_STATUS);
       setStatusError("");
+      if (upbitStatus && typeof upbitStatus === "object" && binanceStatus && typeof binanceStatus === "object") {
+        setAwaitingOutcome(false);
+      }
     } catch (requestError) {
       if (current()) setStatusError(requestError instanceof Error ? requestError.message : "코인 기능시험 상태를 읽지 못했습니다.");
     } finally {
@@ -156,16 +162,20 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
   useEffect(() => {
     const state = reads.current;
     state.mounted = true;
-    void refresh({ quiet: true });
-    const timer = window.setInterval(() => void refresh({ quiet: true }), 5_000);
     return () => {
       state.mounted = false;
       state.generation += 1;
       state.pending = false;
       state.action = false;
-      window.clearInterval(timer);
     };
-  }, [refresh]);
+  }, []);
+
+  const anyLaneActive = controls.upbit.active || controls.binance.active;
+  const observationRequired = awaitingOutcome || anyLaneActive || [controls.upbit, controls.binance].some(lane => (
+    lane.recoverEnabled || (lane.sessionId && !settledLaneStates.has(lane.terminalState))
+  ));
+  const observeQuietly = useCallback(() => refresh({ quiet: true }), [refresh]);
+  useVisibleStatusPoll(observeQuietly, 5_000, activeView, observationRequired);
 
   async function runAction(name, action) {
     const state = reads.current;
@@ -174,6 +184,7 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
     const current = () => state.mounted && state.generation === generation;
     state.pending = false;
     state.action = true;
+    setAwaitingOutcome(true);
     setBusy(name);
     setMessage("");
     try {
@@ -197,14 +208,12 @@ export default function CryptoFirstLivePanel({ onSafetyStateChange }) {
     }
   }
 
-  const anyLaneActive = controls.upbit.active || controls.binance.active;
   const statusKnown = upbit !== EMPTY_STATUS && binance !== EMPTY_STATUS && !statusError;
-  const safeTerminalStates = new Set(["IDLE", "FINALIZED"]);
   const safeToLeave = statusKnown
     && !busy
     && !anyLaneActive
     && [controls.upbit, controls.binance].every((lane) => (
-      safeTerminalStates.has(lane.terminalState)
+      settledLaneStates.has(lane.terminalState)
       && !lane.stopEnabled
       && !lane.recoverEnabled
     ));

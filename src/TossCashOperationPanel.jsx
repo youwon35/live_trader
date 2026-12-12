@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { request } from "./api.js";
 import { useProgressLogTail } from "./useProgressLogTail.js";
+import { useVisibleStatusPoll } from "./useVisibleStatusPoll.js";
 import { signalDiagnostics } from "./signalDiagnostics.js";
 import "./TossCashOperationPanel.css";
 import { createOperationPreviewTable } from "../../../packages/design/operation-preview.js";
@@ -8,6 +9,17 @@ import "../../../packages/design/operation-preview.css";
 
 const PreviewTable = createOperationPreviewTable(React);
 const base = "/api/toss/operation/";
+const settledStates = new Set(["IDLE", "PREPARED", "PREPARATION_FAILED", "STOPPED", "STOPPED_WITH_ERROR"]);
+let tossStatusFlight = null;
+
+function readTossStatus() {
+  if (tossStatusFlight) return tossStatusFlight;
+  const flight = request(base + "status", { timeoutMs: 10000 }).finally(() => {
+    if (tossStatusFlight === flight) tossStatusFlight = null;
+  });
+  tossStatusFlight = flight;
+  return flight;
+}
 const labels = { IDLE: "준비 전", PREPARING: "주문 없이 준비 중", PREPARED: "준비 완료", PREPARATION_FAILED: "준비 확인 필요", RUNNING: "토스 현금 운용 중", STOPPING: "소유 주문 정리 중", STOPPED: "종료·대조 완료", STOPPED_WITH_ERROR: "오류를 남기고 종료", RECOVERY_REQUIRED: "이전 운용 대조 필요", RECONCILIATION_REQUIRED: "소유 주문·보유분 확인 필요", CLOSING: "이번 운용 보유분 매도 중" };
 const reasons = {
   INDICATOR_PRICE_BASIS_REVALIDATION_REQUIRED: "백테스트의 수정주가와 현재 시세의 가격 기준을 맞췄는지 확인하지 못했습니다. 근거가 준비될 때까지 운용을 시작하지 않습니다.",
@@ -196,7 +208,7 @@ function TossCashMonitor({ snapshot, state, error, now }) {
   </section>;
 }
 
-export default function TossCashOperationPanel({ monitorOnly = false, progressOnly = false }) {
+export default function TossCashOperationPanel({ monitorOnly = false, progressOnly = false, activeView = true }) {
   const [items, setItems] = useState([]);
   const [catalogState, setCatalogState] = useState({ status: "loading" });
   const [catalogRevision, setCatalogRevision] = useState(0);
@@ -211,11 +223,12 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busyAction, setBusyAction] = useState("");
+  const [awaitingOutcome, setAwaitingOutcome] = useState(false);
   const busy = Boolean(busyAction);
   const submitted = useRef(false);
   const scopeRevision = useRef(0);
   const preparedRevision = useRef(-1);
-  const mounted = useRef(true);
+  const mounted = useRef(false);
   const latestMutation = useRef(0);
   const [now, setNow] = useState(Date.now());
   const state = snapshot?.state || "IDLE";
@@ -235,28 +248,29 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
 
   useEffect(() => {
     mounted.current = true;
-    let stopped = false, timer;
-    async function poll() {
-      if (submitted.current || (progressOnly && document.hidden)) {
-        timer = window.setTimeout(poll, 5000);
-        return;
-      }
-      const mutation = latestMutation.current;
-      try {
-        const value = await request(base + "status", { timeoutMs: 10000 });
-        if (!stopped && !submitted.current && mutation === latestMutation.current) {
-          if (!value.ok) throw new Error(value.reason);
-          setSnapshot(value); setNow(Date.now());
-          if (monitorOnly) setError("");
-        }
-      } catch (err) {
-        if (!stopped && !submitted.current && mutation === latestMutation.current) setError(err.message);
-      }
-      if (!stopped) timer = window.setTimeout(poll, 5000);
+    return () => { mounted.current = false; latestMutation.current += 1; };
+  }, []);
+
+  const updateClock = useCallback(() => setNow(Date.now()), []);
+  const refresh = useCallback(async () => {
+    if (!mounted.current || submitted.current) return;
+    const mutation = latestMutation.current;
+    const current = () => mounted.current && !submitted.current && mutation === latestMutation.current;
+    try {
+      const value = await readTossStatus();
+      if (!current()) return;
+      if (!value.ok) throw new Error(value.reason);
+      setSnapshot(value);
+      updateClock();
+      setAwaitingOutcome(false);
+      if (monitorOnly) setError("");
+    } catch (err) {
+      if (current()) setError(err.message);
     }
-    poll();
-    return () => { stopped = true; mounted.current = false; window.clearTimeout(timer); };
-  }, [monitorOnly, progressOnly]);
+  }, [monitorOnly, updateClock]);
+  const observationRequired = active || preparing || unresolved.length > 0 || awaitingOutcome
+    || Boolean(snapshot && !settledStates.has(snapshot.state));
+  useVisibleStatusPoll(refresh, 5000, activeView, observationRequired, updateClock);
 
   useEffect(() => {
     const revisions = new Map((snapshot?.unfinishedOwnerDetails || []).map(row => [row.ownerId, row.holdingsRevision]));
@@ -315,7 +329,14 @@ export default function TossCashOperationPanel({ monitorOnly = false, progressOn
     finally {
       latestMutation.current += 1;
       submitted.current = false;
-      if (mounted.current) setBusyAction("");
+      if (mounted.current) {
+        setBusyAction("");
+        if (action !== "preferences") {
+          tossStatusFlight = null;
+          setAwaitingOutcome(true);
+          await refresh();
+        }
+      }
     }
   }
 

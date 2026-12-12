@@ -97,6 +97,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
   const [preparedAuthority, setPreparedAuthority] = useState("");
   const [unknownMutation, setUnknownMutation] = useState("");
   const [showLegacy, setShowLegacy] = useState(false);
+  const [legacyVisited, setLegacyVisited] = useState(false);
   const [selectedMonitorTab, setMonitorTab] = useState(null);
   const monitorPanelId = React.useId();
   const mounted = useRef(false);
@@ -325,7 +326,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
 
   const monitorView = projectRealtimeMonitor(snapshot, {fresh, pollError, receivedAt, now:Date.now(), staleMs:Math.max(20000,pollMs*3)});
   const monitorTab = selectedMonitorTab || (shortLiveRunning(snapshot) && !ordinaryRuntimeActive(operationalSnapshot) ? "trial" : "ordinary");
-  if (viewMode === "monitor") return <div className="short-live-workspace" aria-label="실시간 감시 작업공간">
+  const monitorContent = viewMode === "monitor" ? <>
     <MonitorTabs ariaLabel="실시간 감시 종류" className="monitor-view-tabs ts-nested-tabs--single-row" value={monitorTab} options={MONITOR_TABS} onChange={setMonitorTab} panelIdPrefix={monitorPanelId} variant="compact" />
     <section role="tabpanel" id={monitorPanelId + "-ordinary"} aria-labelledby={monitorPanelId + "-tab-ordinary"} hidden={monitorTab !== "ordinary"} tabIndex={0}>
       <ContinuousMonitor snapshot={operationalSnapshot} onOpenExecution={onOpenExecution} visible={activeView && monitorTab === "ordinary"}/>
@@ -342,7 +343,7 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
     <section role="tabpanel" id={monitorPanelId + "-toss"} aria-labelledby={monitorPanelId + "-tab-toss"} hidden={monitorTab !== "toss"} tabIndex={0}>
       {activeView && monitorTab === "toss" && <TossCashOperationPanel monitorOnly />}
     </section>
-  </div>;
+  </> : null;
   const currentRun = active || Boolean(unknownMutation) || (snapshot.runtime?.sessionId && snapshot.runtime.terminalVerified !== true);
   const runtimeObservation = <section className="panel" aria-label="짧은 실거래 시험 실행 관측"><div className="short-live-heading"><h3>실제 실행·손실·신호·주문 관측</h3><button type="button" className="secondary-button" onClick={stop} disabled={Boolean(busy) || unknownMutation === "stop" || !snapshot.runtime?.sessionId || snapshot.runtime?.terminalVerified === true}><Square size={16} /> 정상 중지 요청</button></div>
       {!snapshot.runtime ? <p>아직 실제 실행 기록이 없습니다.</p> : <><div className="short-live-run-status"><Clock3 size={18} /><strong>{snapshot.runtime.status}</strong><span>시작 {date(snapshot.runtime.startedAt)} · 예정 종료 {date(snapshot.runtime.endsAt)}</span></div>
@@ -359,7 +360,8 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
         <div className="short-live-table-wrap"><table><thead><tr><th>전략</th><th>시간봉</th><th>최근 신호</th><th>봉 평가 / 주문 시도 / 체결 관측</th><th>관측 의미</th></tr></thead><tbody>{snapshot.runtime.strategies.map((row, index) => <tr key={`${row.selectionKey}:${index}`}><td>{row.pluginId && row.symbol ? `${row.pluginId} · ${row.symbol}` : row.label || row.selectionKey}<small className="short-live-meta">{SHORT_LIVE_ROUTES.find((route) => route.id === row.route)?.label || row.route}</small></td><td>{row.timeframe}</td><td>{row.signal === "NOT_OBSERVED" ? "미관측" : row.signal || "미관측"}</td><td>{row.decisionCount ?? "미확인"} / {row.orderAttemptCount ?? "미확인"} / {row.fillObservationCount ?? "미확인"}</td><td>{shortLiveRuntimeMeaning(row, snapshot.runtime)}{row.internalAllocationTransferCount > 0 && <small className="short-live-meta">전략 간 내부 배분 {row.internalAllocationTransferCount}회 · 거래소 체결과 구분</small>}</td></tr>)}</tbody></table></div>
       </>}
     </section>;
-  return <div className="short-live-workspace" aria-label="짧은 실거래 기능시험">
+  return <div className="short-live-workspace" aria-label={monitorContent ? "실시간 감시 작업공간" : "짧은 실거래 기능시험"}>
+    {monitorContent ?? <>
     {currentRun && runtimeObservation}
     {!currentRun && <section className="panel monitor-compact-summary" aria-label="실행 관측">
       <div role="status"><strong>{monitorView.state.title}</strong>{monitorView.state.detail && <p>{monitorView.state.detail}</p>}</div>
@@ -521,6 +523,15 @@ export default function ShortLiveTestPanel({ api = defaultApi, initialSnapshot, 
 
     </details>
     {!currentRun && runtimeObservation}
-    {legacyWorkspace && <section className="panel"><button type="button" className="secondary-button" onClick={() => setShowLegacy((value) => !value)} aria-expanded={showLegacy}>{showLegacy ? "기존 개별 연결 시험 닫기" : "기존 개별 연결 시험 열기"}</button>{showLegacy && legacyWorkspace}</section>}
+    </>}
+    {legacyWorkspace && <section className="panel" hidden={Boolean(monitorContent)}>
+      <button type="button" className="secondary-button" onClick={() => {
+        setLegacyVisited(true);
+        setShowLegacy(value => !value);
+      }} aria-expanded={showLegacy}>{showLegacy ? "기존 개별 연결 시험 닫기" : "기존 개별 연결 시험 열기"}</button>
+      {legacyVisited && <div hidden={!showLegacy || Boolean(monitorContent)}>
+        {React.cloneElement(legacyWorkspace, { activeView: activeView && viewMode === "setup" && showLegacy })}
+      </div>}
+    </section>}
   </div>;
 }

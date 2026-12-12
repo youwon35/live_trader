@@ -146,7 +146,7 @@ test("functional tests expose explicit KIS and crypto routes without passive cry
   assert.match(appSource, /React\.lazy\(\(\) => import\("\.\/FunctionalTestWorkspace"\)\)/);
   assert.match(functionalSource, /React\.lazy\(\(\) => import\("\.\/CryptoFirstLivePanel"\)\)/);
   assert.match(functionalSource, /useState\("kis"\)/);
-  assert.match(functionalSource, /if \(testRoute !== "kis"\) return undefined/);
+  assert.match(functionalSource, /useVisibleStatusPoll\(observeQuietly, 60_000, activeView && testRoute === "kis", observationRequired/);
   assert.match(functionalSource, /role="tablist" aria-label="기능시험 경로"/);
   assert.match(functionalSource, />\s*KIS 기간형\s*<\/button>/);
   assert.match(functionalSource, />\s*코인 2시간\s*<\/button>/);
@@ -168,10 +168,10 @@ test("functional tests expose explicit KIS and crypto routes without passive cry
   assert.match(functionalSource, /aria-controls="functional-test-crypto-panel"/);
   assert.match(functionalSource, /role="tabpanel"/);
   assert.match(functionalSource, /handleRouteTabKeyDown/);
-  assert.match(functionalSource, /<CryptoFirstLivePanel onSafetyStateChange=\{setCryptoSafety\} \/>/);
+  assert.match(functionalSource, /<CryptoFirstLivePanel activeView=\{activeView\} onSafetyStateChange=\{setCryptoSafety\} \/>/);
   assert.equal((functionalSource.match(/<CryptoFirstLivePanel/g) || []).length, 1);
   assert.match(cryptoSource, /<dt>계정 Fingerprint<\/dt>/);
-  assert.match(cryptoSource, /safeTerminalStates = new Set\(\["IDLE", "FINALIZED"\]\)/);
+  assert.match(cryptoSource, /settledLaneStates = new Set\(\["IDLE", "FINALIZED"\]\)/);
   assert.match(cryptoSource, /onSafetyStateChange\?\.\(safetyState\)/);
   assert.doesNotMatch(functionalSource, /className="functional-test-boundary"/);
   assert.match(functionalSource, /aria-expanded=\{showBinding\}/);

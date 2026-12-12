@@ -10,7 +10,9 @@ export function createVisibleStatusPoll({ refresh, activeView = true, observatio
   const wanted = () => required || (view && visible());
   function read() {
     if (disposed || !wanted() || flight) return flight;
-    flight = Promise.resolve().then(refresh).catch(() => {}).finally(() => { flight = null; });
+    flight = Promise.resolve().then(() => {
+      if (!disposed && wanted()) return refresh();
+    }).catch(() => {}).finally(() => { flight = null; });
     return flight;
   }
   function sync(catchUp = false, readOnResume = true) {

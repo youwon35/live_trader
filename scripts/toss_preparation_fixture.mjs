@@ -11,8 +11,24 @@ const { outputFiles } = await build({
     import { createRoot } from "react-dom/client";
     import TossCashOperationPanel from "./src/TossCashOperationPanel.jsx";
     import CryptoFirstLivePanel from "./src/CryptoFirstLivePanel.jsx";
-    const crypto = new URLSearchParams(location.search).has("crypto");
-    createRoot(document.getElementById("root")).render(crypto ? <CryptoFirstLivePanel /> : <TossCashOperationPanel />);
+    import ShortLiveTestPanel from "./src/ShortLiveTestPanel.jsx";
+    import FunctionalTestWorkspace from "./src/FunctionalTestWorkspace.jsx";
+    const query = new URLSearchParams(location.search);
+    const api = { catalog: async () => ({}), snapshot: async () => ({}) };
+    function PollingWorkspace() {
+      const [tab, setTab] = React.useState("toss");
+      const [legacyVisited, setLegacyVisited] = React.useState(false);
+      return <>
+        <button onClick={() => setTab("toss")}>토스 탭</button>
+        <button onClick={() => { setLegacyVisited(true); setTab("legacy"); }}>기능시험 탭</button>
+        <button onClick={() => setTab("other")}>다른 탭</button>
+        <div hidden={tab !== "toss"}><TossCashOperationPanel activeView={tab === "toss"} /></div>
+        {legacyVisited && <div hidden={tab !== "legacy"}><ShortLiveTestPanel api={api}
+          activeView={tab === "legacy"} legacyWorkspace={<FunctionalTestWorkspace />} /></div>}
+      </>;
+    }
+    createRoot(document.getElementById("root")).render(query.has("crypto") ? <CryptoFirstLivePanel />
+      : query.has("polling") ? <PollingWorkspace /> : <TossCashOperationPanel />);
   ` },
   bundle: true, format: "esm", outfile: "fixture.js", write: false, logLevel: "silent",
 });
@@ -21,6 +37,7 @@ const target = { kind: "strategy", strategyId: "fixture-strategy" };
 const item = { key: "fixture-target", label: "시험용 국내 주식 전략", target };
 const assets = new Map(outputFiles.map(file => [file.path.endsWith(".css") ? "/fixture.css" : "/fixture.js", file.text]));
 const reads = [];
+const statusReads = [];
 const prepareCalls = [];
 const cleanupCalls = [];
 const unexpected = [];
@@ -28,6 +45,8 @@ let catalog = { ok: false, reason: "모의 전략 목록 오류" };
 let status = { ok: true, state: "IDLE" };
 let heldStatus = null;
 let cryptoStatusError = false;
+let cryptoState = { prepared: true, terminalState: "IDLE" };
+let kisState = { ok: true, status: "STOPPED" };
 let cryptoActionError = true;
 let cryptoActions = 0;
 const ownerA = "live-runtime:toss-owner-0000000a";
@@ -67,6 +86,7 @@ try {
         return route.fulfill({ json: { ok: true, budgetKrwByMarket: { KR: 410000, US: 520000 }, durationHours: 4 } });
       }
       if (method === "GET" && pathname === "/api/toss/operation/status") {
+        statusReads.push(pathname);
         if (heldStatus) {
           const held = heldStatus;
           heldStatus = null;
@@ -96,9 +116,14 @@ try {
         return route.fulfill({ json: status });
       }
       if (method === "GET" && ["/api/upbit-functional/status", "/api/binance-spot-functional/status"].includes(pathname)) {
+        statusReads.push(pathname);
         return cryptoStatusError
           ? route.fulfill({ status: 503, json: { reason: "모의 계좌 상태 미수신" } })
-          : route.fulfill({ json: { prepared: true, terminalState: "IDLE" } });
+          : route.fulfill({ json: cryptoState });
+      }
+      if (method === "GET" && pathname === "/api/functional-test") {
+        statusReads.push(pathname);
+        return route.fulfill({ json: kisState });
       }
       if (method === "POST" && pathname === "/api/crypto-first-live/reprepare") {
         cryptoActions += 1;
@@ -182,19 +207,21 @@ try {
   const recoveryDisclosure = panel.getByText("이전 운용 정리 필요 · 2건", { exact: true });
   await recoveryDisclosure.waitFor();
   await releaseStopPoll(running);
-  await recoveryDisclosure.click();
   const first = panel.getByRole("article", { name: "운용 0000000a" });
   const second = panel.getByRole("article", { name: "운용 0000000b" });
   await first.getByText("••••1234", { exact: true }).waitFor();
-  await first.getByText("005930 · 2주", { exact: true }).waitFor();
-  await second.getByText("AAPL · 4주", { exact: true }).waitFor();
+  const holdingRow = (card, symbol) => card.getByRole("row").filter({ has: page.getByRole("cell", { name: symbol, exact: true }) });
+  await holdingRow(first, "005930").getByRole("cell", { name: "2", exact: true }).waitFor();
+  await holdingRow(second, "AAPL").getByRole("cell", { name: "4", exact: true }).waitFor();
   const closeButton = card => card.getByRole("button", { name: "이 운용의 보유분 매도·정리", exact: true });
+  await first.getByText("보유분 정리 검토", { exact: true }).click();
+  await second.getByText("보유분 정리 검토", { exact: true }).click();
   await first.getByRole("checkbox").check();
   assert.equal(await closeButton(first).isEnabled(), true);
   assert.equal(await closeButton(second).isDisabled(), true);
   status = recoveryStatus("fixture-position-a-2", "3");
   await page.clock.runFor(5000);
-  await first.getByText("005930 · 3주", { exact: true }).waitFor();
+  await holdingRow(first, "005930").getByRole("cell", { name: "3", exact: true }).waitFor();
   assert.equal(await first.getByRole("checkbox").isChecked(), false);
   assert.equal(await closeButton(first).isDisabled(), true);
 
@@ -233,6 +260,77 @@ try {
   assert.equal(await rejected.count(), 0);
   assert.equal(cryptoActions, 2);
   assert.equal(reads.length, 4);
+  const beforePollingWrites = prepareCalls.length + cleanupCalls.length + cryptoActions;
+  const count = path => statusReads.filter(value => value === path).length;
+  const tossPath = "/api/toss/operation/status", kisPath = "/api/functional-test";
+  const upbitPath = "/api/upbit-functional/status", binancePath = "/api/binance-spot-functional/status";
+  async function waitForReads(path, expected) {
+    for (let attempt = 0; attempt < 40 && count(path) < expected; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(count(path), expected, path);
+  }
+  status = { ok: true, state: "IDLE" };
+  const beforeOpen = count(tossPath);
+  await page.goto(origin + "/?polling");
+  await waitForReads(tossPath, beforeOpen + 1);
+  await page.getByRole("button", {name: "다른 탭", exact: true}).click();
+  await page.clock.runFor(120_000);
+  await waitForReads(tossPath, beforeOpen + 1);
+  status = { ok: true, state: "STOPPING", running: true };
+  await page.getByRole("button", {name: "토스 탭", exact: true}).click();
+  await waitForReads(tossPath, beforeOpen + 2);
+  await page.getByText("소유 주문 정리 중", {exact: true}).waitFor();
+  await page.getByRole("button", {name: "다른 탭", exact: true}).click();
+  status = { ok: true, state: "STOPPED" };
+  await page.clock.runFor(5500);
+  await waitForReads(tossPath, beforeOpen + 3);
+  await page.clock.runFor(120_000);
+  await waitForReads(tossPath, beforeOpen + 3);
+
+  await page.getByRole("button", {name: "기능시험 탭", exact: true}).click();
+  const openLegacy = page.getByRole("button", {name: "기존 개별 연결 시험 열기", exact: true});
+  await openLegacy.click();
+  await waitForReads(kisPath, 1);
+  await page.getByRole("button", {name: "기존 개별 연결 시험 닫기", exact: true}).click();
+  await page.clock.runFor(120_000);
+  await waitForReads(kisPath, 1);
+  kisState = { ok: true, status: "PAUSING" };
+  await openLegacy.click();
+  await waitForReads(kisPath, 2);
+  await page.getByText("오늘 정지 처리 중", {exact: true}).waitFor();
+  await page.getByRole("button", {name: "기존 개별 연결 시험 닫기", exact: true}).click();
+  kisState = { ok: true, status: "PAUSED" };
+  await page.clock.runFor(61_000);
+  await waitForReads(kisPath, 3);
+  await page.clock.runFor(120_000);
+  await waitForReads(kisPath, 3);
+
+  await openLegacy.click();
+  await waitForReads(kisPath, 4);
+  const beforeCrypto = [count(upbitPath), count(binancePath)];
+  await page.getByRole("tab", {name: "코인 2시간", exact: true}).click();
+  await waitForReads(upbitPath, beforeCrypto[0] + 1);
+  await waitForReads(binancePath, beforeCrypto[1] + 1);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.runFor(120_000);
+  await waitForReads(upbitPath, beforeCrypto[0] + 1);
+  await waitForReads(binancePath, beforeCrypto[1] + 1);
+  cryptoState = { prepared: true, terminalState: "RECONCILIATION_REQUIRED", sessionId: "offline-test-session" };
+  await page.evaluate(() => {
+    delete document.visibilityState;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await waitForReads(upbitPath, beforeCrypto[0] + 2);
+  await waitForReads(binancePath, beforeCrypto[1] + 2);
+  await page.getByRole("button", {name: "기존 개별 연결 시험 닫기", exact: true}).click();
+  await page.clock.runFor(5500);
+  await waitForReads(upbitPath, beforeCrypto[0] + 3);
+  await waitForReads(binancePath, beforeCrypto[1] + 3);
+  assert.equal(prepareCalls.length + cleanupCalls.length + cryptoActions, beforePollingWrites);
   assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ ok: true, checks: [
@@ -241,6 +339,7 @@ try {
     "late poll cannot replace a completed start, stop, or recovery",
     "only the selected owner and confirmed holdings revision enable a mock close",
     "crypto command error survives a successful refresh and clears after a successful command",
+    "Toss, KIS, and both coin readers issue zero idle offscreen reads over two minutes, one on return, and continue required observations offscreen",
   ], realAccountQueries: 0, realOrders: 0 }));
 } finally {
   await browser.close();
