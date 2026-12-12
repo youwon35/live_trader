@@ -61,8 +61,8 @@ export function readRuntimeActionResult(response, action) {
   }
   if (receipt.status === "SUCCEEDED") return { ok: true, reason: "서버에 기록된 원래 요청이 완료됐습니다." };
   if (receipt.status === "REJECTED") return { ok: false, reason: receipt.result?.reasonCode || "서버에 기록된 원래 요청이 거절됐습니다." };
-  if (receipt.status === "PARTIAL") return { ok: false, reason: receipt.result?.runtimeStopped
-    ? "요청한 운용은 중지됐습니다. 남아 있는 주문·체결 대조를 확인하세요."
+  if (receipt.status === "PARTIAL") return { ok: false, partial: true, runtimeStopped: receipt.result?.runtimeStopped === true, reason: receipt.result?.runtimeStopped
+    ? "운용 중지 확인 · 남아 있는 주문·체결 대조가 필요합니다."
     : "시작 이후 완료되지 않은 단계가 있습니다. 현재 운용 상태를 확인하세요." };
   return null;
 }

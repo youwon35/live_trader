@@ -2,7 +2,8 @@ import { markTaskNotificationEventsRead, readTaskNotificationEvents } from "../.
 import { createNotificationCenter } from "../../../packages/design/notification-center.js";
 import { loadNotificationState, markNotificationEventsRead, notificationView, saveNotificationState } from "../../../packages/design/notification-state.js";
 import "../../../packages/design/notification-center.css";
-import { applyLiveNotificationSnapshot, recordLiveStartResult } from "./liveNotificationState.js";
+import { applyLiveNotificationSnapshot, recordLiveSettingResult, recordLiveStartResult } from "./liveNotificationState.js";
+import { settingActionResult } from "./settingActionResult.js";
 import appIcon from "../assets/app-icon.svg";
 import { runDoctorChecks, DOCTOR_CHECK_LABELS, doctorCategorySummary, doctorHistoryPresentation, launchConditionPresentation, deploymentMetadataLabel, diagnosticSafetyContext, preflightCheckPresentation, ordinarySafetyPresentation } from "./diagnosticPresentation.js";
 import RuntimeBatchLauncher from "./RuntimeBatchLauncher.jsx";
@@ -437,6 +438,8 @@ function disconnectedSnapshot(nativeEmergency = {}, previousSnapshot = {}) {
     ...fallbackSnapshot,
     kill_switch: emergency.active,
     emergency_stop: emergency,
+    risk_settings: previousSnapshot.risk_settings ?? fallbackSnapshot.risk_settings,
+    retry_policy: previousSnapshot.retry_policy ?? fallbackSnapshot.retry_policy,
   };
 }
 
@@ -1677,6 +1680,8 @@ function App() {
   const [connectionError, setConnectionError] = useState("");
   const [accountRefreshState, setAccountRefreshState] = useState(initialAccountRefreshState);
   const [error, setError] = useState("");
+  const [settingResults, setSettingResults] = useState({});
+  const settingsInFlight = useRef(new Set());
   const [emergencyFeedback, setEmergencyFeedback] = useState("");
   const [emergencyAction, setEmergencyAction] = useState("");
   const [safetyConfirmation, setSafetyConfirmation] = useState(null);
@@ -2013,7 +2018,7 @@ function App() {
     return () => window.removeEventListener("resize", position);
   }, [notificationsOpen]);
 
-  async function runAction(action, { allowDuringEmergency = false, preserveSnapshotWithoutPayload = false } = {}) {
+  async function runAction(action, { allowDuringEmergency = false, preserveSnapshotWithoutPayload = false, settingChange = false } = {}) {
     if (emergencyActionInFlightRef.current && !allowDuringEmergency) {
       return { ok: false, busy: true, reason: "emergency-action-in-progress" };
     }
@@ -2045,9 +2050,31 @@ function App() {
       }
       if (safetyEpoch === snapshotSafetyEpochRef.current) setError(reason);
       return { ok: false, reason, cancelled: isSafetyConfirmationCancelled(err),
-        outcomeUnknown: err?.runtimeBatchSubmissionAttempted === true || err?.runtimeSubmissionOutcomeUnknown === true };
+        outcomeUnknown: err?.runtimeBatchSubmissionAttempted === true || err?.runtimeSubmissionOutcomeUnknown === true
+          || (settingChange && (isApiConnectionFailure(err) || isApiRequestTimeout(err)
+            || err?.code === "INVALID_RESPONSE" || err?.status >= 500)) };
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function saveSetting(kind, setting, value) {
+    const field = `${kind}:${setting.key}`;
+    if (settingsInFlight.current.has(field)) return null;
+    settingsInFlight.current.add(field);
+    setSettingResults((current) => ({ ...current, [field]: { status: "pending", label: "저장 결과 확인 중", tone: "info" } }));
+    try {
+      const write = kind === "risk" ? setRiskSetting : setRetryPolicy;
+      const result = await runAction(() => write(setting.key, value), { preserveSnapshotWithoutPayload: true, settingChange: true });
+      const outcome = settingActionResult(result);
+      setSettingResults((current) => ({ ...current, [field]: outcome }));
+      if (outcome) {
+        const id = `setting-result:${globalThis.crypto.randomUUID()}`;
+        setNotificationState((current) => recordLiveSettingResult(current, outcome, { id, title: setting.label }));
+      }
+      return result;
+    } finally {
+      settingsInFlight.current.delete(field);
     }
   }
 
@@ -2091,6 +2118,7 @@ function App() {
     if (resolved) updateRecovery(failure, false);
     setRuntimeActionFailures((current) => current.map((row) => row.requestId === failure.requestId
       ? { ...row, checking: false, unknown: !resolved, observed: resolved?.ok === true,
+        partial: resolved?.partial === true, runtimeStopped: resolved?.runtimeStopped === true,
         reason: resolved?.reason || observed || "원래 요청의 서버 결과를 아직 확인하지 못했습니다." } : row));
   }
 
@@ -2121,9 +2149,14 @@ function App() {
       if (result?.ok === false && !result.cancelled) {
         const reason = result.reason || (kind === "start" ? "시작 결과를 확인하지 못했습니다." : "중지 결과를 확인하지 못했습니다.");
         if (!trackRecovery && result.outcomeUnknown) return result;
-        setRuntimeActionFailures((current) => [...current, { ...(submitted || pending), reason, unknown }]);
+        setRuntimeActionFailures((current) => [...current, { ...(submitted || pending), reason, unknown,
+          partial: !unknown && kind === "stop" && result.runtimeStopped === true, runtimeStopped: result.runtimeStopped === true }]);
       } else if (unknown) {
         setRuntimeActionFailures((current) => [...current, { ...submitted, unknown, reason: "서버 응답에서 실행 상태를 확인하지 못했습니다." }]);
+      } else if (submitted && result?.ok === true) {
+        const evidence = observeRuntimeAction(result.snapshot, submitted);
+        setRuntimeActionFailures((current) => [...current, { ...submitted, observed: Boolean(evidence), accepted: true,
+          reason: evidence || "서버가 요청을 접수했습니다. 아래 운용 상태에서 실제 진행 결과를 확인하세요." }]);
       }
       return result;
     } finally {
@@ -2697,14 +2730,19 @@ function App() {
           onDirectStrategyConnected={selectConnectedStrategy}
           searchQuery={searchQuery}
           pageContext={(
-            <>
-              {(connectionError || error) && snapshot.api_connected === false && (
-                <section className="api-connection-banner ts-text-region" role="alert">
+            <section className={`live-page-status${snapshot.api_connected === false && connectionError ? " api-connection-banner" : ""}`}
+              aria-label="연결 및 자료 준비 상태">
+              <div className="live-page-connection">
+                <div className="live-page-status-label" role="status">
                   <Network size={18} />
+                  <strong>{snapshotRefreshing ? "연결 확인 중" : snapshot.api_connected === true ? "로컬 서버 연결됨" : "현재 운용 상태 미확인"}</strong>
+                </div>
+                {(snapshot.api_connected === false || error) && <details className="live-page-status-detail ts-disclosure">
+                  <summary>{snapshot.api_connected === false ? "연결 상세" : "작업 메시지"}</summary>
                   <div>
-                    <strong>현재 운용 상태를 확인할 수 없습니다. 연결이 끊겨도 진행 중인 거래가 계속될 수 있습니다.</strong>
-                    <span>
-                      {connectionError || error} · {snapshot.emergency_stop?.active
+                    {snapshot.api_connected === false && <>
+                      <strong>연결이 끊겨도 진행 중인 거래가 계속될 수 있습니다.</strong>
+                      <p>{connectionError || "현재 로컬 서버 응답을 확인하지 못했습니다."} · {snapshot.emergency_stop?.active
                         ? snapshot.emergency_stop?.durable
                           ? "독립 Kill 래치는 내구 저장된 상태입니다."
                           : "독립 Kill은 Fail-Closed지만 내구 저장을 확인해야 합니다."
@@ -2713,19 +2751,28 @@ function App() {
                             ? "독립 Kill 래치는 현재 해제 상태이며 Kill 실행 경로는 사용 가능합니다."
                             : "독립 Kill 상태는 확인하지 못했지만 Kill 실행 경로는 사용 가능합니다."
                           : "독립 Kill은 데스크톱 앱에서만 실행할 수 있습니다."}
-                    </span>
+                      </p>
+                    </>}
+                    {error && error !== connectionError && <p>작업 메시지 · {error}</p>}
                   </div>
+                </details>}
+              </div>
+              <div className="live-page-status-actions">
+                {!showingProgramDiagnostics && selectedNav !== "progress" &&
+                  Object.values(marketGapViews).some((view) => !["COMPLETE", "CANCELLED"].includes(view.phase)) &&
+                  <details className="live-page-status-detail ts-disclosure">
+                    <summary>시세 준비 상세</summary>
+                    <div><MarketGapPreparationPanel views={marketGapViews}
+                      compact={!["automation", "automation-batch"].includes(selectedNav)} onOpen={() => navigateWorkspace("progress")}
+                      onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} /></div>
+                  </details>}
+                {snapshot.api_connected === false &&
                   <button className="mini-button" type="button" disabled={loading || snapshotRefreshing || accountRefreshState.pending} aria-busy={snapshotRefreshing || accountRefreshState.pending} onClick={refresh}>
                     <RefreshCcw size={14} />
                     {snapshotRefreshing ? "연결 확인 중…" : accountRefreshState.pending ? "계좌 조회 완료 대기…" : "다시 연결"}
-                  </button>
-                </section>
-              )}
-
-              {!showingProgramDiagnostics && selectedNav !== "progress" && <MarketGapPreparationPanel views={marketGapViews}
-                compact={!["automation", "automation-batch"].includes(selectedNav)} onOpen={() => navigateWorkspace("progress")}
-                onCancel={(key) => { void cancelMarketGapPreparation(key); }} onContinue={continueMarketGapPreparation} />}
-            </>
+                  </button>}
+              </div>
+            </section>
           )}
           preparationContent={(
             <>
@@ -2770,8 +2817,9 @@ function App() {
           onStrategyLifecycle={(strategy, action) => runAction(() => setStrategyLifecycle(strategy, action))}
           onWatchdog={() => runAction(runWatchdog)}
           onTestIntent={() => runAction(submitTestIntent)}
-          onRiskSetting={(name, value) => runAction(() => setRiskSetting(name, value))}
-          onRetryPolicy={(name, value) => runAction(() => setRetryPolicy(name, value))}
+          settingResults={settingResults}
+          onRiskSetting={(setting, value) => saveSetting("risk", setting, value)}
+          onRetryPolicy={(setting, value) => saveSetting("retry", setting, value)}
           onRetryOrder={(orderId) => runAction(() => retryOrder(orderId))}
           onCancelOrder={(orderId) => runAction(() => cancelOrder(orderId))}
           onReconcile={() => runAction(runReconciliation)}
@@ -2927,6 +2975,7 @@ function WorkspaceContent({
   onStrategyLifecycle,
   onWatchdog,
   onTestIntent,
+  settingResults,
   onRiskSetting,
   onRetryPolicy,
   onRetryOrder,
@@ -3027,8 +3076,10 @@ function WorkspaceContent({
               onChange={onChecklistChange} onOpenAccounts={() => onNavigate("accounts")} />
             <CompactDisclosure className="live-grid-full" title="리스크 정책·재시도·선물 계산">
               <section className="ts-panel-grid ts-panel-grid--two live-secondary-panel-grid">
-                <RiskSettingsPanel settings={snapshot.risk_settings} snapshot={snapshot} context={deploymentContext} onRiskSetting={onRiskSetting} />
-                <RetryPolicyPanel policy={snapshot.retry_policy} onRetryPolicy={onRetryPolicy}>
+                <RiskSettingsPanel settings={snapshot.risk_settings} snapshot={snapshot} context={deploymentContext}
+                  results={settingResults} onRiskSetting={onRiskSetting} />
+                <RetryPolicyPanel policy={snapshot.retry_policy} connected={snapshot.api_connected === true}
+                  results={settingResults} onRetryPolicy={onRetryPolicy}>
                   <RetryDecisionMatrixPanel matrix={snapshot.retry_policy_matrix} />
                 </RetryPolicyPanel>
                 <FuturesRiskSimulatorPanel strategies={selectedStrategy ? [selectedStrategy] : []} />
@@ -5979,20 +6030,7 @@ function AutomationLauncherPanel({
   return (
     <section className={`panel automation-panel ${className}`.trim()}>
       <PanelHeader title="운용 실행" />
-      {runtimeActionFailures.map((failure) => (
-        <div key={`${failure.kind}:${failure.profileId}:${failure.deploymentId}:${failure.runtimeId}`}
-          {...semanticSurfaceProps(failure.observed ? "success" : failure.unknown ? "warning" : "danger", "continuous-runtime-status")}
-          role={failure.observed ? "status" : "alert"}>
-          <strong>{failure.kind === "start" ? "운용 시작" : "운용 중지"} · {failure.observed ? "상태 확인" : failure.unknown ? "결과 미확인" : "실패"}</strong>
-          {failure.deploymentId && <span>{runtimeDeployments.find((item) => item.id === failure.deploymentId)?.name || failure.deploymentId}</span>}
-          <span>{runtimeOperationReason(failure.reason)}</span>
-          {failure.unknown && failure.requestId && <small className="ts-text-region">요청 ID <code>{failure.requestId}</code></small>}
-          {failure.unknown && failure.requestId && onCheckRuntimeResult && <button type="button" className="mini-button"
-            disabled={failure.checking === true} onClick={() => void onCheckRuntimeResult(failure)}>
-            {failure.checking ? "확인 중" : "같은 요청 결과 확인"}
-          </button>}
-        </div>
-      ))}
+      <RuntimeActionResults rows={runtimeActionFailures} deployments={runtimeDeployments} onCheck={onCheckRuntimeResult} />
       {accountRuntimes.length > 0 && (
         <div id="live-running-operations" className="runtime-account-list" tabIndex={-1} aria-label="실행 중인 계좌별 포트폴리오">
           {accountRuntimes.map((row) => {
@@ -6312,16 +6350,82 @@ function isCryptoStrategy(strategy) {
 }
 
 
-function RiskSettingsPanel({ settings, snapshot = {}, context = {}, onRiskSetting }) {
+function runtimeResultLabel(row) {
+  if (!row) return "시작·중지 요청 없음";
+  if (row.runtimeStopped && row.partial) return "운용 중지 확인 · 주문 대조 필요";
+  const action = row.kind === "start" ? "운용 시작" : "운용 중지";
+  const state = row.partial ? "후속 확인 필요" : row.unknown ? "결과 미확인"
+    : row.observed ? "상태 확인" : row.accepted ? "요청 접수" : "요청 실패";
+  return `${action} · ${state}`;
+}
+
+function RuntimeActionResults({ rows, deployments, onCheck }) {
+  const latest = rows.find((row) => row.unknown) || rows.at(-1);
+  const checkable = latest?.unknown && latest.requestId && onCheck;
+  return <div className="runtime-action-result-slot">
+    <strong role="status">{runtimeResultLabel(latest)}</strong>
+    <div className="live-page-status-actions">
+      {checkable && <button type="button" className="mini-button"
+        disabled={latest.checking === true} onClick={() => void onCheck(latest)}>
+        {latest.checking ? "확인 중" : "같은 요청 결과 확인"}
+      </button>}
+      {latest && <details className="live-page-status-detail ts-disclosure">
+        <summary>요청 상세</summary>
+        <div>
+          {rows.map((row) => <section key={row.requestId || `${row.kind}:${row.profileId}:${row.deploymentId}:${row.runtimeId}`}>
+            <strong>{runtimeResultLabel(row)}</strong>
+            {row.deploymentId && <p>{deployments.find((item) => item.id === row.deploymentId)?.name || row.deploymentId}</p>}
+            <p>{runtimeOperationReason(row.reason)}</p>
+            {row.unknown && row.requestId && <p>요청 ID <code>{row.requestId}</code></p>}
+            {row !== latest && row.unknown && row.requestId && onCheck && <button type="button" className="mini-button"
+              disabled={row.checking === true} onClick={() => void onCheck(row)}>
+              {row.checking ? "확인 중" : "같은 요청 결과 확인"}
+            </button>}
+          </section>)}
+        </div>
+      </details>}
+    </div>
+  </div>;
+}
+
+function SettingNumberInput({ setting, onSave, onDraftChange, disabled = false }) {
+  const [draft, setDraft] = useState(null);
+  function changeDraft(value) {
+    setDraft(value);
+    onDraftChange?.(value);
+  }
+  async function commitChange(event) {
+    const value = event.currentTarget.value;
+    if (disabled || draft === null) return;
+    if (Number(value) === Number(setting.value)) {
+      changeDraft(null);
+      return;
+    }
+    const result = await onSave(setting, value);
+    if (result?.ok === true) changeDraft(null);
+  }
+  return <label>
+    <input type="number" value={draft ?? setting.value} min={setting.min} max={setting.max} step={setting.step}
+      aria-label={setting.label} aria-describedby={`setting-result-${setting.key}`} disabled={disabled}
+      onChange={(event) => changeDraft(event.target.value)} onBlur={commitChange}
+      onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+    <span>{setting.unit}</span>
+  </label>;
+}
+
+function SettingResult({ setting, result }) {
+  return <div className="setting-result-slot" id={`setting-result-${setting.key}`}>
+    <div role="status"><StatusPill tone={result?.tone || "neutral"}>{result?.label || "저장 요청 없음"}</StatusPill></div>
+    {result?.detail && <details className="setting-result-detail ts-disclosure">
+      <summary>상세</summary>
+      <p>{result.detail}</p>
+    </details>}
+  </div>;
+}
+
+function RiskSettingsPanel({ settings, snapshot = {}, context = {}, results, onRiskSetting }) {
   const [capitalDraft, setCapitalDraft] = useState(null);
   const capitalSetting = settings.find(setting => setting.key === "strategy_capital_limit_krw");
-  useEffect(() => { setCapitalDraft(null); }, [capitalSetting?.value, context.id]);
-  function commitChange(event, setting) {
-    const nextValue = event.currentTarget.value;
-    if (Number(nextValue) !== Number(setting.value)) {
-      onRiskSetting(setting.key, nextValue);
-    }
-  }
 
   return (
     <section className="panel risk-settings-panel">
@@ -6334,22 +6438,10 @@ function RiskSettingsPanel({ settings, snapshot = {}, context = {}, onRiskSettin
               <strong>{setting.label}</strong>
               <span>{setting.detail}</span>
             </div>
-            <label>
-              <input
-                key={`${setting.key}-${setting.value}`}
-                type="number"
-                defaultValue={setting.value}
-                min={setting.min}
-                max={setting.max}
-                step={setting.step}
-                onChange={event => { if (setting.key === "strategy_capital_limit_krw") setCapitalDraft(event.target.value); }}
-                onBlur={(event) => commitChange(event, setting)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") event.currentTarget.blur();
-                }}
-              />
-              <span>{setting.unit}</span>
-            </label>
+            <SettingNumberInput setting={setting} onSave={onRiskSetting}
+              disabled={snapshot.api_connected !== true || results[`risk:${setting.key}`]?.status === "pending"}
+              onDraftChange={setting === capitalSetting ? setCapitalDraft : undefined} />
+            <SettingResult setting={setting} result={results[`risk:${setting.key}`]} />
           </div>
         ))}
       </div>
@@ -6436,14 +6528,7 @@ function OrderQueueSummaryPanel({ summary }) {
   );
 }
 
-function RetryPolicyPanel({ policy, onRetryPolicy, children }) {
-  function commitNumber(event, setting) {
-    const nextValue = event.currentTarget.value;
-    if (Number(nextValue) !== Number(setting.value)) {
-      onRetryPolicy(setting.key, nextValue);
-    }
-  }
-
+function RetryPolicyPanel({ policy, connected, results, onRetryPolicy, children }) {
   return (
     <section className="panel retry-policy-panel">
       <PanelHeader title="재시도 정책" />
@@ -6461,25 +6546,12 @@ function RetryPolicyPanel({ policy, onRetryPolicy, children }) {
                 checked={settingsBooleanValue(setting.value)}
                 className="switch-label"
                 label={setting.label}
-                onChange={(checked) => onRetryPolicy(setting.key, checked)}
+                disabled={!connected || results[`retry:${setting.key}`]?.status === "pending"}
+                onChange={(checked) => onRetryPolicy(setting, checked)}
               />
-            ) : (
-              <label>
-                <input
-                  key={`${setting.key}-${setting.value}`}
-                  type="number"
-                  defaultValue={setting.value}
-                  min={setting.min}
-                  max={setting.max}
-                  step={setting.step}
-                  onBlur={(event) => commitNumber(event, setting)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") event.currentTarget.blur();
-                  }}
-                />
-                <span>{setting.unit}</span>
-              </label>
-            )}
+            ) : <SettingNumberInput setting={setting} onSave={onRetryPolicy}
+              disabled={!connected || results[`retry:${setting.key}`]?.status === "pending"} />}
+            <SettingResult setting={setting} result={results[`retry:${setting.key}`]} />
           </div>
         ))}
       </div>

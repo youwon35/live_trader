@@ -301,3 +301,14 @@ export function recordLiveStartResult(state, result, context = {}, now = Date.no
     })],
   });
 }
+
+export function recordLiveSettingResult(state, outcome, { id, title }, now = Date.now()) {
+  if (!outcome) return state;
+  const recordedAt = new Date(now).toISOString();
+  return recordNotificationEvent(state, {
+    id, recordedAt, occurredAt: recordedAt, sourceApp: APP,
+    kind: "setting-result", severity: outcome.status === "saved" ? "info" : "warning",
+    scope: liveScope(), scopeLabel: title, title: `${title} · ${outcome.label}`,
+    detail: outcome.detail, actionTarget: "risk", actionLabel: "리스크 정책 보기",
+  });
+}

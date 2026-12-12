@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { observeRuntimeAction, readRuntimeActionRecovery, readRuntimeActionResult, writeRuntimeActionRecovery } from "../src/runtimeActionRecovery.js";
+import { settingActionResult } from "../src/settingActionResult.js";
 
 const start = {
   requestId: "a2ca9fb6-277d-4f6e-b5cc-d1528ef42a2b",
@@ -37,7 +38,19 @@ test("an exact stop receipt can prove a stop while account cleanup remains pendi
   const scope = { action: "kis-stop-and-reconcile", profileId: stop.profileId, deploymentId: stop.deploymentId, runtimeId: stop.runtimeId };
   const receipt = { requestId: stop.requestId, status: "PARTIAL", scope, result: { runtimeStopped: true } };
   assert.match(readRuntimeActionResult({ ok: true, receipt }, stop).reason, /대조/);
+  assert.equal(readRuntimeActionResult({ ok: true, receipt }, stop).partial, true);
+  assert.equal(readRuntimeActionResult({ ok: true, receipt }, stop).runtimeStopped, true);
   assert.equal(readRuntimeActionResult({ ok: true, receipt: { ...receipt, scope: { ...scope, runtimeId: "other" } } }, stop), null);
+});
+
+test("setting receipts distinguish saved, rejected, uncertain and cancelled requests", () => {
+  assert.equal(settingActionResult({ ok: true }).status, "saved");
+  assert.deepEqual(settingActionResult({ ok: false, reason: "설정 범위를 초과했습니다." }), {
+    status: "rejected", label: "저장 거절", tone: "danger", detail: "설정 범위를 초과했습니다.",
+  });
+  assert.equal(settingActionResult({ ok: false, outcomeUnknown: true }).status, "unknown");
+  assert.equal(settingActionResult({}).status, "unknown");
+  assert.equal(settingActionResult({ ok: false, cancelled: true }), null);
 });
 
 test("snapshot evidence distinguishes a current matching scope from an unrelated or old runtime", () => {
