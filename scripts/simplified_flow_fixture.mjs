@@ -465,11 +465,14 @@ try {
       await page.reload();
       await nav.getByRole('button', { name: '자동매매', exact: true }).click();
       await receiptCheck.waitFor();
+      const receiptDetails = page.locator('details.live-page-status-detail > summary');
+      await receiptDetails.click();
       await page.getByText(lostStopReceipt.requestId, { exact: true }).waitFor();
+      await receiptDetails.click();
       assert.equal(await selectB.getAttribute('aria-pressed'), 'true');
       assert.equal(runtimeMutations.length, 1);
       await receiptCheck.click();
-      await page.getByText('운용 중지 · 상태 확인', { exact: true }).waitFor();
+      await page.getByRole('status').filter({ hasText: /^운용 중지 · 상태 확인$/ }).waitFor();
       await topbar.getByText('실행 대기', { exact: true }).waitFor();
       assert.equal(receiptLookups, 1);
       assert.equal(runtimeMutations.length, 1);

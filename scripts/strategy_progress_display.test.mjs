@@ -6,7 +6,7 @@ import { transformSync } from 'esbuild';
 import { executionApprovalLabel, strategyLifecycleRank } from '../../../packages/design/strategy-progress.js';
 import { readArtifactLifecycle } from '../../../packages/design/artifact-lifecycle.js';
 import { verifiedCanaryExecution } from '../src/executionAvailability.js';
-import { strategyDeploymentIdentity } from '../src/deploymentSelection.js';
+import { buildCurrentDeploymentOptions, deploymentContextMatchesPreflight, strategyDeploymentIdentity } from '../src/deploymentSelection.js';
 import {
   buildLiveStrategyProgress, liveDeploymentLifecycleLabel, liveStrategyLifecycleStage, liveStrategyValidationStage, liveStrategyPhaseFilter,
   liveStrategyPhaseId, liveStrategyPhaseLabel, liveStrategyPhaseOptions, liveStrategyProgressLabel, liveRuntimeModeLabel,
@@ -80,19 +80,25 @@ test('runtime-only or malformed projected rows cannot supply stored validation m
   assert.equal(liveStrategyLifecycleStage(incompleteDeployment), '');
 });
 
-// Compile only the actual passive selector function. App module initialization,
+// Compile the selector, its helpers and the separate preflight panel. App module initialization,
 // native bridges, backend imports and network requests are never executed.
 const appSource = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
-const selectorSource = appSource.slice(appSource.indexOf('function LiveStrategySelectorPanel('), appSource.indexOf('function StrategyDiscoveryToolbar('));
+const selectorSource = [
+  appSource.slice(appSource.indexOf('function strategyDeploymentContext('), appSource.indexOf('export function shortLiveHeaderState(')),
+  appSource.slice(appSource.indexOf('function liveOperationFacts('), appSource.indexOf('function LiveOperationTable(')),
+  appSource.slice(appSource.indexOf('function PreflightScopePanel('), appSource.indexOf('function OperationsOverviewPage(')),
+  appSource.slice(appSource.indexOf('function LiveStrategySelectorPanel('), appSource.indexOf('function StrategyDiscoveryToolbar(')),
+].join('\n');
 const compiledSelector = transformSync(selectorSource, { loader: 'jsx', jsx: 'transform', jsxFactory: 'React.createElement', jsxFragment: 'React.Fragment' }).code;
 const selectorDependencies = {
-  React, executionApprovalLabel, strategyLifecycleRank, verifiedCanaryExecution, readArtifactLifecycle, strategyDeploymentIdentity,
+  React, executionApprovalLabel, strategyLifecycleRank, verifiedCanaryExecution, readArtifactLifecycle, strategyDeploymentIdentity, deploymentContextMatchesPreflight,
   liveStrategyLifecycleStage, buildLiveStrategyProgress, liveStrategyProgressLabel, liveDeploymentLifecycleLabel,
   formatKeyValueMap: () => '', liveArtifactFailureReasons: () => [],
   PanelHeader: 'header', MetricCard: 'metric', StatusPill: 'status', ActionButton: 'action',
   CompactDisclosure: 'details', BadgeCheck: 'icon', Play: 'icon', Pause: 'icon', Trash2: 'icon', EmptyRow: 'empty',
 };
-const Selector = new Function(...Object.keys(selectorDependencies), `${compiledSelector}; return LiveStrategySelectorPanel;`)(...Object.values(selectorDependencies));
+const [Selector, Preflight] = new Function(...Object.keys(selectorDependencies),
+  `${compiledSelector}; return [LiveStrategySelectorPanel, PreflightScopePanel];`)(...Object.values(selectorDependencies));
 function viewNodes(node, type) {
   if (!node || typeof node !== 'object') return [];
   if (Array.isArray(node)) return node.flatMap((child) => viewNodes(child, type));
@@ -116,31 +122,46 @@ test('rendered selector keeps legacy history and retires its approval action', (
     assert.equal(viewNodes(selectorView(current), 'details').some((item) => item.title === '기존 배포 검증 기록'), true);
     const controls = selectorActions(current);
     assert.equal(controls.some((action) => action.label === '기존 배포 실전 운용 승인'), false);
-    assert.equal(controls.some((action) => action.label === '재개'), status === 'paused');
+    assert.equal(controls.some((action) => action.label === '운용 설정 다시 활성화'), status === 'paused');
     if (status === 'retired') assert.ok(controls.every((action) => action.disabled));
   }
 });
 
-test('direct bindings show connection state and offer preflight without a Paper progression', () => {
-  const direct = { ...eligible, lifecycle_status: 'backtested',
+test('direct bindings show connection state and use the separate preflight panel without Paper progression', () => {
+  const direct = { ...eligible, deployment_id: 'direct-test', deployment_source: 'deployment-registry', lifecycle_status: 'backtested',
     direct_execution: { required: true, ready: true, binding: { brokerId: 'kis', portfolioArtifact: { artifactId: 'portfolio-test' } } } };
   let calls = 0;
-  const action = '실거래 시작 점검 열기';
-  const findPreflight = (strategy) => viewNodes(selectorView(strategy, { onOpenPreflight: () => calls++ }), 'button')
-    .find((button) => button.children === action);
+  const findPreflight = (strategy) => viewNodes(selectorView(strategy), 'button')
+    .find((button) => String(button.children).includes('시작 점검'));
   const view = selectorView(direct);
   assert.equal(viewNodes(view, 'metric').find((card) => card.label === '배포 상태').value, '연결 완료');
   assert.equal(viewNodes(view, 'details').some((item) => item.title === '기존 배포 검증 기록'), false);
   assert.equal(viewNodes(view, 'action').some((item) => item.label.includes('승인')), false);
   assert.equal(calls, 0);
-  findPreflight(direct).onClick();
+  assert.equal(findPreflight(direct), undefined);
+  const preflight = (selectedDeploymentId) => viewNodes(Preflight({
+    selectedDeploymentId, onPreflight: () => calls++,
+  }), 'button').find((button) => button.children.includes('새 시작 점검 실행'));
+  assert.equal(preflight('').disabled, true);
+  const [option] = buildCurrentDeploymentOptions([direct]);
+  assert.equal(option.id, 'direct-test');
+  const run = preflight(option.id);
+  assert.equal(run.disabled, false);
+  run.onClick();
   assert.equal(calls, 1);
   const unavailable = { ...direct, direct_execution: { ...direct.direct_execution, ready: false } };
   assert.equal(liveDeploymentLifecycleLabel(unavailable), '연결 확인 필요');
   assert.equal(findPreflight(unavailable), undefined);
-  assert.equal(findPreflight({ ...direct, lifecycle_status: 'paused' }), undefined);
+  const paused = { ...direct, lifecycle_status: 'paused' };
+  assert.equal(findPreflight(paused), undefined);
+  for (const blocked of [unavailable, paused]) {
+    assert.deepEqual(buildCurrentDeploymentOptions([blocked]), []);
+    assert.equal(buildCurrentDeploymentOptions([blocked], { includeReviewOnly: true })[0].reviewOnly, true);
+  }
+  assert.ok(viewNodes(selectorView(paused), 'span').some(({ children }) => children === '재개하면 원본과 계좌 연결을 다시 확인합니다.'));
   const standalone = { ...direct, direct_execution: { ...direct.direct_execution, binding: { brokerId: 'kis' } } };
   assert.equal(findPreflight(standalone), undefined);
+  assert.ok(viewNodes(selectorView(standalone), 'metric').some(({ detail }) => detail === 'KIS 단일 전략 · 관찰용'));
 });
 
 test('rendered metadata and deployment cards remain distinct for the same artifact identity', () => {

@@ -103,11 +103,27 @@ class OperatorReviewTests(unittest.TestCase):
         self.assertEqual(read_order_audit(dbpath,"one' OR 1=1 --")['total'],0)
     def test_failed_requested_preflight_is_captured_from_actual_handler_body(self):
         from typing import Any
-        calls=[]
-        values={'Any':Any,'STATE':{},'datetime':__import__('datetime').datetime,'snapshot':lambda:{'strategies':[]},'_operational_strategy':lambda *a,**k:None,'launch_report':lambda checks:{'hard_stop_count':1,'warning_count':0},'persist_doctor_diagnostic_snapshot':lambda data:data,'append_audit':lambda *a:None,'capture_operator_preflight':lambda *args:calls.append(args)}
-        fn=state_function('run_final_preflight',values)
-        result=fn('missing-deployment','missing-strategy')
-        self.assertFalse(result['ok']);self.assertEqual(calls[0][0],'missing-deployment');self.assertEqual(calls[0][1][0]['status'],'fail')
+        from datetime import datetime
+        capture = Mock()
+        persist = Mock(return_value={})
+        values = {
+            'Any': Any, 'STATE': {}, 'datetime': datetime, 'snapshot': lambda: {'strategies': []},
+            '_operational_strategy': lambda *a, **k: None,
+            'launch_report': lambda checks: {'hard_stop_count': 1, 'warning_count': 0},
+            'doctor_diagnostics_generation': lambda: 17,
+            'persist_doctor_diagnostic_snapshot': persist, 'append_audit': Mock(),
+            'capture_operator_preflight': capture,
+        }
+        fn = state_function('run_final_preflight', values)
+        result = fn('missing-deployment', 'missing-strategy')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['preflight_snapshot']['status'], 'BLOCKED')
+        capture.assert_called_once()
+        self.assertEqual(capture.call_args.args[0], 'missing-deployment')
+        self.assertEqual(capture.call_args.args[1][0]['status'], 'fail')
+        persist.assert_called_once()
+        self.assertEqual(persist.call_args.kwargs, {'generation': 17})
+        self.assertEqual(persist.call_args.args[0]['final_preflight'], capture.call_args.args[1])
     def test_http_note_origin_and_content_type_boundary(self):
         authority = FunctionalHttpSessionAuthority.mint(host='127.0.0.1', port=18795)
         payload = {'record_key': self.key, 'text': 'memo', 'revision': 0}

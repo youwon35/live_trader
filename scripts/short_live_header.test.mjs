@@ -8,7 +8,7 @@ const root=fileURLToPath(new URL("../",import.meta.url));
 const require=createRequire(join(root,"node_modules","fixture-resolver.cjs"));
 const {build}=require("esbuild");
 const result=await build({stdin:{contents:"export {shortLiveHeaderState} from './src/App.jsx';",resolveDir:root,loader:"js"},
-  bundle:true,write:false,format:"esm",platform:"node",treeShaking:true,resolveExtensions:[".js",".jsx",".json"],loader:{".css":"empty"},logLevel:"silent"});
+  bundle:true,write:false,format:"esm",platform:"node",treeShaking:true,resolveExtensions:[".js",".jsx",".json"],loader:{".css":"empty",".svg":"dataurl"},logLevel:"silent"});
 const {shortLiveHeaderState}=await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`);
 const active=(changes={})=>({api_connected:true,mode:"MONITOR",new_entries_blocked:true,order_queue:{active:0},
   short_live_test_status:{known:true,active:true,status:"RUNNING",ownerAlive:true,newEntriesBlocked:false,

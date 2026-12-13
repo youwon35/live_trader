@@ -3728,9 +3728,20 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             for node in handler.body
             if isinstance(node, ast.FunctionDef) and node.name == "do_POST"
         )
+        # Runtime start moved behind the receipt handler. Keep checking every
+        # state call in both the POST handler and its delegated start action.
+        start = next(
+            node for node in handler.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_runtime_start_response"
+        )
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == start.name for node in ast.walk(post)
+        ))
         public_calls = {
             node.func.attr
-            for node in ast.walk(post)
+            for method in (post, start)
+            for node in ast.walk(method)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
