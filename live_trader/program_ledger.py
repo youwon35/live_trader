@@ -570,6 +570,10 @@ class ProgramLedger:
                 """,
                 (max(1, int(limit)),),
             ).fetchall()
+        return self._decode_event_rows(rows)
+
+    @staticmethod
+    def _decode_event_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
@@ -579,6 +583,56 @@ class ProgramLedger:
                 item["raw"] = {}
             result.append(item)
         return result
+
+    def diagnostic_rows(self, broker_id: str) -> dict[str, Any]:
+        """One read transaction. Never create a missing ledger or write a baseline here."""
+        from contextlib import closing
+
+        truncated = set()
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+
+            def read(name, sql, limit):
+                rows = conn.execute(sql, (broker_id, limit + 1)).fetchall()
+                if len(rows) > limit:
+                    truncated.add(name)
+                return rows[:limit]
+
+            orders = read("orders", """
+                SELECT order_id, idempotency_key, broker_id, broker_order_id,
+                       state, created_at, updated_at, order_json
+                FROM order_dispatch_journal WHERE broker_id=?
+                ORDER BY updated_at DESC, rowid DESC LIMIT ?
+            """, 200)
+            events = read("events", """
+                SELECT event_id, broker_id, order_id, broker_order_id, symbol, side,
+                       quantity, price, state, occurred_at, trace_id, raw_json
+                FROM execution_events WHERE broker_id=?
+                ORDER BY occurred_at DESC, rowid DESC LIMIT ?
+            """, 500)
+            cash = read("cash", """
+                SELECT broker_id, account, currency, cash, updated_at, source
+                FROM cash_balances WHERE broker_id=? ORDER BY account, currency LIMIT ?
+            """, 100)
+            positions = read("positions", """
+                SELECT broker_id, symbol, position_side, asset, currency,
+                       quantity, value, updated_at, source
+                FROM positions WHERE broker_id=? ORDER BY symbol, position_side LIMIT ?
+            """, 500)
+
+        # Decode outside the read transaction, so live writers do not wait on JSON parsing.
+        dispatches = [self._dispatch_order_from_row(row) for row in orders]
+        for order, row in zip(dispatches, orders):
+            for key in ("broker_id", "order_id", "broker_order_id", "idempotency_key"):
+                if str(order.get(key) or "") != row[key]:
+                    raise ValueError("Inconsistent dispatch identity")
+        return {
+            "orders": dispatches, "events": self._decode_event_rows(events),
+            "cash": [dict(row) for row in cash], "positions": [dict(row) for row in positions],
+            "truncated": truncated,
+        }
 
     def record_order_gate_event(self, order: dict[str, Any]) -> None:
         """Append a local gate outcome without overwriting earlier evidence."""

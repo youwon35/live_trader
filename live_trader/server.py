@@ -78,6 +78,7 @@ def tradingview_research():
 
 _FUNCTIONAL_STATUS_PATHS = frozenset(
     {
+        "/api/order-diagnostics",
         "/api/tradingview/status",
         "/api/shared-order-halt",
         "/api/toss/operation/status", "/api/toss/operation/catalog", "/api/toss/operation/preferences",
@@ -107,6 +108,7 @@ _FUNCTIONAL_MUTATION_PATHS = frozenset(
         "/api/toss/prepare", "/api/toss/accounts",
         "/api/toss/operation/prepare", "/api/toss/operation/start", "/api/toss/operation/stop", "/api/toss/operation/recover", "/api/toss/operation/close_owned", "/api/toss/operation/preferences",
         "/api/reconciliation/review",
+        "/api/order-diagnostics",
         "/api/short-live-tests/prepare",
         "/api/runtime/batches/prepare",
         "/api/runtime/batches/start-member",
@@ -575,6 +577,13 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
             require_origin=False
         ):
             return
+        if parsed.path == "/api/order-diagnostics":
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if parsed.params or parsed.fragment or any(len(values) != 1 for values in query.values()):
+                self.send_json({"ok": False, "reason": "보고서를 하나만 선택하세요."}, status=400)
+                return
+            self._order_diagnostic_response({key: values[0] for key, values in query.items()}, create=False)
+            return
         if parsed.path == "/api/runtime/action-receipt":
             self._respond_runtime_action_receipt(parsed)
             return
@@ -878,6 +887,9 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, **(result if isinstance(result, dict) else {})})
             except (ValueError, RuntimeError, OSError) as exc:
                 self.send_json({"ok": False, "reason": str(getattr(exc, "code", type(exc).__name__)), "ordersSubmitted": 0})
+            return
+        if parsed.path == "/api/order-diagnostics":
+            self._order_diagnostic_response(payload if self.path == parsed.path else None, create=True)
             return
         if parsed.path == "/api/reconciliation/review":
             if parsed.query or not self.path.startswith("/") or parsed.scheme or parsed.netloc or not isinstance(payload, dict):
@@ -1560,6 +1572,13 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
         except (OSError, UnicodeError, sqlite3.Error):
             self.send_json({"ok": False, "reasonCode": "COORDINATION_ORDER_CONTROL_UNAVAILABLE"})
 
+    def _order_diagnostic_response(self, payload, *, create):
+        reports = state.ORDER_DIAGNOSTICS
+        if reports is None:
+            self.send_json({"ok": False, "reason": "주문 대조 기능이 준비되지 않았습니다."}, status=503)
+            return
+        self.send_json(reports.request(payload, create=create))
+
     def send_json(self, payload: dict[str, object], *, status: int = 200) -> None:
         body = json.dumps(json_safe_value(payload), ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
@@ -1646,6 +1665,12 @@ def prepare_server_state() -> None:
     state.recover_durable_emergency_stop()
     state.prepare_upbit_functional_backend_state()
     state.prepare_binance_spot_functional_backend_state()
+    from .order_diagnostics import DiagnosticReports
+
+    if state.ORDER_DIAGNOSTICS is None:
+        state.ORDER_DIAGNOSTICS = DiagnosticReports(
+            state.PROGRAM_LEDGER, state.STATE, state.ACCOUNT_OBSERVATION_LOCK
+        )
 
 
 def bind_server(host: str, port: int) -> ThreadingHTTPServer:

@@ -198,6 +198,7 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
         "quantity": quantity,
         "price": price,
         "fee": fee,
+        "actual_fee_observed": _observed_fee(trade_fee_value if fee_is_delta else paid_fee_value),
         "state": normalized_state,
         "occurred_at": datetime.now(timezone.utc).isoformat(
             timespec="microseconds"
@@ -221,6 +222,22 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
             or 0
         ),
     }
+
+
+def _observed_fee(value: Any) -> bool:
+    """Distinguish a supplied zero from the legacy parser's zero fallback."""
+    if type(value) not in (int, str, float, Decimal):
+        return False
+    try:
+        amount = Decimal(str(value))
+        return (amount.is_finite() and amount >= 0 and math.isfinite(float(amount))
+                and (not amount or float(amount) > 0))
+    except (InvalidOperation, ValueError, OverflowError):
+        return False
+
+
+def _commission_asset(value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9]{1,11}", value) else None
 
 
 def parse_binance_execution_report(payload: Any) -> dict[str, Any] | None:
@@ -256,6 +273,8 @@ def parse_binance_execution_report(payload: Any) -> dict[str, Any] | None:
         "quantity": quantity,
         "price": price,
         "fee": _float(event.get("n") or event.get("commissionAmount") or 0),
+        "actual_fee_observed": _observed_fee(event.get("n", event.get("commissionAmount"))),
+        "fee_currency": _commission_asset(event.get("N", event.get("commissionAsset"))),
         "state": state,
         "occurred_at": datetime.fromtimestamp(_float(event.get("E") or event.get("eventTime") or 0) / 1000).strftime("%Y-%m-%d %H:%M:%S") if _float(event.get("E") or event.get("eventTime") or 0) > 0 else datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "raw_type": "binance_execution_report",
@@ -305,6 +324,8 @@ def parse_binance_futures_order_update(
         "quantity": quantity,
         "price": price,
         "fee": _float(order.get("n") or 0),
+        "actual_fee_observed": _observed_fee(order.get("n")),
+        "fee_currency": _commission_asset(order.get("N")),
         "state": state,
         "occurred_at": (
             datetime.fromtimestamp(event_time / 1000).strftime(

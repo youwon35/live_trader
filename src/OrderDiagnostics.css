@@ -1,0 +1,73 @@
+.order-diagnostics,
+.order-diagnostics .od-results {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  color: var(--text);
+  font-size: var(--font-size-small);
+  overflow-wrap: anywhere;
+}
+
+.order-diagnostics { padding-block: 5px; }
+.order-diagnostics :is(p, h4, ul) { margin: 0; }
+.order-diagnostics h4 { margin-top: 6px; font-size: var(--font-size-body); }
+.order-diagnostics p { color: var(--text-muted); }
+.order-diagnostics ul { padding-inline-start: 20px; }
+.order-diagnostics :is([role="alert"], ul) { color: var(--warning-text); }
+.order-diagnostics [role="status"]:empty { display: none; }
+
+.order-diagnostics :is(.od-controls, .od-summary) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.order-diagnostics .od-controls { align-items: flex-end; }
+.order-diagnostics .od-controls > p { align-self: center; flex: 1 1 18rem; }
+.order-diagnostics .od-controls label {
+  display: grid;
+  min-width: 0;
+  flex: 0 1 12rem;
+  gap: 4px;
+  font-weight: 700;
+}
+.order-diagnostics .od-controls .od-history { flex: 1 1 23rem; }
+.order-diagnostics :is(input, select, textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 35px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--input);
+  color: var(--text);
+  font: inherit;
+}
+.order-diagnostics [aria-invalid="true"] { border-color: var(--danger); }
+.order-diagnostics .od-results { border-top: 1px solid var(--border); padding-top: 12px; }
+.order-diagnostics .od-summary > p { flex: 1 1 18rem; }
+.order-diagnostics .od-table {
+  max-height: min(50vh, 28rem);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+.order-diagnostics table {
+  width: 100%;
+  min-width: 47rem;
+  table-layout: fixed;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+.order-diagnostics :is(td, th) {
+  padding: 8px;
+  text-align: start;
+  vertical-align: top;
+  white-space: normal;
+  border-bottom: 1px solid var(--border);
+}
+.order-diagnostics thead th { position: sticky; top: 0; background: var(--panel); }
+.order-diagnostics thead th:first-child { width: 6rem; }
+.order-diagnostics thead th:last-child { width: 22%; }
+.order-diagnostics small { display: block; margin-top: 5px; font-size: inherit; }

@@ -222,6 +222,7 @@ const SharedStatusRow = createStatusRow(React);
 const ToggleSwitch = createToggleSwitch(React);
 const FunctionalTestWorkspace = React.lazy(() => import("./FunctionalTestWorkspace"));
 const ShortLiveTestPanel = React.lazy(() => import("./ShortLiveTestPanel.jsx"));
+const OrderDiagnostics = React.lazy(() => import("./OrderDiagnostics.jsx"));
 const navItems = [
   { id: "overview", label: "실거래 점검", icon: LayoutDashboard },
   { id: "automation", label: "자동매매", icon: Power },
@@ -3813,6 +3814,11 @@ function OrderExecutionWorkspace({ context = {}, snapshot = {}, onRetryOrder, on
           )}
           toolbarAriaLabel="주문 검색 및 필터"
         />
+        <CompactDisclosure title="주문 대조 보고서">
+          <React.Suspense fallback={<p role="status">대조 화면을 여는 중…</p>}>
+            <OrderDiagnostics />
+          </React.Suspense>
+        </CompactDisclosure>
         {recentFills.length > 0 && (
           <CompactDisclosure title={recentEventsTitle} badge={`${recentFills.length}건`}>
             <ExecutionEventTable events={recentFills} label={recentEventsTitle} showBroker />

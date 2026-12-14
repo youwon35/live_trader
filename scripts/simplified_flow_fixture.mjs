@@ -6,7 +6,8 @@ import { probeRestoredUi, inspectRestoredTabs } from './font_restore_probe.mjs';
 const fontReview=process.env.FONT_RESTORE_REVIEW==='1';
 const settingsReview = process.env.LIVE_SETTINGS_REVIEW === '1';
 const diagnosticsOnly = process.env.LIVE_DIAGNOSTICS_ONLY === '1';
-const orderLayoutReview = process.argv.includes('--order-layout');
+const orderDiagnosticsReview = process.argv.includes('--order-diagnostics');
+const orderLayoutReview = process.argv.includes('--order-layout') || orderDiagnosticsReview;
 const savedSearchReview = process.argv.includes('--saved-search-cleanup');
 const tossAllocationReview = process.argv.includes('--toss-allocation');
 const operationWorkspaceReview = process.argv.includes('--operation-workspace');
@@ -591,7 +592,10 @@ try {
     }
     if (orderLayoutReview) {
       await page.locator('.nav-list').getByRole('button', { name: '주문·체결', exact: true }).click();
+      await page.getByRole('button', { name: /주문 근거·이력/ }).click();
       const investigation = page.getByRole('button', { name: '주문 조사 내역 · 마지막 대조' });
+      await investigation.click();
+      assert.equal(await investigation.getAttribute('aria-expanded'), 'true');
       await investigation.scrollIntoViewIfNeeded();
       await investigation.focus();
       const spacing = await investigation.evaluate(button => {
@@ -603,6 +607,10 @@ try {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
       await investigation.press('Enter');
       assert.equal(await investigation.getAttribute('aria-expanded'), 'false');
+      if (orderDiagnosticsReview) {
+        const { checkOrderDiagnostics } = await import('./order_diagnostics_fixture.mjs');
+        report.views.push(await checkOrderDiagnostics({ page, output, viewport }));
+      }
       assert.deepEqual(errors, [], 'no runtime errors');
       report.views.push({ viewport: viewport.width, deviceScaleFactor, label: '주문 조사 내역', spacing });
       await context.close();
@@ -1071,6 +1079,6 @@ try {
   await browser.close();
   await new Promise((done) => server.close(done));
   const fileName = operationWorkspaceReview ? 'operation-workspace-report.json' : tossAllocationReview ? 'toss-allocation-report.json' : savedSearchReview ? 'saved-search-report.json' : orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
-  await writeFile(resolve(output, fileName), JSON.stringify(report, null, 2));
+  await writeFile(resolve(output, orderDiagnosticsReview ? 'order-diagnostics-report.json' : fileName), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
 }

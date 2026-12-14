@@ -106,7 +106,7 @@ class DisplayOnlyRefreshTests(unittest.TestCase):
               "completed_broker_poll_observations": completed_broker_poll_observations, "broker_execution_read_coverage": broker_execution_read_coverage,
               "STATE": {"program_ledger": {}, "account_configuration_revision": 1}, "LiveBrokerRouter": Mock(),
               "ACCOUNT_OBSERVATION_LOCK": RLock(), "os": os,
-              "LIVE_EXECUTION_STREAMS": Mock(), "PROGRAM_LEDGER": Mock()}
+              "LIVE_EXECUTION_STREAMS": Mock(), "PROGRAM_LEDGER": Mock(), "ORDER_DIAGNOSTICS": Mock()}
         ns["LIVE_EXECUTION_STREAMS"].drain.return_value = []
         ns["PROGRAM_LEDGER"].existing_execution_event_ids.return_value = set()
         ns["PROGRAM_LEDGER"].record_execution_events.return_value = 1
@@ -123,6 +123,8 @@ class DisplayOnlyRefreshTests(unittest.TestCase):
         poll = isolated_function("live_trader/state.py", "_poll_execution_events_unlocked", ns)
         poll("upbit", force_snapshot=True, include_snapshot=False, display_only=True)
         ns["PROGRAM_LEDGER"].record_execution_events.assert_called_once()
+        queued, snapshots, revision = ns["ORDER_DIAGNOSTICS"].schedule.call_args.args
+        self.assertEqual((["fill-one"], {"upbit"}, 1), ([item["event_id"] for item in queued], snapshots, revision))
         ns["automatic_live_promotion_sweep"].assert_not_called()
 
     def test_public_wrappers_forward_display_only(self):

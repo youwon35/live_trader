@@ -969,6 +969,7 @@ PROGRAM_LEDGER_PATH = Path(
     os.environ.get("LIVE_TRADER_PROGRAM_LEDGER_DB") or APP_DATA_ROOT / "logs" / "live_trader_program_ledger.sqlite3"
 )
 PROGRAM_LEDGER = ProgramLedger(PROGRAM_LEDGER_PATH)
+ORDER_DIAGNOSTICS = None  # Registered only by the desktop/API host.
 KIS_ORDER_AUTHORITY_DB_PATH = Path(
     os.environ.get("LIVE_TRADER_KIS_ORDER_AUTHORITY_DB")
     or APP_DATA_ROOT / "logs" / "kis-order-authority.sqlite3"
@@ -16745,6 +16746,17 @@ def _poll_execution_events_unlocked(
         if new_event_count and not display_only
         else []
     )
+    if ORDER_DIAGNOSTICS is not None:
+        # Only enqueue work after the durable event transaction. Diagnostic
+        # storage must never change the result of an execution poll.
+        try:
+            ORDER_DIAGNOSTICS.schedule(
+                new_events, successful_account_snapshot_brokers & successful_position_snapshot_brokers,
+                account_revision,
+            )
+        except (RuntimeError, OSError, TypeError, ValueError):
+            import logging
+            logging.getLogger(__name__).warning("Order diagnostic scheduling unavailable")
     return {
         "ok": not errors,
         "reason": f"체결 이벤트 동기화: 저장 {recorded}건, 오류 {len(errors)}건",

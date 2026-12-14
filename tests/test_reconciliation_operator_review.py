@@ -191,7 +191,7 @@ class ReconciliationReviewTests(unittest.TestCase):
                 expected=configured_review_scopes(os.environ)
                 state={'program_ledger':{},'new_entries_blocked':True,'account_configuration_revision':1}
                 ns={'datetime':datetime,'timezone':timezone,'time':time,'hashlib':hashlib,'json':json,
-                    'ACCOUNT_OBSERVATION_LOCK':RLock(),'os':os,
+                    'ACCOUNT_OBSERVATION_LOCK':RLock(),'os':os,'ORDER_DIAGNOSTICS':None,
                     'completed_broker_poll_observations':completed_broker_poll_observations,'broker_execution_read_coverage':broker_execution_read_coverage,
                     'STATE':state,'LiveBrokerRouter':Mock(),'LIVE_EXECUTION_STREAMS':Mock(),'PROGRAM_LEDGER':Mock()}
                 ns['LIVE_EXECUTION_STREAMS'].drain.return_value=[]
