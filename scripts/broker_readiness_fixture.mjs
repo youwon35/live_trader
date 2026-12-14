@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
+import { checkVerificationHistory } from './verification_history_fixture.mjs';
 
 const pendingDetail = '체결 상태를 확인할 주문 2건이 남아 있습니다. 주문·체결에서 접수와 취소 결과를 대조하세요.';
 
@@ -134,6 +135,7 @@ export async function checkBrokerReadiness({ page, origin, output, viewport, dev
     await table.getByText('미해결 2건', { exact: true }).waitFor();
   }
 
+  const history = await checkVerificationHistory({ page, panel, output, viewport, origin, apiRequests, accountRevision });
   for (const destination of ['계좌·잔고', '주문·체결']) {
     if (destination === '주문·체결') await overview.click();
     await upbit.click();
@@ -143,9 +145,9 @@ export async function checkBrokerReadiness({ page, origin, output, viewport, dev
     assert.equal((await page.locator('.nav-list [aria-current="page"]').innerText()).trim(), destination);
     await panel.waitFor({ state: 'hidden' });
   }
-  const allowed = ['/api/broker-readiness', '/api/snapshot', '/api/operator-review'];
+  const allowed = ['/api/broker-readiness', '/api/verification-history', '/api/snapshot', '/api/operator-review'];
   assert.deepEqual(apiRequests.slice(start).filter(item => item.method !== 'GET' || !allowed.includes(item.path)), [],
     'the dashboard may read local diagnostics and status only');
   const intervalMs = reads[1] === 'periodic' ? started[1] - started[0] : null;
-  return { viewport: viewport.width, deviceScaleFactor, theme, reads, intervalMs, layout, destinations: ['계좌·잔고', '주문·체결'] };
+  return { viewport: viewport.width, deviceScaleFactor, theme, reads, intervalMs, layout, history, destinations: ['계좌·잔고', '주문·체결'] };
 }

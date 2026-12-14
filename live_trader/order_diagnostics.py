@@ -17,6 +17,7 @@ from .balance_diagnostics import build_balance_diagnostics
 from .kis_order_identity import kis_order_key
 from .order_diagnostic_rows import build_order_diagnostic_rows
 from .status_observation import BROKER_IDS, observation_age_seconds
+from .verification_history import append_changes
 
 
 BROKERS = frozenset(BROKER_IDS)
@@ -123,6 +124,7 @@ class DiagnosticReports:
         self._queue_lock = threading.Lock()
         self._pending = {}
         self._completed = {}
+        self._followup = {}
         self._worker = None
 
     def _read_inputs(self, broker, revision):
@@ -149,6 +151,9 @@ class DiagnosticReports:
 
     def _save(self, broker, fee_percent=None, *, automatic=False, revision=None):
         with self._writing:
+            if revision is None:
+                with self.observation_lock:
+                    revision = self.state.get("account_configuration_revision")
             data, cache, execution = self._read_inputs(broker, revision)
             with closing(sqlite3.connect(self.path, timeout=1)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -163,10 +168,12 @@ class DiagnosticReports:
                     "SELECT payload FROM baselines WHERE broker=? AND session<>? ORDER BY rowid DESC LIMIT 1",
                     (broker, self.session),
                 ).fetchone()
+                now = datetime.now(timezone.utc)
                 report, baseline = _build_report(
                     broker, data, cache, execution, json.loads(prior[0]) if prior else None,
-                    datetime.now(timezone.utc), "automatic" if automatic else "manual", fee_percent,
+                    now, "automatic" if automatic else "manual", fee_percent,
                 )
+                append_changes(conn, broker, data, cache, report, now)
                 body = _encode(report)
                 report_id = uuid4().hex
                 conn.execute("""INSERT INTO reports(report_id,broker,created_at,source,status,body,checksum)
@@ -184,6 +191,9 @@ class DiagnosticReports:
                     conn.execute("""DELETE FROM baselines WHERE broker=? AND rowid NOT IN
                                     (SELECT rowid FROM baselines WHERE broker=? ORDER BY rowid DESC LIMIT 2)""",
                                  (broker, broker))
+                with self.observation_lock:
+                    if revision != self.state.get("account_configuration_revision"):
+                        raise ValueError("account changed")
             return report_id
 
     def _history(self, broker, report_id):
@@ -234,12 +244,21 @@ class DiagnosticReports:
         except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError, LookupError, AttributeError):
             return {"ok": False, "reason": "보고서를 확인할 수 없습니다. 원장과 저장 공간을 확인한 뒤 새로고침하세요."}
 
-    def schedule(self, new_events, snapshots, revision):
+    def schedule(self, new_events, snapshots, revision, *, dispatch_broker=None):
         """Coalesce repeated polls. No network, ledger reads or joins on the polling thread."""
         changed = {event.get("broker_id") for event in new_events} & BROKERS
+        if dispatch_broker in BROKERS:
+            changed.add(dispatch_broker)
         with self._queue_lock:
             for broker in (snapshots & BROKERS) | changed:
-                if broker in changed or self._completed.get(broker) != revision:
+                # A fill and the balance reflecting it can arrive in separate polls.
+                # Observe the next complete snapshot once, even after an earlier baseline.
+                followup = broker in snapshots and self._followup.get(broker) == revision
+                if broker in changed:
+                    self._followup[broker] = revision
+                elif followup:
+                    self._followup.pop(broker, None)
+                if broker in changed or followup or self._completed.get(broker) != revision:
                     pending = self._pending.get(broker)
                     snapshot = broker in snapshots or pending == (revision, True)
                     self._pending[broker] = revision, snapshot

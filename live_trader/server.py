@@ -79,6 +79,7 @@ def tradingview_research():
 _FUNCTIONAL_STATUS_PATHS = frozenset(
     {
         "/api/broker-readiness",
+        "/api/verification-history",
         "/api/order-diagnostics",
         "/api/tradingview/status",
         "/api/shared-order-halt",
@@ -577,6 +578,23 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
         if parsed.path in _FUNCTIONAL_STATUS_PATHS and not self._authorize_functional_http(
             require_origin=False
         ):
+            return
+        if parsed.path == "/api/verification-history":
+            from .verification_history import parameters, read_page
+            try:
+                if parsed.params or parsed.fragment or "#" in self.path or ";" in self.path:
+                    raise ValueError("invalid path")
+                query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=3)
+                criteria = parameters(query)
+            except ValueError:
+                self.send_json({"ok": False, "reason": "이력 조회 조건을 확인하세요."}, status=400)
+                return
+            try:
+                page = read_page(state.ORDER_DIAGNOSTICS, *criteria)
+            except (OSError, sqlite3.Error, ValueError, TypeError, LookupError, ArithmeticError, AttributeError, RecursionError):
+                self.send_json({"ok": False, "reason": "저장된 검증 이력을 확인하지 못했습니다."}, status=503)
+                return
+            self.send_json(page)
             return
         if parsed.path == "/api/broker-readiness":
             if self.path != parsed.path:

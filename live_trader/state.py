@@ -24307,6 +24307,7 @@ def dispatch_live_order_with_checkpoint(
             "updated_at": now_text(),
         }
     )
+    diagnostic_revision = STATE.get("account_configuration_revision")
     try:
         checkpoint = PROGRAM_LEDGER.checkpoint_order_dispatch(order)
     except (OSError, sqlite3.Error, ValueError) as exc:
@@ -25037,6 +25038,14 @@ def dispatch_live_order_with_checkpoint(
         order["oms_status"] = LIVE_OMS.orders[
             managed_order.order_id
         ].status
+        if terminal_saved and ORDER_DIAGNOSTICS is not None:
+            # An acknowledgement or a lost response may precede the first execution poll.
+            # Only enqueue local diagnostics after the durable outcome is recorded.
+            try:
+                ORDER_DIAGNOSTICS.schedule([], set(), diagnostic_revision, dispatch_broker=broker_id)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).warning("Dispatch diagnostic scheduling unavailable")
     return ok, reason
 
 
@@ -25398,6 +25407,7 @@ def submit_order_intent(
     order = {
         "time": now_text(),
         "created_at": now_text(),
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "updated_at": now_text(),
         "order_id": next_order_id(order_state, dry_run),
         "oms_order_id": managed_order.order_id,

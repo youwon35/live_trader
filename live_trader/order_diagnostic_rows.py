@@ -190,7 +190,8 @@ def _trade_id(event: _Row) -> str:
     return ""
 
 
-def _fill_totals(events: list[_Row], broker: str, currency: str | None, issues: list[str]):
+def _fill_totals(events: list[_Row], broker: str, currency: str | None, issues: list[str], *,
+                 ignore_fees: bool = False):
     """Use a cumulative watermark once. Never add it to the same trades."""
     deltas = []
     watermarks = {}
@@ -264,6 +265,8 @@ def _fill_totals(events: list[_Row], broker: str, currency: str | None, issues: 
         amount = total * watermarks[total]
     elif complete and all(p for _, p, _ in deltas):
         amount = sum(q * p for q, p, _ in deltas)
+    if ignore_fees:
+        return total, amount, None, None
     if len(fee_units) == 1 and None not in fee_units:
         if len(cumulative_fees[total]) == 1:
             fee = next(iter(cumulative_fees[total]))
@@ -282,7 +285,7 @@ def _close(left: Decimal, right: Decimal) -> bool:
 
 
 def _diagnose(order: _Row, events: list[_Row], reference: str, issues: list[str],
-              fee_rate: Decimal | None) -> _Row:
+              fee_rate: Decimal | None, *, ignore_fees: bool = False) -> _Row:
     broker, symbol, side, _ = _identity(order or (events[0] if events else {}))
     request = _dict(order.get("broker_request"))
     currency = _quote(broker, symbol, request, order)
@@ -322,8 +325,8 @@ def _diagnose(order: _Row, events: list[_Row], reference: str, issues: list[str]
         if cancel in {"pending", "unknown"}:
             issues.append("취소 접수 후 최종 취소가 확인되지 않았습니다.")
 
-    filled, cost, actual, unit = _fill_totals(events, broker, currency, issues)
-    use_input = bool(order and fee_rate is not None and expected is None
+    filled, cost, actual, unit = _fill_totals(events, broker, currency, issues, ignore_fees=ignore_fees)
+    use_input = bool(not ignore_fees and order and fee_rate is not None and expected is None
                      and currency and cost and unit in (None, currency))
     if use_input:
         expected, expected_unit = cost * fee_rate, currency
@@ -358,6 +361,7 @@ def _diagnose(order: _Row, events: list[_Row], reference: str, issues: list[str]
             local_average = _number(order.get("average_fill_price"))
             if cost and local_average and not _close(cost, local_average * filled):
                 conflicts.append("원장과 증권사 체결 평균 단가가 다릅니다.")
+        if filled and not ignore_fees:
             if expected is None or actual is None:
                 issues.append("예상 또는 실제 수수료를 확인할 수 없습니다.")
             elif expected_unit != unit:

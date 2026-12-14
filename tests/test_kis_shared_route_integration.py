@@ -887,7 +887,11 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
             }
             router = MagicMock()
             router.place_order.return_value = response
+            diagnostics = MagicMock()
+            diagnostics.schedule.side_effect = RuntimeError("diagnostic queue unavailable")
             with self.subTest(status=status_code), patch.object(
+                state, "ORDER_DIAGNOSTICS", diagnostics,
+            ), patch.object(
                 state,
                 "live_broker_dispatch_allowed",
                 return_value=(True, "allowed"),
@@ -953,6 +957,9 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
                     managed,
                     trace_id=f"trace-{status_code}",
                 )
+            diagnostics.schedule.assert_called_once_with(
+                [], set(), state.STATE["account_configuration_revision"], dispatch_broker="kis",
+            )
             self.assertFalse(ok)
             self.assertEqual("broker-dispatch-outcome-ambiguous", reason)
             self.assertEqual("unknown", order["state"])

@@ -67,6 +67,27 @@
 .broker-readiness dt { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-weight: 750; }
 .broker-readiness time { font-size: .92em; font-weight: 500; }
 .broker-readiness dd { margin-top: 3px; line-height: 1.5; word-break: keep-all; }
+.broker-readiness .br-limit {
+  padding: 8px 12px;
+  background: color-mix(in srgb, var(--warning-text) 7%, var(--panel));
+  border-left: 3px solid var(--warning-text);
+  line-height: 1.55;
+}
+.verification-history {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 10px;
+  padding: 14px 0;
+  border-block: 1px solid var(--border);
+}
+.verification-history .vh-scroll { max-height: min(40vh, 24rem); }
+.verification-history .vh-scroll thead th { position: sticky; top: 0; z-index: 1; }
+.verification-history .vh-scroll th:first-child { width: 23%; }
+.verification-history .vh-scroll th button { padding: 9px 4px 9px 0; line-height: 1.45; }
+.verification-history .vh-scroll th small { display: block; color: var(--text-muted); font-size: .95em; font-weight: 500; }
+.verification-history .vh-record button { margin-left: auto; }
+.verification-history .vh-footer p { flex: 1 1 16rem; }
 @media (min-width: 1200px) {
   .broker-readiness dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }

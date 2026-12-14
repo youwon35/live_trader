@@ -3,6 +3,7 @@ import { Ban, CheckCircle2, CircleHelp, RefreshCw, TriangleAlert } from "lucide-
 import { request } from "./api.js";
 import { diagnosticBrokers } from "./orderDiagnostics.js";
 import { checks, orderDisplay, readBrokerReport } from "./brokerReadiness.js";
+import VerificationHistory from "./VerificationHistory.jsx";
 import "./BrokerReadiness.css";
 
 const icons = { verified: CheckCircle2, blocked: Ban, attention: TriangleAlert, unknown: CircleHelp };
@@ -11,6 +12,11 @@ const clock = new Intl.DateTimeFormat("ko-KR", {
   second: "2-digit", hourCycle: "h23",
 });
 const keys = Object.keys(checks);
+
+// Version-specific limits, separate from the account's current control flags.
+const cashHold = "현재 버전의 일반 현금 매수는 증권사 증빙이 충분하지 않아 전송 전에 차단됩니다. 입금이나 잔고 조회만으로 해제되지 않습니다.";
+const trialHold = "현재 버전의 현물 전용 첫 실거래 시험은 보류 중입니다. 일반 운용과는 별도 경로입니다.";
+const limits = { kis: cashHold, toss: cashHold, upbit: trialHold, binance: trialHold };
 
 function Indicator({ item }) {
   const Icon = icons[item.status];
@@ -26,6 +32,7 @@ export default function BrokerReadiness({ snapshot, onNavigate }) {
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
   const [selected, select] = useState("kis");
+  const [showHistory, setShowHistory] = useState(false);
   const [, tick] = useState(0);
 
   useEffect(() => {
@@ -100,9 +107,14 @@ export default function BrokerReadiness({ snapshot, onNavigate }) {
       </div>
       <div className="br-bar">
         <h3>{diagnosticBrokers[selected]} 상세</h3>
+        <button className="secondary-button" type="button" aria-expanded={showHistory}
+          onClick={() => setShowHistory(open => !open)}>{showHistory ? "검증 이력 닫기" : "검증 이력 열기"}</button>
         <button className="secondary-button" type="button" onClick={() => onNavigate("accounts")}>계좌·잔고 열기</button>
         <button className="secondary-button" type="button" onClick={() => onNavigate("orders")}>주문·체결 열기</button>
       </div>
+      {limits[selected] && <p className="br-limit"><strong>{diagnosticBrokers[selected]}</strong> · {limits[selected]}</p>}
+      {showHistory && <VerificationHistory key={selected + "-" + revision} broker={selected}
+        revision={revision} Indicator={Indicator} />}
       <dl>{keys.map(key => <div key={key}>
         <dt>{checks[key]}{current[key].observed_at &&
           <time dateTime={current[key].observed_at}>{clock.format(Date.parse(current[key].observed_at))}</time>}</dt>
