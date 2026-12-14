@@ -17,6 +17,7 @@ from trading_runtime.order_coordination import (
 )
 
 _CONTEXT = ContextVar("live_order_coordination_context", default=None)
+_ACTIVE_SUBMISSION = ContextVar("live_order_active_submission", default=None)
 _UPBIT_ORDER_REJECTIONS = {"create_ask_error", "create_bid_error", "insufficient_funds_ask",
     "insufficient_funds_bid", "under_min_total_ask", "under_min_total_bid", "validation_error",
     "invalid_parameter", "invalid_post_only"}
@@ -50,6 +51,14 @@ def live_order_coordination_context(owner_id, *, budget_evidence=None):
 
 def current_coordination_context():
     return _CONTEXT.get() or {}
+
+
+def recheck_submission_halt():
+    """A wire retry must still belong to the original uninterrupted admission."""
+    active = _ACTIVE_SUBMISSION.get()
+    if active is not None:
+        coordinator, revision = active
+        coordinator.assert_new_orders_enabled(expected_halt_revision=revision)
 
 
 def _positive(value):
@@ -185,9 +194,18 @@ class LiveOrderCoordination:
 
         if not isinstance(owner_id, str) or not owner_id.strip():
             raise CoordinationError("COORDINATION_RUNTIME_OWNER_REQUIRED")
+        if not callable(submit):
+            raise SubmissionBlocked("COORDINATION_DISPATCH_CALLBACK_INVALID")
         if owner_id.startswith("live-runtime:") and owner_id in self.retirement_journal.stopped_owners():
             raise CoordinationError("COORDINATION_STOPPED_OWNER_CANNOT_SUBMIT")
-        self.coordinator.assert_new_orders_enabled()
+        # A stop followed by a resume during a slow funds read invalidates the
+        # original request, even if a reservation was created only afterwards.
+        halt = self.coordinator.get_order_halt()
+        if halt["halted"]:
+            raise SubmissionBlocked("COORDINATION_NEW_ORDERS_HALTED")
+        halt_revision = halt["revision"]
+        if type(halt_revision) is not int or halt_revision < 0:
+            raise SubmissionBlocked("COORDINATION_STORE_UNAVAILABLE")
         symbol = str(intent.get("symbol") or "").upper()
         capital_required = is_operational_binance_buy(owner_id, route, intent)
         cash_buy = (ROUTES.get(route) in {("kis", "CASH"), ("toss", "CASH")}
@@ -293,9 +311,16 @@ class LiveOrderCoordination:
                 self.coordinator.assert_cash_submission_fresh(intent_id=receipt["intentId"], owner_id=owner_id,
                                                                request_hash=cash_wire.request_hash)
 
+            def submit_once():
+                token = _ACTIVE_SUBMISSION.set((self.coordinator, halt_revision))
+                try:
+                    return submit(recheck_cash_at_wire) if cash_buy else submit()
+                finally:
+                    _ACTIVE_SUBMISSION.reset(token)
+
             response = self.coordinator.dispatch_submission(
                 intent_id=receipt["intentId"], owner_id=owner_id,
-                submit=(lambda: submit(recheck_cash_at_wire)) if cash_buy else submit,
+                expected_halt_revision=halt_revision, submit=submit_once,
                 classify_result=self._result,
                 **({"admission": order_admission} if short_dispatch or any(
                     check is not None for check in (instrument_check, portfolio_check, authority_check)
@@ -317,34 +342,42 @@ class LiveOrderCoordination:
 
     @staticmethod
     def _result(response):
+        """Classify the wire evidence once for both reservation and local journals."""
         if not isinstance(response, dict):
             return "UNKNOWN", ""
         if response.get("outcomeAmbiguous") is True or response.get("redirectBlocked") is True:
             return "UNKNOWN", ""
+        failed = response.get("ok") is False
         if response.get("statusCode") is not None:
-            try:
-                code = int(response["statusCode"])
-            except (TypeError, ValueError):
+            code = response["statusCode"]
+            if type(code) is not int or code < 200 or 300 <= code < 400 or code == 408 or code >= 500:
                 return "UNKNOWN", ""
-            if code == 0 or code >= 500:
+            if "ok" in response and response["ok"] is not (code < 300):
                 return "UNKNOWN", ""
+            failed = code >= 400
         if "ok" in response or "json" in response:
             payload = response.get("json")
             if not isinstance(payload, dict):
                 return "UNKNOWN", ""
             response = payload
         output = response.get("output") if isinstance(response.get("output"), dict) else {}
-        order_id = str(response.get("orderId") or response.get("uuid") or response.get("algoId") or output.get("ODNO") or output.get("odno") or "")
+        raw_id = response.get("orderId") or response.get("uuid") or response.get("algoId") or output.get("ODNO") or output.get("odno")
+        order_id = str(raw_id).strip() if type(raw_id) in (int, str) else ""
+        if order_id in {"-", "0"} or type(raw_id) is int and raw_id < 0:
+            return "UNKNOWN", ""
         state = str(response.get("status") or response.get("state") or "").upper()
         mapped = {"NEW": "ACKNOWLEDGED", "WAIT": "ACKNOWLEDGED", "WATCH": "ACKNOWLEDGED",
                   "PENDING": "ACKNOWLEDGED", "PARTIAL_FILLED": "PARTIALLY_FILLED",
                   "PARTIALLY_FILLED": "PARTIALLY_FILLED", "FILLED": "FILLED", "DONE": "FILLED",
                   "CANCELED": "CANCELED", "CANCEL": "CANCELED", "REJECTED": "REJECTED", "EXPIRED": "EXPIRED"}
-        if order_id:
-            return mapped.get(state, "ACKNOWLEDGED"), order_id
-        explicit_rejection = (response.get("code") in {-1013, -1021, -1100, -1101, -1102, -1111, -2010, -2015}
+        explicit_rejection = (type(response.get("code")) is int
+                              and response["code"] in {-1013, -1021, -1100, -1101, -1102, -1111, -2010, -2015}
                               or explicit_upbit_order_rejection(response)
                               or "rt_cd" in response and str(response["rt_cd"]) != "0")
+        if order_id:
+            if failed or explicit_rejection:
+                return "UNKNOWN", ""
+            return mapped.get(state, "ACKNOWLEDGED"), order_id
         return ("REJECTED" if explicit_rejection else "UNKNOWN"), ""
 
     def reconcile_release(self, owner_id, route, symbols, actual_truth, *, release_scope=True):

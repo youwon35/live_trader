@@ -170,13 +170,23 @@ def send_binance_signed_request(
     validate_short_live_prepared_request(prepared, consume=short_mutation)
     response = send_prepared_request(prepared)
     payload = response.get("json") if isinstance(response.get("json"), dict) else {}
-    if not short_mutation and retry_timestamp_error and int(payload.get("code") or 0) == -1021:
+    if not short_mutation and retry_timestamp_error and payload.get("code") in (-1021, "-1021"):
         from trading_runtime.instrument_eligibility import InstrumentEligibilityError
+        from trading_runtime.order_coordination import CoordinationError
+        from .order_coordination import recheck_submission_halt
+
+        mutation = str(prepared.method).upper() in {"POST", "PUT", "PATCH", "DELETE"}
+        if mutation and (
+            response.get("ok") is not False or response.get("statusCode") != 400
+            or type(payload["code"]) is not int or response.get("outcomeAmbiguous")
+            or response.get("redirectBlocked") or response.get("retryAllowed") is False
+            or any(payload.get(key) is not None for key in ("orderId", "algoId", "status"))
+        ):
+            # A timestamp-looking body alone cannot rule out a prior fill.
+            return response
 
         refresh_binance_time_offset(futures=futures)
         if retry_authority_check is not None:
-            from trading_runtime.order_coordination import CoordinationError
-
             try:
                 retry_authority_check()
             except CoordinationError:
@@ -185,7 +195,10 @@ def send_binance_signed_request(
                 return response
         try:
             retry_request = builder()
-        except InstrumentEligibilityError:
+            if mutation:
+                # Building the signed order may itself perform fresh reads.
+                recheck_submission_halt()
+        except (InstrumentEligibilityError, CoordinationError):
             # Evidence on the retry no longer permits a second POST. Keep
             # the broker's definite rejection of the first attempt.
             return response
@@ -3175,6 +3188,29 @@ class LiveBrokerRouter:
                             identifier=body["identifier"])
             if body.get("volume") is not None:
                 identity.update(quantity=body["volume"], qty=body["volume"])
+            if body["side"] == "bid":
+                # A price buy spends the entire KRW amount in price. A limit
+                # buy spends the normalized price times the transmitted volume.
+                if body.get("ord_type") not in {"price", "limit"} or identity.get("risk_reducing") is True:
+                    raise BrokerNotReadyError("COORDINATION_UPBIT_BUY_UNBOUNDED")
+                try:
+                    price = Decimal(str(body["price"]))
+                    volume = Decimal(str(body["volume"])) if body["ord_type"] == "limit" else Decimal(1)
+                    if not price.is_finite() or price <= 0 or not volume.is_finite() or volume <= 0:
+                        raise ValueError
+                    wire_cost = price * volume
+                    amount = identity.get("notional")
+                    estimate = Decimal(str(amount)) if amount is not None else wire_cost
+                    if not estimate.is_finite() or estimate <= 0:
+                        raise ValueError
+                except (ArithmeticError, KeyError, ValueError):
+                    raise BrokerNotReadyError("COORDINATION_UPBIT_BUY_AMOUNT_INVALID") from None
+                # Allow only sub-unit float transport noise. Never reserve
+                # less than the wire, or reduce a larger conservative estimate.
+                if wire_cost - estimate > Decimal("0.00000001"):
+                    raise BrokerNotReadyError("COORDINATION_UPBIT_BUY_EXCEEDS_ESTIMATE")
+                if amount is None or wire_cost > estimate:
+                    identity["notional"] = format(wire_cost, "f")
         elif prepared.provider == "kis":
             if not body.get("PDNO") or not body.get("ORD_QTY"):
                 raise BrokerNotReadyError("COORDINATION_EXACT_WIRE_IDENTITY_REQUIRED")

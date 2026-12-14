@@ -2368,17 +2368,32 @@ class ProgramLedger:
             else None
         )
 
-    def order_dispatch_rows(self, limit: int = 5000) -> list[dict[str, Any]]:
+    def order_dispatch_rows(
+        self,
+        limit: int = 5000,
+        *,
+        terminal_states: tuple[str, ...] = (),
+    ) -> list[dict[str, Any]]:
+        """Read recent orders, optionally retaining older nonterminal orders too."""
+        count = max(1, int(limit))
+        suffix = "ORDER BY updated_at DESC, order_id DESC LIMIT ?"
+        if terminal_states:
+            placeholders = ",".join("?" for _ in terminal_states)
+            suffix = f"""
+                WHERE order_id IN (
+                    SELECT order_id FROM order_dispatch_journal
+                    ORDER BY updated_at DESC, order_id DESC LIMIT ?
+                ) OR lower(trim(state)) NOT IN ({placeholders})
+                ORDER BY updated_at DESC, order_id DESC
+            """
         with self.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT order_id, idempotency_key, broker_id, broker_order_id,
                        state, created_at, updated_at, order_json
                 FROM order_dispatch_journal
-                ORDER BY updated_at DESC, order_id DESC
-                LIMIT ?
-                """,
-                (max(1, int(limit)),),
+                """ + suffix,
+                (count, *terminal_states),
             ).fetchall()
         return [self._dispatch_order_from_row(row) for row in rows]
 

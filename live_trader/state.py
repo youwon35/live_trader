@@ -8224,22 +8224,16 @@ def _restore_quantity(row: dict[str, Any]) -> float:
     )
 
 
+_TERMINAL_ORDER_STATES = (
+    "dry_run", "filled", "canceled", "cancelled", "expired",
+    "retry_exhausted", "adapter_blocked", "risk_blocked",
+    "broker_rejected", "rejected", "failed",
+)
+
+
 def _restore_order_is_pending_or_unknown(order: dict[str, Any]) -> bool:
     state_name = str(order.get("state") or "").strip().lower()
     queue_state = str(order.get("queue_state") or "").strip().lower()
-    terminal_states = {
-        "dry_run",
-        "filled",
-        "canceled",
-        "cancelled",
-        "expired",
-        "retry_exhausted",
-        "adapter_blocked",
-        "risk_blocked",
-        "broker_rejected",
-        "rejected",
-        "failed",
-    }
     terminal_queues = {
         "filled",
         "canceled",
@@ -8250,7 +8244,15 @@ def _restore_order_is_pending_or_unknown(order: dict[str, Any]) -> bool:
         "blocked",
         "risk_blocked",
     }
-    return state_name not in terminal_states and queue_state not in terminal_queues
+    return state_name not in _TERMINAL_ORDER_STATES and queue_state not in terminal_queues
+
+
+def _recent_and_unresolved_orders(orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # The display history limit is never a limit on outstanding broker risk.
+    return orders[:50] + [
+        order for order in orders[50:]
+        if order.get("dry_run") is not True and _restore_order_is_pending_or_unknown(order)
+    ]
 
 
 def _restore_evaluator_contexts(
@@ -24339,7 +24341,7 @@ def dispatch_live_order_with_checkpoint(
     # the pending intent and idempotency key.
     try:
         recovery_payload = recovery_state_payload()
-        recovery_payload["orders"] = [
+        recovery_payload["orders"] = _recent_and_unresolved_orders([
             dict(order),
             *[
                 dict(item)
@@ -24347,7 +24349,7 @@ def dispatch_live_order_with_checkpoint(
                 if str(item.get("order_id") or "")
                 != str(order.get("order_id") or "")
             ],
-        ][:50]
+        ])
         recovery_keys = [
             str(item.get("idempotency_key") or "")
             for item in recovery_payload["orders"]
@@ -24765,14 +24767,11 @@ def dispatch_live_order_with_checkpoint(
             if isinstance(broker_response.get("json"), dict)
             else {}
         )
-        broker_order_id = str(
-            response_payload.get("uuid")
-            or response_payload.get("orderId")
-            or response_payload.get("clientOrderId")
-            or (response_payload.get("output") or {}).get("ODNO")
-            or ""
-        )
-        if response_ok and broker_order_id:
+        # An echoed client ID is not an exchange receipt. Keep the same
+        # uncertainty rules as the shared reservation journal on every route.
+        from .order_coordination import LiveOrderCoordination
+        wire_state, broker_order_id = LiveOrderCoordination._result(broker_response)
+        if response_ok and broker_order_id and wire_state not in {"UNKNOWN", "REJECTED"}:
             kis_ack_identity: dict[str, str] = {}
             if broker_id == "kis":
                 output = (
@@ -24835,7 +24834,7 @@ def dispatch_live_order_with_checkpoint(
                     ),
                 },
             )
-        elif response_ok:
+        elif response_ok and wire_state == "UNKNOWN" and not broker_response.get("outcomeAmbiguous"):
             reason = "broker-response-missing-order-id"
             LIVE_OMS.mark_unknown(
                 managed_order.order_id,
@@ -24859,6 +24858,7 @@ def dispatch_live_order_with_checkpoint(
             )
         elif (
             broker_response.get("outcomeAmbiguous") is True
+            or (wire_state == "UNKNOWN" and broker_response.get("statusCode") not in (None, 0))
             or int(
                 safe_float(
                     broker_response.get("physicalAttemptCount"), 0.0
@@ -25474,7 +25474,7 @@ def submit_order_intent(
             f"주문 게이트 evidence 저장 실패: {str(exc)[:240]}",
         )
     STATE["orders"].insert(0, order)
-    STATE["orders"] = STATE["orders"][:50]
+    STATE["orders"] = _recent_and_unresolved_orders(STATE["orders"])
     trace_index = STATE.setdefault("order_trace_index", {})
     if not isinstance(trace_index, dict):
         trace_index = {}
@@ -29014,7 +29014,7 @@ def run_recovery_drill() -> dict[str, Any]:
 
 def durable_dispatch_orders_for_restore() -> list[dict[str, Any]]:
     try:
-        rows = PROGRAM_LEDGER.order_dispatch_rows(5000)
+        rows = PROGRAM_LEDGER.order_dispatch_rows(5000, terminal_states=_TERMINAL_ORDER_STATES)
     except (AttributeError, OSError, sqlite3.Error, ValueError):
         return []
     return [
@@ -29047,7 +29047,7 @@ def merge_recovered_orders(
         order_id = str(item.get("order_id") or "")
         if order_id:
             merged[order_id] = dict(item)
-    return sorted(
+    recent = sorted(
         merged.values(),
         key=lambda item: str(
             item.get("updated_at")
@@ -29056,7 +29056,8 @@ def merge_recovered_orders(
             or ""
         ),
         reverse=True,
-    )[:50]
+    )
+    return _recent_and_unresolved_orders(recent)
 
 
 def restore_runtime_from_checkpoint() -> dict[str, Any]:
@@ -29562,6 +29563,18 @@ def retry_order(order_id: str) -> dict[str, Any]:
     }
 
 
+def _persist_cancel_progress(order: dict[str, Any]) -> bool:
+    if not order.get("idempotency_key"):
+        return True
+    try:
+        if PROGRAM_LEDGER.update_order_dispatch(order):
+            return True
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        pass
+    STATE["new_entries_blocked"] = True
+    return False
+
+
 def _cancel_order_after_kis_route_selection(
     order_id: str,
     *,
@@ -29681,24 +29694,13 @@ def _cancel_order_after_kis_route_selection(
                 except ValueError as exc:
                     order["reconciliation_warning"] = str(exc)
             order["oms_status"] = managed.status
-        if order.get("idempotency_key"):
-            try:
-                cancel_checkpoint_saved = PROGRAM_LEDGER.update_order_dispatch(order)
-            except (OSError, sqlite3.Error, ValueError):
-                cancel_checkpoint_saved = False
-            if not cancel_checkpoint_saved:
-                order.update(
-                    {
-                        "state": "unknown_cancel_result",
-                        "reason": "cancel-request-checkpoint-failed",
-                    }
-                )
-                STATE["new_entries_blocked"] = True
-                append_audit(
-                    "error", "주문 취소 실패", f"{order_id} · 취소 요청 checkpoint 저장 실패",
-                    telegram_alert=True,
-                )
-                return {"ok": False, "reason": "cancel-request-checkpoint-failed", "snapshot": snapshot()}
+        if not _persist_cancel_progress(order):
+            order.update(state="unknown_cancel_result", reason="cancel-request-checkpoint-failed")
+            append_audit(
+                "error", "주문 취소 실패", f"{order_id} · 취소 요청 checkpoint 저장 실패",
+                telegram_alert=True,
+            )
+            return {"ok": False, "reason": order["reason"], "reconciliation_required": True, "snapshot": snapshot()}
         kis_kill_intent: dict[str, Any] | None = None
         kis_kill_revision = 0
         try:
@@ -29817,6 +29819,8 @@ def _cancel_order_after_kis_route_selection(
                                 else {}
                             ),
                         )
+                        if not isinstance(cancel_response, dict):
+                            raise ValueError("invalid broker cancel response")
                     finally:
                         if kis_kill_intent is not None and kis_kill_revision:
                             # Re-enter the same RLock before releasing the
@@ -29846,13 +29850,9 @@ def _cancel_order_after_kis_route_selection(
                     order["oms_status"] = managed.status
                 except ValueError as transition_error:
                     order["reconciliation_warning"] = str(transition_error)
-            if order.get("idempotency_key"):
-                try:
-                    PROGRAM_LEDGER.update_order_dispatch(order)
-                except (OSError, sqlite3.Error, ValueError):
-                    pass
+            _persist_cancel_progress(order)
             append_audit("error", "주문 취소 실패", f"{order_id} · {reason}", telegram_alert=True)
-            return {"ok": False, "reason": reason, "snapshot": snapshot()}
+            return {"ok": False, "reason": reason, "reconciliation_required": True, "snapshot": snapshot()}
         if cancel_response.get("ok") is not True:
             reason = str(cancel_response.get("text") or cancel_response.get("status") or "broker cancel rejected")
             order.update(
@@ -29870,13 +29870,9 @@ def _cancel_order_after_kis_route_selection(
                     order["oms_status"] = managed.status
                 except ValueError as transition_error:
                     order["reconciliation_warning"] = str(transition_error)
-            if order.get("idempotency_key"):
-                try:
-                    PROGRAM_LEDGER.update_order_dispatch(order)
-                except (OSError, sqlite3.Error, ValueError):
-                    pass
+            _persist_cancel_progress(order)
             append_audit("error", "주문 취소 실패", f"{order_id} · {reason}", telegram_alert=True)
-            return {"ok": False, "reason": reason, "snapshot": snapshot()}
+            return {"ok": False, "reason": reason, "reconciliation_required": True, "snapshot": snapshot()}
         order.update(
             {
                 "broker_cancel_response": redact_sensitive_payload(cancel_response),
@@ -29887,14 +29883,9 @@ def _cancel_order_after_kis_route_selection(
                 "updated_at": now_text(),
             }
         )
-        if order.get("idempotency_key"):
-            try:
-                PROGRAM_LEDGER.update_order_dispatch(order)
-            except (OSError, sqlite3.Error, ValueError):
-                order["state"] = "unknown_cancel_result"
-                order["reason"] = "cancel-ack-checkpoint-failed"
-                STATE["new_entries_blocked"] = True
-                return {"ok": False, "reason": "cancel-ack-checkpoint-failed", "snapshot": snapshot()}
+        if not _persist_cancel_progress(order):
+            order.update(state="unknown_cancel_result", reason="cancel-ack-checkpoint-failed")
+            return {"ok": False, "reason": order["reason"], "reconciliation_required": True, "snapshot": snapshot()}
         append_audit("warn", "주문 취소", f"{order_id} 브로커 취소 요청 접수 · 상태/체결 대조 대기")
         return {
             "ok": True,
@@ -29903,12 +29894,25 @@ def _cancel_order_after_kis_route_selection(
             "reconciliation_required": True,
             "snapshot": snapshot(),
         }
+    if order.get("dry_run") is not True:
+        # Losing the acknowledgement is not proof that the broker never
+        # received this order. Only a simulated order can be canceled locally.
+        unresolved = _restore_order_is_pending_or_unknown(order)
+        return {
+            "ok": False,
+            "reason": (
+                "브로커 주문 상태와 주문번호를 대조해야 합니다. 취소 요청을 보내지 않았습니다."
+                if unresolved else "이미 종료된 주문은 취소할 수 없습니다."
+            ),
+            "reconciliation_required": unresolved,
+            "snapshot": snapshot(),
+        }
     order["state"] = "canceled"
     order["queue_state"] = "canceled"
     order["updated_at"] = now_text()
     order["next_retry_at"] = "-"
-    order["reason"] = "브로커 주문과 로컬 큐를 취소했습니다." if submitted_to_broker else "운용자 요청으로 주문 큐 항목을 취소했습니다."
-    append_audit("warn", "주문 취소", f"{order_id} {'브로커 주문 및 ' if submitted_to_broker else ''}주문 큐 항목을 취소했습니다.")
+    order["reason"] = "운용자 요청으로 모의 주문 큐 항목을 취소했습니다."
+    append_audit("warn", "주문 취소", f"{order_id} 모의 주문 큐 항목을 취소했습니다.")
     return {"ok": True, "reason": "order canceled", "snapshot": snapshot()}
 
 

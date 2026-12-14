@@ -206,11 +206,16 @@ class CrossProcessLeaseTests(unittest.TestCase):
             "hold_crypto_first_live_account_lease, hold_kis_dispatch_lease, "
             "hold_live_trader_instance_lease, hold_process_lease; "
             f"result={expression}; "
-            f"Path({str(ready)!r}).write_text(json.dumps(result), encoding='utf-8'); "
+            "result['test_worker_pid']=os.getpid(); "
+            f"ready=Path({str(ready)!r}); pending=ready.with_suffix('.tmp'); "
+            "pending.write_text(json.dumps(result), encoding='utf-8'); pending.replace(ready); "
             "time.sleep(15)"
         )
+        # The Windows venv launcher is a different process from the worker
+        # owning the mutex. Wait for the actual owner to exit before retesting.
+        python = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
         child = subprocess.Popen(
-            [sys.executable, "-c", script],
+            [python, "-c", script],
             cwd=Path(__file__).resolve().parents[1],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -224,6 +229,9 @@ class CrossProcessLeaseTests(unittest.TestCase):
             self._stop_child(child)
             self.fail(error or "child lease process did not become ready")
         result = json.loads(ready.read_text(encoding="utf-8"))
+        if result.pop("test_worker_pid") != child.pid:
+            self._stop_child(child)
+            self.fail("test subprocess does not directly own the lease")
         if result.get("acquired") is not True:
             self._stop_child(child)
             self.fail(f"child lease was not acquired: {result!r}")

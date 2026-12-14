@@ -310,6 +310,30 @@ class OrderDispatchSafetyTest(unittest.TestCase):
             durable["broker_request"]["identifier"],
         )
 
+    def test_uncertain_wire_reply_never_closes_as_rejection_or_acknowledgement(self) -> None:
+        cases = [
+            {"ok": False, "statusCode": 503, "json": {"message": "timeout"}},
+            {"ok": False, "statusCode": 408, "json": {}},
+            {"ok": True, "statusCode": 200, "json": {"clientOrderId": "local-key"}},
+            {"ok": True, "statusCode": 200, "outcomeAmbiguous": True,
+             "json": {"output": {"ODNO": "ambiguous-123"}}},
+            {"ok": True, "statusCode": 200, "json": {"output": {"ODNO": "  "}}},
+            {"ok": False, "statusCode": 400, "json": {"output": {"ODNO": "conflicting-123"}}},
+        ]
+        for revision, case in enumerate(cases, 501):
+            with self.subTest(revision=revision), patch.object(state, "LiveBrokerRouter") as router:
+                router.return_value.place_order.return_value = dict(
+                    case, kisOrderAccountBinding=self.kis_wire_account_binding(),
+                )
+                result = self.submit_with_passing_gate(self.intent(target_revision=revision))
+                router.return_value.place_order.assert_called_once()
+                self.assertFalse(result["ok"])
+                order = result["order"]
+                self.assertEqual("unknown", order["state"])
+                self.assertEqual("reconcile_required", order["queue_state"])
+                durable = self.ledger.order_dispatch_for_idempotency_key(order["idempotency_key"])
+                self.assertEqual("unknown", durable["state"])
+
     def test_independent_emergency_latch_blocks_at_final_post_boundary(self) -> None:
         router = Mock()
         self.assertTrue(engage_emergency_stop("native kill")["ok"])
