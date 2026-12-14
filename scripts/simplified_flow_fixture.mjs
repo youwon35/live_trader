@@ -6,6 +6,7 @@ import { probeRestoredUi, inspectRestoredTabs } from './font_restore_probe.mjs';
 const fontReview=process.env.FONT_RESTORE_REVIEW==='1';
 const settingsReview = process.env.LIVE_SETTINGS_REVIEW === '1';
 const diagnosticsOnly = process.env.LIVE_DIAGNOSTICS_ONLY === '1';
+const brokerReadinessReview = process.argv.includes('--broker-readiness');
 const orderDiagnosticsReview = process.argv.includes('--order-diagnostics');
 const orderLayoutReview = process.argv.includes('--order-layout') || orderDiagnosticsReview;
 const savedSearchReview = process.argv.includes('--saved-search-cleanup');
@@ -29,6 +30,7 @@ const fallbackLiteral = appSource.match(/const fallbackSnapshot = (\{[\s\S]*?\n\
 assert.ok(fallbackLiteral, 'the fail-closed fixture base must be an explicit static literal');
 const snapshot = JSON.parse(JSON.stringify(runInNewContext(`(${fallbackLiteral[1]})`, {}, { timeout: 500 })));
 snapshot.api_connected = true;
+snapshot.account_configuration_revision = brokerReadinessReview ? 12 : 0;
 if (orderLayoutReview) snapshot.orders = [{
   order_id: 'offline-layout-order', client_order_id: 'offline-layout-client', broker_id: 'kis',
   symbol: 'FIXTURE-LONG-INSTRUMENT-NAME', quantity: 3, executed_quantity: 1, side: 'BUY',
@@ -57,6 +59,25 @@ snapshot.execution_availability = {
     detail: '현재 일반 자동매매의 실주문 전송은 차단되어 있습니다.',
     nextAction: '관찰 모드에서 시세 수신과 전략 판단을 확인할 수 있습니다.' },
 };
+if (brokerReadinessReview) {
+  // Browser-only data to exercise per-broker restrictions without a global veto.
+  snapshot.mode = 'SMALL_LIVE';
+  snapshot.dry_run = false;
+  snapshot.operator_confirmed = true;
+  snapshot.central_control = {
+    globalKill: false, halted: false, sharedOrderHalt: { available: true, halted: false, revision: 1 }, scopedKills: {},
+  };
+  snapshot.kill_switch = false;
+  snapshot.new_entries_blocked = false;
+  snapshot.order_queue = { ...snapshot.order_queue, total: 2, active: 2 };
+  snapshot.emergency_stop = { active: false };
+  snapshot.kill_switch_rearm_required = false;
+  snapshot.execution_availability.ordinaryContinuous = {
+    monitorSupported: true, liveDispatchAvailable: true,
+    detail: '화면 점검용 가상 환경에서 주문 경로를 지원하며 실행 권한은 부여되지 않았습니다.',
+    nextAction: '증권사별 차단 사유와 실행 승인 여부를 확인하세요.',
+  };
+}
 snapshot.checklist = [
   { key: 'api_keys_reviewed', label: 'API·계좌 자동 확인', source: 'automatic', checked: false, required: true },
   { key: 'risk_limits_reviewed', label: '위험 한도 검토', source: 'pending', checked: false, required: true },
@@ -220,7 +241,11 @@ try {
       { viewport: { width: 1280, height: 800 }, theme: 'light' },
       { viewport: { width: 1920, height: 1080 }, theme: settingsReview ? 'dark' : 'light' },
     ];
-  if (diagnosticsOnly) {
+  if (brokerReadinessReview) {
+    configurations.splice(0, configurations.length, ...[
+      [1600, 1, 'light'], [1280, 1.25, 'dark'], [1180, 1.5, 'light'],
+    ].map(([width, deviceScaleFactor, theme]) => ({ viewport: { width, height: 850 }, theme, deviceScaleFactor })));
+  } else if (diagnosticsOnly) {
     configurations.unshift({ viewport: { width: 780, height: 800 }, theme: 'light', deviceScaleFactor: 1.5 });
   } else if (operationWorkspaceReview) {
     configurations.unshift({ viewport: { width: 780, height: 840 }, theme: 'light' });
@@ -287,7 +312,7 @@ try {
         return;
       }
       report.apiRequests.push({ path: url.pathname, method: request.method(), viewport: viewport.width });
-      if ((diagnosticsOnly || tossAllocationReview) && request.method() !== 'GET') {
+      if ((diagnosticsOnly || tossAllocationReview || brokerReadinessReview) && request.method() !== 'GET') {
         assert.ok(['/api/execution-events', '/api/reconcile'].includes(url.pathname));
         assert.equal(request.postDataJSON().display_only, true);
       }
@@ -301,6 +326,11 @@ try {
       else if (url.pathname === '/api/paper-candidates' && candidateReview) body = candidateReview.before;
       else if(url.pathname === '/api/monitor-trial/run' && candidateReview){assert.equal(request.method(),'POST');assert.deepEqual(request.postDataJSON(),candidateReview.trialRequest);body=candidateReview.trialResult;}
       else if (url.pathname === '/api/snapshot') body = snapshot;
+      else if (url.pathname === '/api/broker-readiness') {
+        assert.equal(request.method(), 'GET');
+        const { brokerReadinessSample } = await import('./broker_readiness_fixture.mjs');
+        body = brokerReadinessSample(snapshot.account_configuration_revision);
+      }
       else if (url.pathname === '/api/ui-settings') body = { ok: true, settings: {} };
       else if (url.pathname === '/api/toss/operation/catalog') body = { ok: true, items: [] };
       else if (url.pathname === '/api/toss/operation/preferences') body = { ok: true, budgetKrwByMarket: { KR: 5000, US: 5000 }, durationHours: 2 };
@@ -428,6 +458,16 @@ try {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     });
     await page.goto(origin);
+    if (brokerReadinessReview) {
+      const { checkBrokerReadiness } = await import('./broker_readiness_fixture.mjs');
+      report.views.push(await checkBrokerReadiness({
+        page, origin, output, viewport, deviceScaleFactor, theme, apiRequests: report.apiRequests,
+        accountRevision: snapshot.account_configuration_revision,
+      }));
+      assert.deepEqual(errors, [], 'no runtime errors');
+      await context.close();
+      continue;
+    }
     if (operationWorkspaceReview) {
       const nav = page.locator('.nav-list');
       await nav.getByRole('button', { name: '자동매매', exact: true }).click();
@@ -673,6 +713,7 @@ try {
       }
       await page.getByRole('heading', { name: label, exact: true }).waitFor();
       if (label === '실거래 점검') {
+        await page.getByRole('region', { name: '증권사별 실거래 준비 상태' }).getByRole('table').waitFor();
         await page.getByRole('button', { name: /시작 점검·실행 엔진 기술 근거/ }).click();
         await page.getByRole('button', { name: '새 시작 점검 실행', exact: true }).waitFor();
         assert.equal(await startupPanel.count(), 0);
@@ -1066,7 +1107,7 @@ try {
     await context.close();
   }
   const tossCalls = report.apiRequests.filter(({ path }) => path.startsWith('/api/toss/') && !path.startsWith('/api/toss/operation/') );
-  if (tossAllocationReview) {
+  if (tossAllocationReview || brokerReadinessReview) {
     assert.deepEqual(tossCalls, [], 'account composition consumes the observed snapshot without broker commands');
   } else if (!diagnosticsOnly && !orderLayoutReview && !savedSearchReview && !operationWorkspaceReview && process.env.CARD_ACCENT_ONLY !== '1') {
     assert.equal(tossCalls.length, configurations.length * 3);
@@ -1079,6 +1120,8 @@ try {
   await browser.close();
   await new Promise((done) => server.close(done));
   const fileName = operationWorkspaceReview ? 'operation-workspace-report.json' : tossAllocationReview ? 'toss-allocation-report.json' : savedSearchReview ? 'saved-search-report.json' : orderLayoutReview ? 'order-layout-report.json' : process.env.CARD_ACCENT_ONLY === '1' ? 'selected-card-report.json' : 'report.json';
-  await writeFile(resolve(output, orderDiagnosticsReview ? 'order-diagnostics-report.json' : fileName), JSON.stringify(report, null, 2));
+  const reportName = brokerReadinessReview ? 'broker-readiness-report.json'
+    : orderDiagnosticsReview ? 'order-diagnostics-report.json' : fileName;
+  await writeFile(resolve(output, reportName), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
 }

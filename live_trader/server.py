@@ -78,6 +78,7 @@ def tradingview_research():
 
 _FUNCTIONAL_STATUS_PATHS = frozenset(
     {
+        "/api/broker-readiness",
         "/api/order-diagnostics",
         "/api/tradingview/status",
         "/api/shared-order-halt",
@@ -576,6 +577,18 @@ class LiveTraderHandler(BaseHTTPRequestHandler):
         if parsed.path in _FUNCTIONAL_STATUS_PATHS and not self._authorize_functional_http(
             require_origin=False
         ):
+            return
+        if parsed.path == "/api/broker-readiness":
+            if self.path != parsed.path:
+                self.send_json({"ok": False, "reason": "진단은 조회 조건을 받지 않습니다."}, status=400)
+                return
+            from .broker_readiness_view import broker_readiness_view
+            try:
+                report = broker_readiness_view(state)
+            except Exception:
+                self.send_json({"ok": False, "reason": "진단 기록을 확인할 수 없습니다."}, status=503)
+                return
+            self.send_json(report)
             return
         if parsed.path == "/api/order-diagnostics":
             query = parse_qs(parsed.query, keep_blank_values=True)

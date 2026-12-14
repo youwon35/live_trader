@@ -223,6 +223,7 @@ const ToggleSwitch = createToggleSwitch(React);
 const FunctionalTestWorkspace = React.lazy(() => import("./FunctionalTestWorkspace"));
 const ShortLiveTestPanel = React.lazy(() => import("./ShortLiveTestPanel.jsx"));
 const OrderDiagnostics = React.lazy(() => import("./OrderDiagnostics.jsx"));
+const BrokerReadiness = React.lazy(() => import("./BrokerReadiness.jsx"));
 const navItems = [
   { id: "overview", label: "실거래 점검", icon: LayoutDashboard },
   { id: "automation", label: "자동매매", icon: Power },
@@ -3388,6 +3389,9 @@ function OperationsOverviewPage({ snapshot, selectedDeploymentId, onNavigate, on
   const execution = ordinaryExecutionView(snapshot);
   return (
     <section className="operations-overview-layout ts-layout-stack">
+      <React.Suspense fallback={<p role="status">증권사별 진단을 불러오는 중입니다.</p>}>
+        <BrokerReadiness snapshot={snapshot} onNavigate={onNavigate} />
+      </React.Suspense>
       <section className="panel" aria-label="현재 버전의 실행 범위">
         <PanelHeader title="현재 버전의 실행 범위" />
         <p>{execution.detail}</p>
