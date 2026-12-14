@@ -148,6 +148,62 @@ test("KIS standalone remains bindable for observation and the portfolio requirem
   assert.equal(view.button(1).props.disabled, false);
 });
 
+test("a replacement under the same name and candidate ID needs fresh source and account selection", async () => {
+  let current = catalog(), writes = 0;
+  const view = harness({ api: {
+    getDirectStrategies: async () => current,
+    registerDirectStrategy: async () => { writes++; },
+  } });
+  await view.mountTwice();
+  view.choose(0, "root-a:portfolio:alpha");
+  view.choose(1, "account-kis");
+  assert.equal(view.button(1).props.disabled, false);
+  current = catalog({ ...candidate, registryHash: "new-registry" });
+  await view.button(0).props.onClick();
+  assert.equal(view.button(1).props.disabled, false);
+  current = catalog({ ...candidate, identityHash: "different-source" });
+  await view.button(0).props.onClick();
+  assert.equal(view.button(1).props.disabled, true);
+  assert.match(view.render(), /원본이 변경/);
+  view.choose(0, "root-a:portfolio:alpha");
+  assert.equal(view.button(1).props.disabled, true);
+  assert.equal(writes, 0);
+});
+
+test("a failed refresh or a removed account must not silently reselect the old binding", async () => {
+  for (const failed of [true, false]) {
+    let current = catalog();
+    const view = harness({ api: { getDirectStrategies: async () => current } });
+    await view.mountTwice();
+    view.choose(0, "root-a:portfolio:alpha");
+    view.choose(1, "account-kis");
+    current = failed ? { ok: false } : { ...catalog(), accounts: [] };
+    await view.button(0).props.onClick();
+    assert.equal(view.button(1).props.disabled, true);
+    current = catalog();
+    await view.button(0).props.onClick();
+    assert.equal(view.button(1).props.disabled, true);
+  }
+});
+
+test("cash selection enforces the field's 0.01 percent step and warns about broker limits", async () => {
+  for (const brokerId of ["kis", "toss"]) {
+    const view = harness({ api: { getDirectStrategies: async () => catalog({ ...candidate, brokerId }) } });
+    await view.mountTwice();
+    view.choose(0, "root-a:portfolio:alpha");
+    view.choose(1, "account-" + brokerId);
+    assert.match(view.render(), /일반 현금 매수.*차단/);
+    for (const bad of ["", "0", "0.001", "5.001", "100.001", "1e1", "12.5abc"]) {
+      view.setCash(bad);
+      assert.equal(view.button(1).props.disabled, true, bad);
+    }
+    for (const good of ["0.01", "0.5", "1", "1.15", "100"]) {
+      view.setCash(good);
+      assert.equal(view.button(1).props.disabled, false, good);
+    }
+  }
+});
+
 test("unavailable saved sources show their reasons and cannot be used for a metadata write", async () => {
   let writes = 0;
   const view = harness({ api: {

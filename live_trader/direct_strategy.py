@@ -239,7 +239,7 @@ def register(request, *, roots=None, settings=None, controls=None):
             expected_revision=saved["revision"])
         return {"ok": True, "deploymentId": deployment_id, "strategyId": first["strategyId"], "mode": "MONITOR",
                 "paperRequired": False, "authorizationGranted": False, "realOrdersArmed": False, "brokerCalls": 0, "ordersSubmitted": 0,
-                "detail": "전략과 계좌를 연결했습니다. 시작 점검 후 실거래 시작을 직접 눌러주세요."}
+                "detail": "전략과 계좌를 연결했습니다. 관찰 모드로 등록되었으며 실거래 점검에서 거래처별 제한을 확인할 수 있습니다."}
 
 
 def assess(root, source, deployment, *, settings=None):

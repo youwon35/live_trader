@@ -19,7 +19,9 @@ export default function DirectStrategyPanel({ onConnected }) {
   const selected = candidates.find((row) => candidateKey(row) === key);
   const accounts = (data?.accounts ?? []).filter((row) => row.brokerId === selected?.brokerId);
   const cashPercent = Number(percent);
-  const canConnect = selected && accounts.some((row) => row.profileId === profile) && cashPercent > 0 && cashPercent <= 100;
+  const validPercent = /^(?:[0-9]+(?:\.[0-9]{1,2})?|\.[0-9]{1,2})$/.test(String(percent))
+    && cashPercent >= 0.01 && cashPercent <= 100;
+  const canConnect = selected && accounts.some((row) => row.profileId === profile) && validPercent;
 
   function run(kind, work) {
     if (pending.current) return pending.current;
@@ -38,14 +40,32 @@ export default function DirectStrategyPanel({ onConnected }) {
   async function readCatalog() {
     // Clear the last hash before reading so an unavailable store cannot submit stale choices.
     setData(null);
-    const next = await getDirectStrategies();
-    if (next?.ok !== true || !Array.isArray(next.candidates) || !Array.isArray(next.accounts)) {
-      throw new Error(next?.reason || "Backtester 전략 목록을 읽지 못했습니다.");
+    try {
+      const next = await getDirectStrategies();
+      if (next?.ok !== true || !Array.isArray(next.candidates) || !Array.isArray(next.accounts)) {
+        throw new Error(next?.reason || "Backtester 전략 목록을 읽지 못했습니다.");
+      }
+      // A name and ID can survive a replacement. A changed canonical source
+      // must not inherit the operator's earlier account choice.
+      const matching = next.candidates.filter(row => candidateKey(row) === key);
+      if (key && (!selected || matching.length !== 1 || !selected.identityHash
+        || matching[0].identityHash !== selected.identityHash || matching[0].brokerId !== selected.brokerId)) {
+        setKey("");
+        setProfile("");
+        setError("전략 원본이 변경되었거나 목록에서 사라졌습니다. 전략과 계좌를 다시 선택하세요.");
+      } else if (profile && !next.accounts.some(row => row.profileId === profile && row.brokerId === selected?.brokerId)) {
+        setProfile("");
+        setError("저장된 계좌 설정이 변경되었습니다. 계좌를 다시 선택하세요.");
+      }
+      setData(next);
+    } catch (failure) {
+      setKey("");
+      setProfile("");
+      throw failure;
     }
-    setData(next);
   }
 
-  const refresh = () => run("read", readCatalog);
+  const refresh = () => run("read", () => { setMessage(""); return readCatalog(); });
   useEffect(() => { void refresh(); }, []);
 
   function connect() {
@@ -73,12 +93,14 @@ export default function DirectStrategyPanel({ onConnected }) {
   return <div className="ts-layout-stack" aria-busy={Boolean(busy)}>
     <p>Backtester Final PASS 저장본을 계좌에 연결하세요.</p>
     <div className="live-strategy-selector-grid">
-      <label><span>전략 또는 포트폴리오</span><select disabled={Boolean(busy)} value={key} onChange={(event) => { setKey(event.target.value); setProfile(""); setMessage(""); }}>
+      <label><span>전략 또는 포트폴리오</span><select disabled={Boolean(busy)} value={key} onChange={(event) => { setKey(event.target.value); setProfile(""); setMessage(""); setError(""); }}>
         <option value="">선택하세요</option>{candidates.map((row) => <option key={candidateKey(row)} value={candidateKey(row)}>{row.name} · {row.brokerId} · {row.members.length}개 실행 단위{kisStandalone(row) ? " · 관찰용" : ""}</option>)}
       </select></label>
-      <label><span>사용할 계좌</span><select value={profile} disabled={Boolean(busy) || !selected} onChange={(event) => setProfile(event.target.value)}><option value="">선택하세요</option>{accounts.map((row) => <option key={row.profileId} value={row.profileId}>{row.alias} {row.maskedAccount}</option>)}</select></label>
-      <label><span>가용 현금 중 사용할 비율 (%)</span><input type="number" min="0.01" max="100" step="0.01" value={percent} disabled={Boolean(busy)} onChange={(event) => setPercent(event.target.value)} /></label>
+      <label><span>사용할 계좌</span><select value={profile} disabled={Boolean(busy) || !selected} onChange={(event) => { setProfile(event.target.value); setError(""); setMessage(""); }}><option value="">선택하세요</option>{accounts.map((row) => <option key={row.profileId} value={row.profileId}>{row.alias} {row.maskedAccount}</option>)}</select></label>
+      <label><span>가용 현금 중 사용할 비율 (%)</span><input type="number" min="0.01" max="100" step="0.01" value={percent} disabled={Boolean(busy)} aria-invalid={!validPercent} onChange={(event) => { setPercent(event.target.value); setMessage(""); }} /></label>
     </div>
+    {!validPercent && <p role="alert">가용 현금 비율은 0.01~100% 사이에서 소수점 둘째 자리까지 입력하세요.</p>}
+    {["kis", "toss"].includes(selected?.brokerId) && <p role="note">현재 버전은 일반 현금 매수에 필요한 증빙이 부족해 전송이 차단됩니다. 계좌를 연결하면 관찰 모드로 등록됩니다.</p>}
     <div className="live-strategy-control-line">
       <button aria-label="전략 목록 새로고침" className="ts-ui-icon-button icon-button" disabled={Boolean(busy)} onClick={refresh} title="전략 목록 새로고침" type="button">
         <RefreshCw size={16} aria-hidden="true" />

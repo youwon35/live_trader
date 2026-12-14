@@ -36,6 +36,19 @@ def fixture(root, *, plugin="moving_average_cross", prices=None, change=None):
  return strategy,instance,portfolio
 
 
+def split_fixture(root, *, collision=False):
+    """A Backtester portfolio slot need not have its source template's ID."""
+    _, instance, portfolio = fixture(root)
+    slot = "trial-execution-slot"
+    portfolio["strategyInstances"][0].update(instanceId=slot, templateInstanceId=instance["instanceId"])
+    base.write(root / "portfolios/portfolio.json", seal_portfolio_artifact(portfolio))
+    if collision:
+        # A real but unrelated template may use the same ID as the embedded slot.
+        unrelated = seal_strategy_instance({**instance, "instanceId": slot, "parameters": {"shortMa": 4, "longMa": 7}})
+        base.write(root / "strategy-instances/other.json", unrelated)
+    return slot, instance
+
+
 class MonitorTrialTests(unittest.TestCase):
  def setUp(self):
   self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
@@ -43,6 +56,50 @@ class MonitorTrialTests(unittest.TestCase):
   self.network=patch.object(base.socket,"socket",side_effect=AssertionError("network forbidden"));self.network.start();self.addCleanup(self.network.stop)
  def row(self):return service.list_monitor_trials([self.root])[0]
  def run_trial(self,request=None):return service.run_monitor_trial(request or self.row()["request"],roots=[self.root],report_root=self.output)
+ def test_split_slot_preserves_execution_id_and_source_hash(self):
+  slot, template = split_fixture(self.root)
+  row = self.row()
+  self.assertTrue(row["canRun"], row)
+  report = self.run_trial(row["request"])
+  binding, = report["source"]["bindings"]
+  self.assertEqual(slot, binding["instanceId"])
+  self.assertEqual(assert_verified_strategy_instance(template), binding["instanceHash"])
+  self.assertEqual({slot}, {decision["instanceId"] for decision in report["decisions"]})
+  self.assertEqual((0, 0, False), (report["accountCalls"], report["ordersSubmitted"], report["authorizationGranted"]))
+ def test_execution_id_collision_does_not_change_source_identity(self):
+  slot, template = split_fixture(self.root)
+  request = self.row()["request"]
+  split_fixture(self.root, collision=True)
+  self.assertEqual(request, self.row()["request"])
+  binding, = self.run_trial(request)["source"]["bindings"]
+  self.assertEqual((slot, assert_verified_strategy_instance(template)), (binding["instanceId"], binding["instanceHash"]))
+ def test_single_id_portfolio_keeps_existing_template_binding(self):
+  _, template, _ = fixture(self.root)
+  binding, = self.run_trial()["source"]["bindings"]
+  self.assertEqual(template["instanceId"], binding["instanceId"])
+  self.assertEqual(assert_verified_strategy_instance(template), binding["instanceHash"])
+ def test_same_declared_hash_cannot_hide_tampering_in_runtime_copy(self):
+  split_fixture(self.root, collision=True)
+  request = self.row()["request"]
+  original = service.load_portfolio_runtime
+  def changed(*args):
+   loaded = original(*args)
+   embedded = loaded.specs[0].artifact["strategyInstance"]
+   embedded["verifiedStrategyInstance"]["parameters"]["shortMa"] = 9
+   return loaded
+  with patch.object(service, "load_portfolio_runtime", side_effect=changed):
+   self.assertFalse(self.row()["canRun"])
+   with self.assertRaisesRegex(ValueError, "원본 실행 단위"):
+    self.run_trial(request)
+  self.assertFalse(self.output.exists())
+ def test_missing_explicit_template_never_falls_back_to_execution_id(self):
+  split_fixture(self.root, collision=True)
+  request = self.row()["request"]
+  (self.root / "strategy-instances/instance.json").unlink()
+  self.assertFalse(self.row()["canRun"])
+  with self.assertRaises(ValueError):
+   self.run_trial(request)
+  self.assertFalse(self.output.exists())
  def test_production_loader_engine_calculate_signals_without_orders_or_authority(self):
   before=base.file_bytes(self.root)
   with patch.object(DeploymentStore,"transition",side_effect=AssertionError("authority forbidden")),patch.object(DeploymentStore,"create_definition",side_effect=AssertionError("deployment forbidden")),patch.object(EvidenceStore,"save_paper",side_effect=AssertionError("promotion forbidden")):

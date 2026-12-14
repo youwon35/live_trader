@@ -41,6 +41,37 @@ class PreparationTests(unittest.TestCase):
     def run_preview(self, reader=None):
         return service.prepare_read_only(self.request, roots=[self.root], reader=reader)
 
+    def test_split_portfolio_uses_template_hash_but_selects_execution_slot(self):
+        slot, template = trial.split_fixture(self.root)
+        row, = service.list_preparation_sources(roots=[self.root])
+        self.request.update(source=row["request"], draft={"instanceId": slot})
+        trial.split_fixture(self.root, collision=True)
+        before = base.file_bytes(self.root)
+        reader = Mock()
+        result = self.run_preview(reader)
+        reader.read.assert_not_called()
+        self.assertEqual(before, base.file_bytes(self.root))
+        self.assertEqual(slot, result["source"]["instruments"][0]["instanceId"])
+        self.assertEqual(row["source"]["identityHash"], result["source"]["identityHash"])
+        self.assertEqual(0, result["ordersSubmitted"])
+        self.assertFalse(result["authorizationGranted"])
+        self.request.update(draft={"instanceId": template["instanceId"]}, readAccount=True)
+        with self.assertRaises(ValueError):
+            self.run_preview(reader)
+        reader.read.assert_not_called()
+
+    def test_tampered_template_blocks_preview_even_with_execution_id_collision(self):
+        slot, template = trial.split_fixture(self.root, collision=True)
+        row, = service.list_preparation_sources(roots=[self.root])
+        self.request.update(source=row["request"], draft={"instanceId": slot}, readAccount=True)
+        template["parameters"]["longMa"] += 1
+        base.write(self.root / "strategy-instances/instance.json", template)
+        reader = Mock()
+        self.assertEqual([], service.list_preparation_sources(roots=[self.root]))
+        with self.assertRaises(ValueError):
+            self.run_preview(reader)
+        reader.read.assert_not_called()
+
     def test_blank_draft_stays_missing_no_reader_no_writes_no_promotion(self):
         before = base.file_bytes(self.root)
         reader = Mock()

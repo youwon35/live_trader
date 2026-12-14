@@ -52,7 +52,7 @@ def _load(root, portfolio_id, expected_hash):
         streams.add(spec.stream_key)
         artifact = inbox._exact_artifact(catalogs["strategy"], spec.strategy_id, spec.artifact_hash)
         _flags(artifact, spec.symbol)
-        instance, instance_hash = inbox._exact_instance(instances, spec.strategy_instance_id, artifact)
+        instance_hash = inbox._runtime_template_hash(instances, spec, artifact)
         trader = artifact.get("traderContract") or {}
         if trader.get("canPlaceOrders") is not False or spec.plugin_id != "moving_average_cross":
             raise ValueError(f"{spec.symbol}: 현재 종가 전용 연결 시험은 주문 권한 없는 이동평균 전략만 지원합니다.")

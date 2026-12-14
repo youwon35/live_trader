@@ -136,6 +136,25 @@ def _exact_instance(catalog, instance_id, strategy):
     return item, instance_hash
 
 
+def _runtime_template_hash(catalog, spec, strategy):
+    """Resolve the source template, retaining the portfolio slot ID for the replay."""
+    embedded = spec.artifact.get("strategyInstance")
+    if not isinstance(embedded, dict):
+        raise CandidateBlocked("Portfolio 실행 단위의 원본 연결 정보가 없습니다.")
+    # Older portfolios store one ID for both the execution slot and its template.
+    # Never retry with the slot ID when an explicit template cannot be verified.
+    template_id = str(embedded.get("templateInstanceId") or embedded.get("instanceId") or "").strip()
+    execution_id = str(embedded.get("instanceId") or template_id).strip()
+    if not template_id or execution_id != spec.strategy_instance_id:
+        raise CandidateBlocked("Portfolio 실행 단위 ID와 원본 연결 정보가 다릅니다.")
+    instance, digest = _exact_instance(catalog, template_id, strategy)
+    verified = embedded.get("verifiedStrategyInstance")
+    if (embedded.get("sourceInstanceHash") != digest or not isinstance(verified, dict)
+            or stable_sha256(verified) != stable_sha256(instance)):
+        raise CandidateBlocked("Portfolio의 원본 실행 단위와 현재 저장본이 다릅니다. 다시 선택하세요.")
+    return digest
+
+
 def _standalone_scope_hash(strategy: dict, instance: dict, instance_hash: str) -> str:
     """Wire schema emitted by Paper standalone-strategy-runtime-v1.
 

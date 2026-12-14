@@ -94,7 +94,7 @@ def _nonpromotion_source(root, portfolio_id, portfolio_hash):
         check_flags(artifact)
         if (artifact.get("traderContract") or {}).get("canPlaceOrders") is not False:
             raise ValueError("비승급 원본의 주문 금지 계약을 확인하지 못했습니다.")
-        instance, digest = inbox._exact_instance(instances, spec.strategy_instance_id, artifact)
+        digest = inbox._runtime_template_hash(instances, spec, artifact)
         # Source identities keep the original Toss fields. The returned instruments below validate the read lane.
         bindings.append({"instanceId": spec.strategy_instance_id, "instanceHash": digest,
                          "strategyId": spec.strategy_id, "strategyHash": spec.artifact_hash,

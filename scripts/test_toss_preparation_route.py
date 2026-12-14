@@ -90,6 +90,8 @@ class TossPreparationRouteTests(unittest.TestCase):
     def test_existing_nonpromotion_selection_keeps_its_identity_with_resolved_toss_lane(self):
         root = Path(__file__).resolve().parent
         spec = SimpleNamespace(strategy_instance_id="i", strategy_id="s", artifact_hash="strategy-hash",
+                               artifact={"strategyInstance": {"instanceId": "i", "sourceInstanceHash": "instance-hash",
+                                                              "verifiedStrategyInstance": {}}},
                                symbol="0101N0.KS", provider="toss", broker_id="toss")
         portfolio = SimpleNamespace(portfolio_id="p", portfolio_hash="portfolio-hash", specs=[spec])
         legacy_identity = stable_sha256({
