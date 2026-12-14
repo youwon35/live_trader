@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from contextlib import contextmanager
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from .binance_cash_transfer_evidence import (
     AUTHORITY_SCHEMA as BINANCE_TRANSFER_AUTHORITY_SCHEMA,
@@ -2416,13 +2416,27 @@ class ProgramLedger:
         unique_ids = list(dict.fromkeys(str(item) for item in event_ids if str(item)))
         if not unique_ids:
             return set()
-        placeholders = ",".join("?" for _ in unique_ids)
+        # Older Binance reports did not include the pair in their event id.
+        # Keep those immutable rows and suppress a retry only for that pair.
+        legacy = {
+            key: key.rsplit(":symbol=", 1)
+            for key in unique_ids
+            if key.startswith(("binance:", "binance-futures:")) and ":symbol=" in key
+        }
+        lookup = set(unique_ids) | {base for base, _ in legacy.values()}
+        placeholders = ",".join("?" for _ in lookup)
         with self.connection() as conn:
             rows = conn.execute(
-                f"SELECT event_id FROM execution_events WHERE event_id IN ({placeholders})",
-                unique_ids,
+                f"SELECT event_id, symbol FROM execution_events WHERE event_id IN ({placeholders})",
+                tuple(lookup),
             ).fetchall()
-        return {str(row["event_id"]) for row in rows}
+        stored = {str(row["event_id"]): str(row["symbol"] or "").strip().upper() for row in rows}
+        matched = set(unique_ids).intersection(stored)
+        matched.update(
+            key for key, (base, symbol) in legacy.items()
+            if base in stored and stored[base] in {"", symbol}
+        )
+        return matched
 
     def replace_cash_rows(self, rows: list[dict[str, Any]], source: str) -> int:
         updated_at = now_text()
@@ -2643,7 +2657,13 @@ class ProgramLedger:
             "source": source,
         }
 
-    def record_execution_events(self, events: list[dict[str, Any]]) -> int:
+    def record_execution_events(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        order_updates: Iterable[dict[str, Any]] = (),
+    ) -> int:
+        """Commit event deduplication and the corresponding restart state together."""
         prepared: list[tuple[str, str, str, str, str, str, float, float, str, str, str, str]] = []
         for event in events:
             broker_id = str(event.get("broker_id") or "").strip()
@@ -2682,6 +2702,39 @@ class ProgramLedger:
                 """,
                 prepared,
             )
+            event_ids = {entry[0] for entry in prepared}
+            for order in order_updates:
+                if order.get("last_execution_event_id") not in event_ids:
+                    continue
+                key = (order.get("order_id"), order.get("idempotency_key"))
+                if not all(key):
+                    continue
+                row = conn.execute(
+                    "SELECT * FROM order_dispatch_journal WHERE order_id=? AND idempotency_key=?",
+                    key,
+                ).fetchone()
+                if row is None:
+                    # Observing a fill cannot create a missing dispatch reservation.
+                    continue
+                current = self._dispatch_order_from_row(row)
+                if (current.get("broker_id") != order.get("broker_id")
+                        or current.get("cancel_request_id") != order.get("cancel_request_id")):
+                    raise ValueError("Broker or cancel identity changed while recording executions")
+                # Preserve independently verified ticket and account fields.
+                for field in (
+                    "broker_order_id", "state", "queue_state", "reason", "updated_at",
+                    "last_execution_event_id", "filled_quantity", "average_fill_price",
+                    "fee", "oms_status", "reconciliation_warning", "cancel_reconciliation",
+                ):
+                    if field in order:
+                        current[field] = order[field]
+                conn.execute(
+                    """UPDATE order_dispatch_journal
+                       SET broker_order_id=?, state=?, updated_at=?, order_json=?
+                       WHERE order_id=? AND idempotency_key=?""",
+                    (current["broker_order_id"], current["state"], current["updated_at"],
+                     json.dumps(current, ensure_ascii=False, sort_keys=True), *key),
+                )
         return len(prepared)
 
     def summary(self) -> dict[str, Any]:

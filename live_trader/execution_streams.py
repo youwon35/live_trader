@@ -244,12 +244,14 @@ def parse_binance_execution_report(payload: Any) -> dict[str, Any] | None:
     quantity = _float(event.get("l") or event.get("lastExecutedQuantity") or 0)
     price = _float(event.get("L") or event.get("lastExecutedPrice") or 0)
     trade_id = str(event.get("t") or event.get("tradeId") or "")
+    symbol = str(event.get("s") or event.get("symbol") or "").strip().upper()
+    event_id = f"binance:{order_id}:{trade_id or execution_type}:{order_status}:{quantity}"
     return {
-        "event_id": f"binance:{order_id}:{trade_id or execution_type}:{order_status}:{quantity}",
+        "event_id": f"{event_id}:symbol={symbol}" if symbol else event_id,
         "broker_id": "binance",
         "order_id": client_order_id,
         "broker_order_id": order_id,
-        "symbol": str(event.get("s") or event.get("symbol") or "").upper(),
+        "symbol": symbol,
         "side": str(event.get("S") or event.get("side") or "").upper(),
         "quantity": quantity,
         "price": price,
@@ -289,15 +291,14 @@ def parse_binance_futures_order_update(
     price = _float(order.get("L") or order.get("ap") or 0)
     trade_id = str(order.get("t") or "")
     event_time = _float(event.get("E") or order.get("T") or 0)
+    symbol = str(order.get("s") or "").strip().upper()
+    event_id = f"binance-futures:{order_id}:{trade_id or execution_type}:{order_status}:{quantity}"
     return {
-        "event_id": (
-            f"binance-futures:{order_id}:"
-            f"{trade_id or execution_type}:{order_status}:{quantity}"
-        ),
+        "event_id": f"{event_id}:symbol={symbol}" if symbol else event_id,
         "broker_id": "binance-futures",
         "order_id": client_order_id,
         "broker_order_id": order_id,
-        "symbol": str(order.get("s") or "").upper(),
+        "symbol": symbol,
         "side": str(order.get("S") or "").upper(),
         "position_side": str(order.get("ps") or "BOTH").upper(),
         "reduce_only": order.get("R") is True,

@@ -4453,7 +4453,7 @@ class OrderGateTest(unittest.TestCase):
         with patch(
             "live_trader.brokers.send_prepared_request",
             return_value={"ok": True, "json": payload},
-        ):
+        ), patch("live_trader.brokers.http_json", return_value={"ok": False}):
             result = LiveBrokerRouter().poll_execution_events("binance")
 
         self.assertEqual(result["broker_id"], "binance")
@@ -4510,7 +4510,7 @@ class OrderGateTest(unittest.TestCase):
         with patch(
             "live_trader.brokers.send_prepared_request",
             return_value={"ok": True, "json": payload},
-        ):
+        ), patch("live_trader.brokers.http_json", return_value={"ok": False}):
             result = LiveBrokerRouter().poll_execution_events("upbit")
 
         self.assertEqual(result["broker_id"], "upbit")

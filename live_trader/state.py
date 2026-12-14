@@ -13,7 +13,7 @@ from .continuous_dispatch import (
 )
 
 import os
-from copy import deepcopy
+from copy import copy, deepcopy
 import csv
 import html
 import hashlib
@@ -7471,9 +7471,8 @@ def live_small_execution_summary(
             event_broker_id
             and event_broker_order_id not in {"", "-"}
         ):
-            scoped_orders[
-                (event_broker_id, event_broker_order_id)
-            ] = event
+            # Gate records may omit the original instrument or side.
+            scoped_orders.setdefault((event_broker_id, event_broker_order_id), event)
 
     fill_identities: set[tuple[str, str]] = set()
     durable_execution_events = (
@@ -7490,6 +7489,8 @@ def live_small_execution_summary(
             not event_id
             or broker_order_id in {"", "-"}
             or identity not in scoped_orders
+            or (broker_id in {"binance", "binance-futures", "upbit"}
+                and not execution_event_matches_local_order(event, scoped_orders[identity]))
         ):
             continue
         occurred_at = _canary_datetime(event.get("occurred_at"))
@@ -7511,6 +7512,7 @@ def live_small_execution_summary(
         if (
             state_name in {"filled", "done", "executed"}
             and filled_quantity > 0
+            and not (event.get("reconciliation_warning") or raw_event.get("reconciliation_warning"))
         ):
             # Count one canary per broker order, even when a broker emits
             # multiple partial-fill/update events for the same order.
@@ -14945,6 +14947,12 @@ def execution_event_matches_local_order(
     order: dict[str, Any],
 ) -> bool:
     broker_id = str(event.get("broker_id") or "").strip().lower()
+    request = order.get("broker_request") or {}
+    if not isinstance(request, dict):
+        request = {}
+    local_broker = str(order.get("broker_id") or request.get("broker_id") or "").strip().lower()
+    if order.get("dry_run") or (local_broker and broker_id != local_broker):
+        return False
     if broker_id == "kis":
         broker_order_id = str(event.get("broker_order_id") or "").strip()
         if (
@@ -14955,6 +14963,25 @@ def execution_event_matches_local_order(
         event_key = _kis_order_key(event)
         order_key = _kis_order_key(order)
         return bool(event_key and order_key and event_key == order_key)
+    # Numeric broker order ids can be reused across symbols and venues.
+    # Keep the quote currency: BTCUSDT and BTCUSDC are distinct instruments.
+    if broker_id in {"binance", "binance-futures", "upbit"}:
+        reported = str(event.get("symbol") or "").strip().upper()
+        requested = str(request.get("market") or request.get("symbol") or order.get("symbol") or "").strip().upper()
+        if broker_id == "binance-futures":
+            requested = requested.removesuffix(".PERP")
+        if requested and reported and re.sub(r"[-_/]", "", requested) != re.sub(r"[-_/]", "", reported):
+            return False
+        reported_side = str(event.get("side") or "").strip().upper()
+        requested_side = str(order.get("side") or request.get("side") or "").strip().upper()
+        if reported_side and requested_side and reported_side != requested_side:
+            return False
+    broker_order = str(order.get("broker_order_id") or "").strip()
+    reported_order = str(event.get("broker_order_id") or "").strip()
+    if broker_order not in {"", "-"} and reported_order not in {"", "-"} and broker_order != reported_order:
+        # Some ACKs only returned the client id before the exchange id arrived.
+        if broker_order != str(event.get("order_id") or "").strip():
+            return False
     identifiers = {
         str(event.get("order_id") or "").strip(),
         str(event.get("broker_order_id") or "").strip(),
@@ -14975,27 +15002,30 @@ def execution_event_matches_local_order(
     )
 
 
+def _matching_execution_orders(event: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        item for item in STATE.get("orders", [])
+        if isinstance(item, dict) and execution_event_matches_local_order(event, item)
+    ]
+
+
 def execution_event_trace_context(event: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     identifiers = {
         str(event.get("order_id") or ""),
         str(event.get("broker_order_id") or ""),
         str((event.get("raw") or {}).get("identifier") or "") if isinstance(event.get("raw"), dict) else "",
     }
-    order = next(
-        (
-            item
-            for item in STATE.get("orders", [])
-            if isinstance(item, dict)
-            and execution_event_matches_local_order(event, item)
-        ),
-        None,
-    )
+    matches = _matching_execution_orders(event)
+    if len(matches) > 1:
+        return "", None
+    order = matches[0] if matches else None
     if order is None and str(event.get("broker_id") or "").lower() != "kis":
         trace_index = STATE.get("order_trace_index", {})
         if isinstance(trace_index, dict):
-            for identifier in identifiers - {""}:
+            for identifier in identifiers - {"", "-"}:
                 indexed = trace_index.get(identifier)
-                if isinstance(indexed, dict) and indexed.get("trace_id"):
+                if (isinstance(indexed, dict) and indexed.get("trace_id")
+                        and execution_event_matches_local_order(event, indexed)):
                     order = indexed
                     break
     return (str((order or {}).get("trace_id") or ""), order)
@@ -15012,7 +15042,9 @@ def record_new_execution_traces(events: list[dict[str, Any]], existing_event_ids
         if not trace_id or event_id in existing_event_ids:
             continue
         state_name = str(event.get("state") or "").lower()
-        if state_name in {"partially_filled", "partial", "partially-filled"}:
+        if event.get("reconciliation_warning") or state_name == "unknown":
+            stage = "BLOCKED"
+        elif state_name in {"partially_filled", "partial", "partially-filled"}:
             stage = "PARTIALLY_FILLED"
         elif state_name in {"filled", "done", "executed"}:
             stage = "FILLED"
@@ -15215,37 +15247,63 @@ def execution_event_increment(
     return quantity, price, fee
 
 
+def _expected_order_units(order: dict[str, Any], managed: Any) -> float | None:
+    """Use the submitted units, not an approximate quantity from a cash budget."""
+    request = order.get("broker_request")
+    request = request if isinstance(request, dict) else {}
+    broker = str(order.get("broker_id") or request.get("broker_id") or "").lower()
+    kind = str(request.get("order_type") or "").upper()
+    side = str(request.get("side") or order.get("side") or "").upper()
+    if side == "BUY" and ((broker == "upbit" and kind == "PRICE")
+                          or (broker == "binance" and kind == "MARKET")):
+        return None
+    quantity = safe_float(
+        managed.intent.quantity if managed is not None else request.get("quantity", request.get("qty")),
+        0.0,
+    )
+    return quantity if math.isfinite(quantity) and quantity > 0 else None
+
+
 def apply_execution_events_to_local_orders(
     events: list[dict[str, Any]],
     existing_event_ids: set[str] | None = None,
+    *,
+    staged: dict[int, tuple[dict[str, Any], dict[str, Any], Any]] | None = None,
 ) -> int:
     """Advance the local order/OMS state from deduplicated broker events."""
 
     known_event_ids = set(existing_event_ids or ())
+    # The poller must not publish an in-memory fill before SQLite commits its
+    # event id. Stage only affected orders, retaining the original OMS intent.
+    oms = LIVE_OMS if staged is None else OrderManagementSystem()
     updated = 0
     for event in events:
         event_id = str(event.get("event_id") or "").strip()
         if not event_id or event_id in known_event_ids:
             continue
         known_event_ids.add(event_id)
-        order = next(
-            (
-                item
-                for item in STATE.get("orders", [])
-                if isinstance(item, dict)
-                and execution_event_matches_local_order(event, item)
-            ),
-            None,
-        )
-        if order is None:
+        matches = _matching_execution_orders(event)
+        if len(matches) != 1:
             continue
+        order = matches[0]
+        if staged is not None:
+            key = id(order)
+            if key not in staged:
+                staged[key] = (order, dict(order), oms)
+                oms_id = str(order.get("oms_order_id") or "")
+                if oms_id in LIVE_OMS.orders:
+                    staged_order = copy(LIVE_OMS.orders[oms_id])
+                    staged_order.events = list(staged_order.events)
+                    oms.orders[oms_id] = staged_order
+            order = staged[key][1]
+            if order.get("trace_id"):
+                event["trace_id"] = order["trace_id"]
+                event["strategy_id"] = str(order.get("strategy_id") or "")
         broker_order_id = str(
             event.get("broker_order_id")
             or order.get("broker_order_id")
             or ""
         ).strip()
-        if broker_order_id:
-            order["broker_order_id"] = broker_order_id
         state_name = str(
             event.get("state")
             or event.get("status")
@@ -15259,6 +15317,18 @@ def apply_execution_events_to_local_orders(
         ).strip().lower()
         if state_name == "unknown" and raw_state_name:
             state_name = raw_state_name
+        if state_name == "cancelled":
+            state_name = "canceled"
+        prior_state = str(order.get("state") or "").lower()
+        accepted = state_name in {"accepted", "acknowledged", "new", "open"}
+        # A delayed NEW is not evidence of a reopened order. Leave the event
+        # itself in the journal, but never regress the local execution state.
+        if accepted and (prior_state in {"partially_filled", "partial", "partially-filled"}
+                         or not _restore_order_is_pending_or_unknown(order)
+                         or order.get("reason") == "broker-final-fill-quantity-mismatch"):
+            continue
+        if broker_order_id and broker_order_id != "-":
+            order["broker_order_id"] = broker_order_id
         fill_states = {
             "partial",
             "partially_filled",
@@ -15268,7 +15338,7 @@ def apply_execution_events_to_local_orders(
             "executed",
         }
         oms_order_id = str(order.get("oms_order_id") or "")
-        managed = LIVE_OMS.orders.get(oms_order_id)
+        managed = oms.orders.get(oms_order_id)
         quantity, price, fee = execution_event_increment(
             event,
             order,
@@ -15294,6 +15364,14 @@ def apply_execution_events_to_local_orders(
             event["price"] = price
             event["fee"] = fee
             event["applied_quantity_mode"] = "incremental"
+        if prior_state == "filled" and state_name != "canceled":
+            # A late confirmation still needs cumulative-to-delta conversion.
+            # A new positive delta after completion must not count twice.
+            if state_name in fill_states and quantity > 0:
+                event.setdefault("reported_quantity", quantity)
+                event.setdefault("reported_fee", fee)
+                event.update(quantity=0.0, fee=0.0, reconciliation_warning="fill-after-completion")
+            continue
         final_fill = state_name in {
             "filled",
             "done",
@@ -15301,7 +15379,17 @@ def apply_execution_events_to_local_orders(
         }
         has_fill_delta = quantity > 0 and price > 0
         if state_name in fill_states and (has_fill_delta or final_fill):
-            previous_quantity = safe_float(order.get("filled_quantity"), 0.0)
+            previous_quantity = safe_float(
+                managed.filled_quantity if managed is not None else order.get("filled_quantity"), 0.0
+            )
+            expected = _expected_order_units(order, managed)
+            reported = previous_quantity + (quantity if has_fill_delta else 0.0)
+            # Never truncate a contradictory execution to the remaining
+            # quantity and call it a completed order.
+            excess = (expected is not None and reported > expected
+                      and not math.isclose(reported, expected, rel_tol=1e-10))
+            if excess:
+                has_fill_delta = False
             previous_notional = (
                 safe_float(order.get("average_fill_price"), 0.0)
                 * previous_quantity
@@ -15316,7 +15404,7 @@ def apply_execution_events_to_local_orders(
             if managed is not None:
                 try:
                     if managed.status == "SUBMITTING" and broker_order_id:
-                        LIVE_OMS.acknowledge(
+                        oms.acknowledge(
                             oms_order_id,
                             broker_order_id,
                         )
@@ -15327,7 +15415,7 @@ def apply_execution_events_to_local_orders(
                     )
                     applied_quantity = min(quantity, remaining)
                     if has_fill_delta and applied_quantity > 0:
-                        managed = LIVE_OMS.apply_fill(
+                        managed = oms.apply_fill(
                             oms_order_id,
                             quantity=applied_quantity,
                             price=price,
@@ -15339,51 +15427,34 @@ def apply_execution_events_to_local_orders(
                 order["filled_quantity"] = managed.filled_quantity
                 order["average_fill_price"] = managed.average_fill_price
                 order["fee"] = managed.fee
-            fill_quantity_mismatch = False
-            if (
-                managed is not None
-                and final_fill
-                and managed.status != "FILLED"
-            ):
-                fill_quantity_mismatch = True
-                order["state"] = "unknown"
-                order["queue_state"] = "reconcile_required"
-                order["reason"] = "broker-final-fill-quantity-mismatch"
+            fill_quantity_mismatch = excess or (final_fill and (
+                (managed is not None and managed.status != "FILLED")
+                or (managed is None and (reported <= 0 or not math.isfinite(reported)
+                    or (expected is not None and not math.isclose(reported, expected, rel_tol=1e-10))))
+            ))
+            if fill_quantity_mismatch:
                 order["reconciliation_warning"] = (
-                    "브로커는 FILLED를 보고했지만 누적 체결 수량이 "
-                    "원 주문 수량과 일치하지 않습니다."
+                    "브로커의 누적 체결 수량을 원 주문과 대조해야 합니다."
                 )
-                if not managed.terminal and managed.status != "UNKNOWN":
+                if managed is not None and not managed.terminal and managed.status != "UNKNOWN":
                     try:
-                        managed = LIVE_OMS.mark_unknown(
+                        managed = oms.mark_unknown(
                             oms_order_id,
                             "broker final fill quantity mismatch",
                         )
                     except ValueError as exc:
                         order["reconciliation_warning"] = str(exc)
-                final_fill = False
-            order["state"] = (
-                "filled"
-                if final_fill
-                else "unknown"
-                if fill_quantity_mismatch
-                else "partially_filled"
-            )
-            order["queue_state"] = (
-                "completed"
-                if final_fill
-                else "reconcile_required"
-                if fill_quantity_mismatch
-                else "submitted"
-            )
-            order["reason"] = (
-                "broker-filled"
-                if final_fill
-                else "broker-final-fill-quantity-mismatch"
-                if fill_quantity_mismatch
-                else "broker-partially-filled"
-            )
-        elif state_name in {"accepted", "acknowledged", "new", "open"}:
+                event.update(reported_state=state_name, state="unknown",
+                             reconciliation_warning="broker-final-fill-quantity-mismatch")
+                order.update(state="unknown", queue_state="reconcile_required",
+                             reason="broker-final-fill-quantity-mismatch")
+            elif final_fill:
+                order.update(state="filled", queue_state="completed", reason="broker-filled")
+            elif prior_state in {"cancel_pending", "unknown_cancel_result"} or order.get("cancel_request_id"):
+                order.update(queue_state="reconcile_required", reason="broker-partial-during-cancel")
+            else:
+                order.update(state="partially_filled", queue_state="submitted", reason="broker-partially-filled")
+        elif accepted:
             cancel_reconciliation_pending = (
                 str(order.get("state") or "").lower()
                 in {"cancel_pending", "unknown_cancel_result"}
@@ -15392,12 +15463,12 @@ def apply_execution_events_to_local_orders(
             if managed is not None and not managed.terminal and not cancel_reconciliation_pending:
                 try:
                     if managed.status == "SUBMITTING":
-                        managed = LIVE_OMS.acknowledge(
+                        managed = oms.acknowledge(
                             oms_order_id,
                             broker_order_id,
                         )
                     elif managed.status == "UNKNOWN":
-                        managed = LIVE_OMS.reconcile_unknown(
+                        managed = oms.reconcile_unknown(
                             oms_order_id,
                             {
                                 "brokerOrderId": broker_order_id,
@@ -15442,7 +15513,7 @@ def apply_execution_events_to_local_orders(
             }[state_name]
             if managed is not None and not managed.terminal:
                 try:
-                    managed = LIVE_OMS.transition(
+                    managed = oms.transition(
                         oms_order_id,
                         target,
                         f"broker event {state_name}",
@@ -16546,12 +16617,31 @@ def _poll_execution_events_unlocked(
         for event in events
         if str(event.get("event_id") or "") not in existing_event_ids
     ]
-    local_order_updates = apply_execution_events_to_local_orders(
-        new_events,
-        existing_event_ids,
-    )
+    with ACCOUNT_OBSERVATION_LOCK:
+        if account_revision != STATE["account_configuration_revision"]:
+            return _account_switch_interrupted_poll(include_snapshot)
+        staged = {}
+        local_order_updates = apply_execution_events_to_local_orders(
+            new_events, existing_event_ids, staged=staged,
+        )
+        try:
+            if staged:
+                recorded = PROGRAM_LEDGER.record_execution_events(
+                    new_events, order_updates=(item for _, item, _ in staged.values())
+                )
+            else:
+                recorded = PROGRAM_LEDGER.record_execution_events(new_events)
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            # The broker may already have executed the order. Do not allow
+            # further entries when the durable outcome cannot be confirmed.
+            STATE["new_entries_blocked"] = True
+            raise
+        for original, revised, oms in staged.values():
+            original.update(revised)
+            oms_id = str(revised.get("oms_order_id") or "")
+            if oms_id in oms.orders and oms_id in LIVE_OMS.orders:
+                vars(LIVE_OMS.orders[oms_id]).update(vars(oms.orders[oms_id]))
     record_new_execution_traces(new_events, existing_event_ids)
-    recorded = PROGRAM_LEDGER.record_execution_events(new_events)
     changed_accounts = [
         item for item in snapshot_accounts
         if str(item.get("broker_id") or "") in changed_snapshot_brokers
@@ -25389,7 +25479,11 @@ def submit_order_intent(
     if not isinstance(trace_index, dict):
         trace_index = {}
         STATE["order_trace_index"] = trace_index
-    trace_context = {"trace_id": trace_id, "strategy_id": intent.strategy_id}
+    trace_context = {
+        key: order.get(key)
+        for key in ("trace_id", "strategy_id", "broker_id", "symbol", "side", "broker_order_id",
+                    "order_id", "oms_order_id", "idempotency_key", "dry_run")
+    }
     for identifier in {
         str(order.get("order_id") or ""),
         str(order.get("oms_order_id") or ""),

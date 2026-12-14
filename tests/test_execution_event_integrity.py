@@ -1,0 +1,223 @@
+"""Synthetic broker reports exercise the normal local reconciliation path."""
+from __future__ import annotations
+
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from live_trader import state
+from live_trader.execution_streams import parse_binance_execution_report, parse_binance_futures_order_update
+from live_trader.program_ledger import ProgramLedger
+
+
+def order(symbol="BTCUSDT", broker="binance"):
+    return {
+        "order_id": f"local-{broker}-{symbol}", "idempotency_key": f"client-{symbol}",
+        "broker_order_id": "44", "broker_id": broker, "symbol": symbol, "side": "BUY",
+        "trace_id": f"{broker}-{symbol}", "qty": "2", "state": "acknowledged",
+        "queue_state": "submitted",
+        "broker_request": {"broker_id": broker, "symbol": symbol, "side": "BUY",
+                           "quantity": 2, "order_type": "LIMIT"},
+    }
+
+
+def report(status="FILLED", symbol="BTCUSDT", units=2, trade=3, *, futures=False):
+    item = {"s": symbol, "c": f"client-{symbol}", "S": "BUY", "x": "TRADE", "X": status,
+            "i": 44, "l": str(units), "L": "100", "n": "0.01", "t": trade}
+    if futures:
+        return parse_binance_futures_order_update({"e": "ORDER_TRADE_UPDATE", "o": item})
+    return parse_binance_execution_report({"e": "executionReport", **item})
+
+
+class ExecutionEventIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(state.STATE, {"orders": [], "order_trace_index": {}}))
+        self.enterContext(patch.object(state, "LIVE_OMS", state.OrderManagementSystem()))
+
+    def test_same_broker_number_is_not_enough_across_markets_or_symbols(self):
+        for other in (order(broker="binance-futures"), order("ETHUSDT"), order("BTCUSDC")):
+            with self.subTest(trace=other["trace_id"]):
+                correct = order()
+                state.STATE["orders"] = [other, correct]
+                self.assertEqual(correct["trace_id"], state.execution_event_trace_context(report())[0])
+                self.assertEqual(1, state.apply_execution_events_to_local_orders([report()]))
+                self.assertEqual("filled", correct["state"])
+                self.assertEqual("acknowledged", other["state"])
+
+    def test_conflicts_and_ambiguous_ids_do_not_mutate_or_inherit_a_trace(self):
+        for orders in ([dict(order(), broker_order_id="45")], [order(), order()],
+                       [dict(order(), side="SELL")], [dict(order(), dry_run=True)]):
+            with self.subTest(orders=orders):
+                state.STATE["orders"] = orders
+                state.STATE["order_trace_index"] = {"44": {"trace_id": "unscoped"}}
+                self.assertEqual(0, state.apply_execution_events_to_local_orders([report()]))
+                self.assertEqual(("", None), state.execution_event_trace_context(report()))
+
+    def test_wrong_instrument_cannot_be_used_for_small_live_evidence(self):
+        scope = {"schemaVersion": state.CANARY_SCOPE_SCHEMA_VERSION, "eligible": True,
+                 "strategyId": "synthetic", "beforeLiveSmallAt": "2026-01-01T00:00:00+00:00"}
+        stamp = "2026-01-01T00:00:01+00:00"
+        row = dict(order(), mode="SMALL_LIVE", strategy_id="synthetic", created_at=stamp, canary_scope=scope)
+        state.STATE["orders"] = [row]
+        gate = dict(row, occurred_at=stamp)
+        gate.pop("symbol")
+        gate.pop("broker_request")
+        self.enterContext(patch.object(state, "current_live_canary_scope", return_value=scope))
+        for symbol, expected in (("BTCUSDT", 1), ("ETHUSDT", 0)):
+            with self.subTest(symbol=symbol):
+                result = state.live_small_execution_summary(
+                    "synthetic", execution_events=[dict(report(symbol=symbol), occurred_at=stamp)], order_gate_events=[gate]
+                )
+                self.assertEqual(expected, result["fills"])
+
+    def test_separate_symbols_do_not_collapse_and_legacy_fill_is_not_replayed(self):
+        for futures in (False, True):
+            with self.subTest(futures=futures), tempfile.TemporaryDirectory() as tmp:
+                store = ProgramLedger(Path(tmp) / "live.sqlite")
+                events = [report(symbol=s, futures=futures) for s in ("BTCUSDT", "ETHUSDT")]
+                self.assertEqual(2, len(state.deduplicate_execution_events(events + events)))
+                prefix = "binance-futures" if futures else "binance"
+                legacy = dict(events[0], event_id=f"{prefix}:44:3:FILLED:2.0")
+                store.record_execution_events([legacy])
+                ids = [e["event_id"] for e in events]
+                self.assertEqual({ids[0]}, store.existing_execution_event_ids(ids))
+                store.record_execution_events([events[1]])
+                self.assertEqual(set(ids), store.existing_execution_event_ids(ids))
+                self.assertEqual(2, len(store.execution_event_rows()))
+
+    def test_late_updates_cannot_reverse_a_fill_or_reopen_an_inactive_order(self):
+        for first, last, expected in (
+            ("FILLED", "NEW", "filled"), ("FILLED", "REJECTED", "filled"),
+            ("FILLED", "PARTIALLY_FILLED", "filled"), ("FILLED", "CANCELED", "filled"),
+            ("CANCELED", "NEW", "canceled"),
+            ("REJECTED", "NEW", "broker_rejected"), ("PARTIALLY_FILLED", "NEW", "partially_filled"),
+        ):
+            with self.subTest(first=first, last=last):
+                row = order()
+                state.STATE["orders"] = [row]
+                quantity = {"FILLED": 2, "PARTIALLY_FILLED": 1}.get(first, 0)
+                state.apply_execution_events_to_local_orders([
+                    report(first, units=quantity), report(last, units=int(last == "PARTIALLY_FILLED"), trade=4)
+                ])
+                self.assertEqual(expected, row["state"])
+                self.assertEqual(quantity, row.get("filled_quantity", 0))
+
+    def test_partial_during_cancel_keeps_reconciliation_until_terminal_report(self):
+        for prior in ("cancel_pending", "unknown_cancel_result"):
+            row = dict(order(), state=prior, cancel_request_id="pending", queue_state="reconcile_required")
+            state.STATE["orders"] = [row]
+            state.apply_execution_events_to_local_orders([report("PARTIALLY_FILLED", units=1)])
+            self.assertEqual(1, row["filled_quantity"])
+            self.assertEqual((prior, "reconcile_required"), (row["state"], row["queue_state"]))
+            state.apply_execution_events_to_local_orders([report("CANCELED", units=0, trade=4)])
+            self.assertEqual(("canceled", 1), (row["state"], row["filled_quantity"]))
+
+    def test_without_oms_reject_impossible_final_quantity_but_allow_quote_order(self):
+        for quantity in (0, 1, 3):
+            row = order()
+            state.STATE["orders"] = [row]
+            state.apply_execution_events_to_local_orders([report(units=quantity)])
+            self.assertEqual(("unknown", "reconcile_required"), (row["state"], row["queue_state"]))
+        row = order()
+        row["broker_request"]["order_type"] = "MARKET"
+        row["broker_request"]["notional"] = 100
+        state.STATE["orders"] = [row]
+        state.apply_execution_events_to_local_orders([report(units=1)])
+        self.assertEqual(("filled", 1), (row["state"], row["filled_quantity"]))
+
+    def test_storage_failure_does_not_publish_oms_fill_or_double_credit_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state.STATE["new_entries_blocked"] = False
+            store = ProgramLedger(Path(tmp) / "local.sqlite")
+            self.enterContext(patch.object(state, "PROGRAM_LEDGER", store))
+            row = order()
+            intent = state.OrderIntent(strategy_id="fixture", symbol="BTCUSDT", asset="crypto",
+                                       side="BUY", quantity=2, reference_price=100, mode="LIVE", reason="fixture")
+            managed, _ = state.LIVE_OMS.create(intent, row["idempotency_key"])
+            for status in ("RISK_APPROVED", "SUBMITTING"):
+                state.LIVE_OMS.transition(managed.order_id, status, "fixture")
+            state.LIVE_OMS.acknowledge(managed.order_id, "44")
+            row["oms_order_id"] = managed.order_id
+            self.assertTrue(store.checkpoint_order_dispatch(row)["created"])
+            state.STATE["orders"] = [row]
+            fake = self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value
+            fake.poll_execution_events.return_value = {"broker_id": "binance", "accounts": [], "positions": [], "events": []}
+            traces = self.enterContext(patch.object(state, "record_new_execution_traces"))
+            self.enterContext(patch.object(state, "notify_new_live_fills", return_value=0))
+            self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
+            event = report("PARTIALLY_FILLED", units=1)
+            self.enterContext(patch.object(state.LIVE_EXECUTION_STREAMS, "drain", return_value=[event]))
+            with store.connection() as conn:
+                conn.execute("""CREATE TRIGGER fail_write BEFORE UPDATE ON order_dispatch_journal
+                                BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END""")
+            with self.assertRaises(sqlite3.Error):
+                state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+            self.assertEqual([], store.execution_event_rows())
+            self.assertTrue(state.STATE["new_entries_blocked"])
+            self.assertEqual("acknowledged", row["state"])
+            self.assertEqual(0, managed.filled_quantity)
+            self.assertEqual("acknowledged", store.order_dispatch_rows()[0]["state"])
+            traces.assert_not_called()
+            with store.connection() as conn:
+                conn.execute("DROP TRIGGER fail_write")
+            for _ in range(2):
+                state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+            self.assertEqual(1, len(store.execution_event_rows()))
+            self.assertEqual(1, managed.filled_quantity)
+            self.assertEqual(1, row["filled_quantity"])
+            self.assertAlmostEqual(0.01, managed.fee)
+            self.assertTrue(state.LIVE_OMS.verify_event_chain(managed.order_id))
+
+    def test_contradictory_fill_is_not_traced_as_ack_or_position_applied(self):
+        for prior in ("filled", "acknowledged"):
+            with self.subTest(prior=prior), patch.object(state, "DECISION_TRACE_STORE") as traces:
+                state.STATE["orders"] = [dict(order(), state=prior, filled_quantity=2 if prior == "filled" else 0)]
+                event = report(units=3)
+                state.apply_execution_events_to_local_orders([event])
+                state.record_new_execution_traces([event], set())
+                self.assertEqual(["BLOCKED"], [c.kwargs["stage"] for c in traces.append.call_args_list])
+
+    def test_completed_upbit_trade_followed_by_confirmation_has_no_second_delta(self):
+        row = order("KRW-BTC", "upbit")
+        state.STATE["orders"] = [row]
+        trade = dict(report(), broker_id="upbit", symbol="KRW-BTC", cumulative_quantity=2, cumulative_fee=0.01)
+        confirmation = dict(trade, event_id="upbit-confirmed", quantity_mode="cumulative", fee_mode="cumulative")
+        state.apply_execution_events_to_local_orders([trade, confirmation])
+        self.assertEqual("filled", row["state"])
+        self.assertEqual(2, row["filled_quantity"])
+        self.assertEqual(0, confirmation["quantity"])
+        self.assertEqual(0, confirmation["fee"])
+
+    def test_polled_partial_and_final_survive_reopening_the_dispatch_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "live.sqlite"
+            store = ProgramLedger(path)
+            row = order()
+            self.assertTrue(store.checkpoint_order_dispatch(row)["created"])
+            state.STATE["orders"] = [row]
+            fake = self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value
+            fake.poll_execution_events.return_value = {"broker_id": "binance", "accounts": [], "positions": [], "events": []}
+            self.enterContext(patch.object(state, "record_new_execution_traces"))
+            self.enterContext(patch.object(state, "notify_new_live_fills", return_value=0))
+            self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
+            first = report("PARTIALLY_FILLED", units=1)
+            final = report("FILLED", units=1, trade=4)
+            for batch, expected, filled in (
+                ([first, first], "partially_filled", 1),
+                ([first, final], "filled", 2),
+                ([final], "filled", 2),
+            ):
+                with patch.object(state, "PROGRAM_LEDGER", ProgramLedger(path)), patch.object(
+                    state.LIVE_EXECUTION_STREAMS, "drain", return_value=batch
+                ):
+                    result = state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+                    self.assertTrue(result["ok"], result.get("errors"))
+                    rows = state.merge_recovered_orders([], state.durable_dispatch_orders_for_restore())
+                self.assertEqual(expected, rows[0]["state"])
+                self.assertEqual(filled, rows[0]["filled_quantity"])
+                self.assertAlmostEqual(filled * 0.01, rows[0]["fee"])
+                state.STATE["orders"] = rows
+            self.assertEqual(2, len(store.execution_event_rows()))
+            self.assertFalse(store.checkpoint_order_dispatch(order())["created"])
