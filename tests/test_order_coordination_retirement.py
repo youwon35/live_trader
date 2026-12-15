@@ -102,6 +102,59 @@ class OrdinaryRetirementTests(unittest.TestCase):
         self.assertFalse(result["retained"])
         self.assertEqual(1, self.sender.call_count)
 
+    def test_restart_missing_executed_quantity_must_not_retire_canceled_order(self):
+        from live_trader.short_live_broker_readers import ProductionShortLiveReaders
+
+        intent = {"symbol": "BTCUSDT", "side": "BUY", "quantity": "1", "client_order_id": "recover"}
+        self.sender.return_value = {"orderId": 19, "status": "NEW"}
+        self.live.dispatch(owner_id=self.owner, route="binance", intent=intent, submit=self.sender,
+            budget_evidence={"currency": "USDT", "available": "1000", "required": "10",
+                             "observedAt": time.time(), "unitScale": 8,
+                             "capitalBinding": fixture_spot_capital_binding(key="synthetic")})
+        restored = LiveOrderCoordination(OrderCoordinator(self.path))
+        raw = {"symbol": "BTCUSDT", "side": "BUY", "orderId": 19, "clientOrderId": "recover",
+               "origQty": "1", "status": "CANCELED"}
+        broker = ProductionShortLiveReaders(settings={}, reader=Mock())
+        broker._binance = Mock(return_value=raw)
+        broker.snapshot = self.reader.snapshot
+        official = OrdinaryRetirementReader(readers=broker)
+        def retire():
+            return restored.reconcile_stopped(self.owner, worker_stopped=True, reader=official)
+        self.assertTrue(retire()["retained"])
+        with self.assertRaisesRegex(CoordinationError, "SCOPE_OWNED_BY_ANOTHER_RUN"):
+            restored.claim("gpt-next", "binance", ["BTCUSDT"])
+        raw["executedQty"] = "0"
+        self.assertFalse(retire()["retained"])
+        self.assertEqual(self.sender.call_count, 1)
+
+    def test_account_snapshot_must_cover_the_last_terminal_order_read(self):
+        self.order("buy", state="CANCELED")
+        now = time.time()
+        self.reader.orders["buy"]["observedAt"] = now + 0.5
+        self.reader.account["observedAt"] = now
+        with patch.object(self.core, "clock", return_value=now + 1):
+            self.assertTrue(self.retire()["retained"])
+            self.reader.account["observedAt"] = now + 1
+            self.assertFalse(self.retire()["retained"])
+
+    def test_lost_local_receipt_cannot_retire_against_another_broker_order(self):
+        with patch.object(self.live.retirement_journal, "response", side_effect=OSError("power loss")):
+            with self.assertRaises(OSError):
+                self.order("known", state="NEW")
+        self.live = LiveOrderCoordination(OrderCoordinator(self.path))
+        self.reader.orders["known"] = {"known": True, "symbol": "BTCUSDT", "clientOrderId": "known",
+            "brokerOrderId": "different", "side": "BUY", "status": "CANCELED", "filledQuantity": "0",
+            "baseCommissionKnown": True, "baseCommissionQuantity": "0"}
+        self.assertTrue(self.retire()["retained"])
+        self.reader.orders["known"]["brokerOrderId"] = "known-broker"
+        self.assertFalse(self.retire()["retained"])
+        self.assertEqual(1, self.sender.call_count)
+
+    def test_partial_execution_cannot_be_erased_by_zero_fill_cancellation(self):
+        self.order("partial", state="PARTIALLY_FILLED")
+        self.reader.orders["partial"].update(status="CANCELED", filledQuantity="0")
+        self.assertTrue(self.retire()["retained"])
+
     def test_different_client_or_scope_cannot_be_used(self):
         self.order("buy", state="CANCELED")
         self.reader.orders["buy"]["clientOrderId"] = "foreign"

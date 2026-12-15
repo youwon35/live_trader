@@ -497,19 +497,28 @@ class ProductionShortLiveReaders:
         return payload
 
     @staticmethod
-    def _order(row: Mapping[str, Any], *, provider: str) -> dict[str, Any]:
+    def _order(row: Mapping[str, Any], *, provider: str, exact: bool = False) -> dict[str, Any]:
         state = str(row.get("status") or row.get("state") or "UNKNOWN").upper()
         side = str(row.get("side") or "").upper()
         if side in {"BID", "ASK"}:
             side = "BUY" if side == "BID" else "SELL"
         quantity = row.get("origQty") if provider in {"binance", "binance-futures"} else row.get("volume")
-        filled = number(row.get("executedQty", row.get("executed_volume", "0")))
+        # An open-order list can identify a foreign order without fill details.
+        # Only the provider's own cumulative field can settle an exact lookup.
+        field = "executed_volume" if provider == "upbit" else "executedQty"
+        filled = number(row.get(field) if exact else row.get(field, "0"))
         remaining = row.get("remaining_volume")
         if quantity is not None:
             quantity = number(quantity, positive=True)
             if filled < 0 or filled > quantity:
                 raise ShortLiveBrokerBlocked("ORDER_TRUTH_QUANTITY_INVALID")
             remaining = quantity - filled if provider in {"binance", "binance-futures"} else remaining
+        if exact:
+            if (filled < 0 or (state == "REJECTED" and filled != 0)
+                    or (state in {"FILLED", "DONE"} and (filled == 0 or (quantity is not None and filled != quantity)))
+                    or (state in {"PARTIAL_FILLED", "PARTIALLY_FILLED"} and
+                        (filled == 0 or (quantity is not None and filled >= quantity)))):
+                raise ShortLiveBrokerBlocked("ORDER_TRUTH_QUANTITY_INVALID")
         return {"symbol": str(row.get("symbol") or row.get("market") or ""),
                 "brokerOrderId": str(row.get("orderId") or row.get("uuid") or ""),
                 "clientOrderId": str(row.get("clientOrderId") or row.get("identifier") or ""),
@@ -749,7 +758,7 @@ class ProductionShortLiveReaders:
                         or (order_id and str(raw.get("orderId")) != order_id)):
                     raise ShortLiveBrokerBlocked("ORDER_TRUTH_ID_MISMATCH")
                 order_id = self._positive_id(raw.get("orderId"), "ORDER_TRUTH_ID_MISMATCH")
-                result = self._order(raw, provider=provider)
+                result = self._order(raw, provider=provider, exact=True)
                 for field in ("side", "positionSide"):
                     if claim.get(field) is not None and claim[field] != result.get(field):
                         raise ShortLiveBrokerBlocked("ORDER_TRUTH_SIDE_MISMATCH")
@@ -808,12 +817,16 @@ class ProductionShortLiveReaders:
                 raw = self._upbit("/v1/order", {"uuid": order_id})
                 if not isinstance(raw, dict) or str(raw.get("uuid")) != order_id or raw.get("market") != symbol:
                     raise ShortLiveBrokerBlocked("ORDER_TRUTH_ID_MISMATCH")
-                result = self._order(raw, provider=provider)
+                result = self._order(raw, provider=provider, exact=True)
+                if claim.get("clientOrderId") and result["clientOrderId"] != claim["clientOrderId"]:
+                    raise ShortLiveBrokerBlocked("ORDER_TRUTH_CLIENT_ID_MISMATCH")
+                if claim.get("side") and result["side"] != claim["side"]:
+                    raise ShortLiveBrokerBlocked("ORDER_TRUTH_SIDE_MISMATCH")
                 result.update(baseCommissionQuantity="0", baseCommissionKnown=True)
                 trades = raw.get("trades")
                 filled = number(result["filledQuantity"])
-                if filled:
-                    if not isinstance(trades, list) or sum((number(r.get("volume")) for r in trades), Decimal(0)) != filled:
+                if filled or trades:
+                    if not isinstance(trades, list) or sum((number(r.get("volume"), positive=True) for r in trades), Decimal(0)) != filled:
                         raise ShortLiveBrokerBlocked("OWNED_TRADES_INCOMPLETE")
                     result["fillPrice"] = decimal_text(sum((number(r.get("funds")) for r in trades), Decimal(0)) / filled)
                 result["status"] = "FILLED" if result["status"] == "DONE" else "CANCELED" if result["status"] == "CANCEL" else result["status"]

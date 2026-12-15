@@ -330,6 +330,13 @@ def reconcile_stopped_owner(helper, owner_id, reader=None):
                     raise CoordinationError("COORDINATION_OWNED_ORDER_UNKNOWN")
                 if observation.get("side") != proof["side"]:
                     raise CoordinationError("COORDINATION_OWNED_ORDER_SIDE_MISMATCH")
+                if (not item["reconciled"] and not proof["response"].get("brokerOrderId")
+                        and item["state"] in {"ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED"}):
+                    # Power loss can split the shared receipt commit and local
+                    # proof write. Never match a reused client ID to a new order.
+                    recovered_id = observation.get("algoId" if proof["protection"] else "brokerOrderId")
+                    helper.coordinator.assert_recorded_broker_order(
+                        intent_id=item["intentId"], owner_id=owner_id, broker_order_id=str(recovered_id or ""))
                 status = str(observation.get("status") or "").upper().replace("CANCELLED", "CANCELED")
                 if status == "CANCELED_BEFORE_SUBMIT":
                     status = "CANCELLED_BEFORE_SUBMIT"
@@ -338,6 +345,8 @@ def reconcile_stopped_owner(helper, owner_id, reader=None):
                 if status == "CANCELLED_BEFORE_SUBMIT" and item["state"] != "RESERVED":
                     raise CoordinationError("COORDINATION_OWNED_ORDER_UNKNOWN")
                 filled = _decimal(observation.get("filledQuantity"))
+                if (item["state"] in {"PARTIALLY_FILLED", "FILLED"} or status == "FILLED") and filled <= 0:
+                    raise CoordinationError("COORDINATION_OWNED_FILL_UNKNOWN")
                 if filled < 0 or observation.get("baseCommissionKnown") is not True:
                     raise CoordinationError("COORDINATION_OWNED_FILL_UNKNOWN")
                 fee = _decimal(observation.get("baseCommissionQuantity"))
@@ -350,7 +359,11 @@ def reconcile_stopped_owner(helper, owner_id, reader=None):
                         raise CoordinationError("COORDINATION_OWNED_POSITION_SIDE_MISMATCH")
                     side_nets[position_side] = side_nets.get(position_side, Decimal(0)) + filled * (1 if observation["side"] == "BUY" else -1)
                 terminal[item["clientOrderId"]] = status
-                times.append(_timestamp(observation.get("observedAt")))
+                # A local rejection or unused reservation needs no broker lookup.
+                local_rejection = (status == item["state"] == proof["response"].get("status") == "REJECTED"
+                                   and not proof["response"].get("brokerOrderId"))
+                if status != "CANCELLED_BEFORE_SUBMIT" and not local_rejection:
+                    times.append(_timestamp(observation.get("observedAt")))
                 observations.append(observation)
             snapshot = reader.snapshot(route, [scope["symbol"]])
             if (snapshot.get("known") is not True or snapshot.get("ordersComplete") is not True
@@ -383,7 +396,11 @@ def reconcile_stopped_owner(helper, owner_id, reader=None):
                 raise CoordinationError("COORDINATION_OWNED_SPOT_QUANTITY_NOT_FLAT")
             if pending:
                 raise CoordinationError("COORDINATION_PENDING_ORDERS_REMAIN")
-            times.append(_timestamp(snapshot.get("observedAt")))
+            account_time = _timestamp(snapshot.get("observedAt"))
+            # A cached flat account cannot confirm a later order observation.
+            if times and account_time < max(times):
+                raise CoordinationError("COORDINATION_ACCOUNT_PREDATES_ORDER")
+            times.append(account_time)
             now = helper.coordinator.clock()
             if any(not -2 <= now - observed <= 30 for observed in times):
                 raise CoordinationError("COORDINATION_RECONCILIATION_STALE")

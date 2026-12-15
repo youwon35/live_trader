@@ -230,6 +230,48 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(mod.ShortLiveBrokerBlocked, "OBSERVATION_STALE"):
             adapter._market("KRW-BTC")
 
+    def test_recovery_requires_consistent_provider_execution_evidence(self):
+        r = self.build()
+        for route in ("BINANCE_SPOT", "BINANCE_USDM_FUTURES", "UPBIT_KRW_SPOT"):
+            is_upbit = route == "UPBIT_KRW_SPOT"
+            symbol = "KRW-BTC" if is_upbit else "BTCUSDT"
+            claim = {"brokerOrderId": "19", "symbol": symbol, "clientOrderId": "client-19", "side": "BUY"}
+            row = ({"uuid": "19", "market": symbol, "identifier": "client-19", "side": "bid", "volume": "1"}
+                   if is_upbit else {"orderId": 19, "symbol": symbol, "clientOrderId": "client-19",
+                                     "side": "BUY", "origQty": "1"})
+            amount = "executed_volume" if is_upbit else "executedQty"
+            state = "state" if is_upbit else "status"
+            cancelled = "cancel" if is_upbit else "CANCELED"
+            def read(*args, **kwargs):
+                return dict(row)
+            r._upbit = r._binance = read
+            for status in (cancelled, "done" if is_upbit else "FILLED", "PARTIALLY_FILLED"):
+                row[state] = status
+                row.pop(amount, None)
+                with self.subTest(route=route, status=status):
+                    self.assertFalse(r.get_order(route, claim)["known"])
+                    row[amount] = "0"
+                    self.assertEqual(status == cancelled, r.get_order(route, claim)["known"])
+            if is_upbit:
+                row.update(state="cancel", trades=[{"volume": ".25", "funds": "2500"}])
+                self.assertFalse(r.get_order(route, claim)["known"])
+                row.update(trades=[], identifier="different")
+                self.assertFalse(r.get_order(route, claim)["known"])
+
+    def test_inconsistent_completed_quantity_does_not_confirm_a_partial_fill(self):
+        r = self.build()
+        order = {"symbol": "BTCUSDT", "orderId": 1, "side": "BUY", "status": "FILLED",
+                 "origQty": "1", "executedQty": ".25"}
+        trade = {"id": 7, "orderId": 1, "symbol": "BTCUSDT", "qty": ".25", "price": "1000",
+                 "commission": ".05", "commissionAsset": "USDT"}
+        r._binance = lambda provider, path, params: order if path.endswith("/order") else [trade]
+        claim = {"brokerOrderId": "1", "symbol": "BTCUSDT"}
+        self.assertFalse(r.get_order("BINANCE_SPOT", claim)["known"])
+        order["status"] = "CANCELED"
+        result = r.get_order("BINANCE_SPOT", claim)
+        self.assertTrue(result["known"])
+        self.assertEqual(("0.25", "0.05"), (result["filledQuantity"], result["feeNative"]))
+
     def test_spot_actual_base_asset_fee_is_retained_from_exact_trades(self):
         r = self.build()
         def get(provider, path, params=None, signed=True):
