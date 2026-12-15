@@ -118,12 +118,18 @@ test('actual startup view keeps all rows, truthful progress and the execution bo
   assert.match(html, /0\/4 처리/);
   assert.match(html, /12초 경과/);
   assert.match(html, /주문을 시작하기 위한 확인은 ‘실거래 점검’에서 진행합니다/);
-  assert.equal((html.match(/data-state="pending"/g) ?? []).length, 4);
+  assert.equal((html.match(/data-state="pending"/g) ?? []).length, 1);
   const ready = render(finishOtherSteps(['accounts', 'connection', 'preferences', 'strategies']), { onRecheck() {} });
   assert.match(ready, /점검 종료 · 4\/4 처리 · 정상 4개/);
   assert.match(ready, /value="4"/);
   assert.match(ready, /다시 점검/);
   assert.equal((ready.match(/data-state="ok"/g) ?? []).length, 4);
+  for (const rendered of [html, ready]) {
+    assert.equal((rendered.match(/class="ts-diagnostics__line"/g) ?? []).length, 4);
+    for (const { label } of startupView(startupInitial()).rows) {
+      assert.equal(rendered.split(label).length - 1, 1, label);
+    }
+  }
 });
 
 test('empty saved strategies and incomplete credentials preserve their actual remedy', () => {

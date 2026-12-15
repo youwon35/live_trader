@@ -2,6 +2,7 @@ import { markTaskNotificationEventsRead, readTaskNotificationEvents } from "../.
 import { createNotificationCenter } from "../../../packages/design/notification-center.js";
 import { loadNotificationState, markNotificationEventsRead, notificationView, saveNotificationState } from "../../../packages/design/notification-state.js";
 import "../../../packages/design/notification-center.css";
+import "./AuditPanel.css";
 import { applyLiveNotificationSnapshot, recordLiveSettingResult, recordLiveStartResult } from "./liveNotificationState.js";
 import { settingActionResult } from "./settingActionResult.js";
 import appIcon from "../assets/app-icon.svg";
@@ -2613,7 +2614,7 @@ function App() {
           ))}
         </nav>
         <div className="sidebar-footer">
-          <span>전체 긴급 정지</span>
+          <span>긴급 정지 상태</span>
           <StatusPill tone={snapshot.kill_switch === true ? "danger" : snapshot.api_connected === true && snapshot.kill_switch === false ? "success" : "warning"}>
             {snapshot.kill_switch === true ? "KILLED" : snapshot.api_connected === true ? snapshot.kill_switch === false ? "NORMAL" : "미확인" : snapshot.emergency_stop?.available ? "긴급 정지 가능" : "API 끊김"}
           </StatusPill>
@@ -7190,16 +7191,15 @@ function AuditPanel({
 
   return (
     <section className="panel audit-panel">
-      <PanelHeader title={title} />
+      <h2 className="ts-sr-only">{title}</h2>
       <MasterDetailLog
-        className="logs-workbench audit-log-workspace"
+        className={`logs-workbench audit-log-workspace${visibleRows.length ? "" : " is-empty"}`}
         classes={{
           detailPane: "log-detail-panel audit-log-detail",
           list: "table-scroll compact-table logs-table",
         }}
         detailAriaLabel={`선택한 ${detailLabel}`}
         detailHeader={<h3>{detailLabel}</h3>}
-        emptyDetail={<EmptyRow text="상세를 볼 로그가 없습니다." />}
         emptyList={(
           <table aria-label={`${title} 목록`} role="grid">
             <thead>
@@ -7297,12 +7297,12 @@ function AuditPanel({
             <select aria-label={`${title} 채널 필터`} value={visibleChannel} onChange={(event) => setChannel(event.currentTarget.value)}>
               {channels.map((item) => (
                 <option value={item} key={item}>
-                  {item === "all" ? "전체" : AUDIT_SCOPE_LABELS[item]}
+                  {item === "all" ? "전체 범위" : AUDIT_SCOPE_LABELS[item]}
                 </option>
               ))}
             </select>
             <select aria-label={`${title} 레벨 필터`} value={level} onChange={(event) => setLevel(event.currentTarget.value)}>
-              <option value="all">전체</option>
+              <option value="all">전체 중요도</option>
               {Object.entries(AUDIT_LEVEL_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
             <select aria-label={`${title} 정렬`} value={sort} onChange={(event) => setSort(event.currentTarget.value)}>

@@ -34,17 +34,21 @@
   border: 1px solid var(--border);
   border-radius: 12px;
 }
-.tower-state {
+.tower-state, .tower-state > [role="status"] {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 12px;
-  padding: 14px 16px;
+}
+.tower-state {
+  justify-content: space-between;
+  padding: 10px 16px;
   border-inline-start: 4px solid currentColor;
   background: var(--moa-accent-soft);
 }
-.tower-state strong { color: inherit; font-size: 17px; }
-.tower-state > span { color: var(--muted); font-size: 13px; }
+.tower-state h2 { margin: 0; color: inherit; font-size: 17px; }
+.tower-state [role="status"] > span { color: var(--muted); font-size: 13px; }
+.tower-state button { display: inline-flex; align-items: center; gap: 8px; }
 .tower-metrics, .tower-grid { display: grid; gap: 12px; }
 .tower-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .tower-grid { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; }

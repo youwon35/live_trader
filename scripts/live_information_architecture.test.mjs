@@ -16,6 +16,26 @@ function between(source, start, end) {
   return source.slice(startIndex, endIndex);
 }
 
+test("the status and emergency action remain distinct, and empty logs have one message", async () => {
+  const sidebar = between(appSource, '<div className="sidebar-footer">', "</aside>");
+  const topbar = between(appSource, '<header className="topbar">', "</header>");
+  assert.match(sidebar, /긴급 정지 상태/);
+  assert.match(sidebar, /snapshot\.kill_switch === true/);
+  assert.match(topbar, /전체 긴급 정지/);
+  assert.match(topbar, /emergencyStopButtonRef/);
+  const monitor = await readFile(new URL("../src/ContinuousMonitor.jsx", import.meta.url), "utf8");
+  assert.match(monitor, /<div role="status">[\s\S]*?<h2>\{title\}<\/h2>/);
+  assert.match(monitor, /onClick=\{onOpenExecution\}>운용 설정/);
+  assert.doesNotMatch(monitor, /실행 중인 전략과 거래소/);
+  const log = between(appSource, "function AuditPanel(", "const AUDIT_PAYLOAD_SECRET_KEY");
+  assert.match(log, /audit-log-workspace\$\{visibleRows\.length \? "" : " is-empty"\}/);
+  assert.match(log, /전체 범위/);
+  assert.match(log, /전체 중요도/);
+  assert.doesNotMatch(log, /상세를 볼 로그가 없습니다/);
+  const styles = await readFile(new URL("../src/AuditPanel.css", import.meta.url), "utf8");
+  assert.match(styles, /\.audit-log-workspace\.is-empty \.audit-log-detail\s*\{\s*display: none/);
+});
+
 test("operator navigation follows the live decision sequence", () => {
   const navigation = between(appSource, "const navItems = [", "const pageProfiles =");
   const labels = [...navigation.matchAll(/\{ id: "[^"]+", label: "([^"]+)"/g)].map((match) => match[1]);

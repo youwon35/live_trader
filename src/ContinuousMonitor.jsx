@@ -1,5 +1,5 @@
 import React, {useEffect,useMemo,useState} from 'react';
-import {Activity, ArrowUpRight, ClipboardList, Radio, Signal, Wallet} from 'lucide-react';
+import {ArrowUpRight, ClipboardList, Radio, Signal, Wallet} from 'lucide-react';
 import {appendAccountObservations, projectContinuousDashboard, routeName, watchSignal} from './liveDashboardModel.js';
 
 const numeric = new Intl.NumberFormat('ko-KR',{maximumFractionDigits:8});
@@ -76,20 +76,22 @@ export default function ContinuousMonitor({snapshot={}, onOpenExecution, visible
     : !view.active ? '실행 중인 일반 운용이 없습니다'
     : view.issueCount ? '확인이 필요한 운용이 있습니다' : '전략 감시 중';
   const statusTone = !view.connected || view.issueCount ? 'warning' : view.active ? 'success' : 'neutral';
+  const statusDetail = [
+    !view.connected ? '마지막 수신 자료' : view.active ? view.active+'개 경로 실행 중' : view.watch.length ? '최근 종료 기록' : '',
+    view.issueCount ? view.issueCount+'개 경로 확인 필요' : '',
+  ].filter(Boolean).join(' · ');
   const liveAccounts = view.accounts.filter(row=>row.current && row.percent!==null);
   const accountValue = liveAccounts.length===1 ? percent.format(liveAccounts[0].percent)+'%'
     : liveAccounts.length>1 ? '경로별 보기' : '—';
   return <section className="panel continuous-monitor control-tower" aria-label="일반 운용 실시간 감시">
-    <header className="monitor-workspace-header">
-      <h2><Activity size={22} aria-hidden="true"/>실행 중인 전략과 거래소</h2>
+    <header className={'tower-state monitor-tone-'+statusTone}>
+      <div role="status">
+        <Radio size={21} aria-hidden="true"/>
+        <h2>{title}</h2>
+        {statusDetail && <span>{statusDetail}</span>}
+      </div>
       <button className="secondary-button" type="button" onClick={onOpenExecution}>운용 설정 <ArrowUpRight size={15} aria-hidden="true"/></button>
     </header>
-    <div className={'tower-state monitor-tone-'+statusTone} role="status">
-      <Radio size={21} aria-hidden="true"/>
-      <strong>{title}</strong>
-      <span>{view.connected ? (view.active ? view.active+'개 경로 실행 중' : view.watch.length ? '최근 종료 기록' : '실행 대기') : '마지막 수신 자료'}
-        {view.issueCount ? ' · '+view.issueCount+'개 경로 확인 필요' : ''}</span>
-    </div>
     <div className="tower-metrics">
       <MonitorMetric icon={Radio} label="감시 종목" value={view.connected && view.active ? fmt(view.symbols) : view.connected ? '0' : '—'} note="종목·거래 경로 기준"/>
       <MonitorMetric icon={Wallet} label="계좌 평가 변동률" value={accountValue} note={liveAccounts.length===1?routeName(liveAccounts[0].broker)+' · 일일 기준 대비':'경로·통화별 관측'}/>

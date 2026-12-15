@@ -1,0 +1,15 @@
+.audit-log-workspace.is-empty {
+  height: auto;
+}
+
+.audit-log-workspace.is-empty .ts-master-detail-log__body {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.audit-log-workspace.is-empty .ts-master-detail-log__pane--list {
+  border: 0;
+}
+
+.audit-log-workspace.is-empty .audit-log-detail {
+  display: none;
+}
