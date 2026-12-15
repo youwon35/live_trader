@@ -216,6 +216,40 @@ class DispatchRecoveryFaultTests(unittest.TestCase):
             self.assertEqual([(r["order_id"], r["state"]) for r in active], [("lost-submit", "unknown")])
             self.assertLessEqual(len(restored), 51)
 
+    def test_local_queue_completion_cannot_settle_a_broker_order_on_restart(self):
+        pending = [
+            pending_order(order_id="lost", idempotency_key="k1", queue_state="completed"),
+            pending_order(order_id="partial", idempotency_key="k2",
+                          state="partially_filled", queue_state="failed", broker_order_id="44"),
+        ]
+        for row in pending:
+            self.ledger.checkpoint_order_dispatch(row)
+        with patch.object(state, "RECOVERY_JOURNAL") as journal:
+            journal.load_latest.return_value = {}
+            with patch.dict(state.STATE):
+                state.restore_runtime_from_checkpoint()
+                self.assertEqual(state.order_queue_summary()["active"], 2)
+                self.assertTrue(state.STATE["new_entries_blocked"])
+                for order in pending:
+                    self.assertTrue(state.cancel_order(order["order_id"])["reconciliation_required"])
+                self.router.assert_not_called()
+                for i in range(60):
+                    self.ledger.checkpoint_order_dispatch(pending_order(
+                        order_id=f"filled-{i}", idempotency_key=f"filled-key-{i}",
+                        state="filled", queue_state="completed", updated_at="2026-02-01",
+                    ))
+                for _ in range(2):
+                    state.restore_runtime_from_checkpoint()
+                    self.assertEqual(state.order_queue_summary()["active"], 2)
+                    self.assertCountEqual(
+                        [row["order_id"] for row in state.STATE["orders"]
+                         if state._restore_order_is_pending_or_unknown(row)], ["lost", "partial"],
+                    )
+        self.assertFalse(state._restore_order_is_pending_or_unknown(
+            pending_order(dry_run=True, queue_state="completed")))
+        self.assertFalse(state._restore_order_is_pending_or_unknown(
+            pending_order(state="canceled", queue_state="submitted")))
+
     def test_unresolved_partial_fills_and_cancels_are_not_truncated_on_recovery(self):
         pending = [
             pending_order(order_id=f"order-{i}", idempotency_key=f"idem-{i}",

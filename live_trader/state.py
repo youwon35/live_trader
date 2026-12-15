@@ -8240,6 +8240,12 @@ _TERMINAL_ORDER_STATES = (
 
 def _restore_order_is_pending_or_unknown(order: dict[str, Any]) -> bool:
     state_name = str(order.get("state") or "").strip().lower()
+    if state_name in _TERMINAL_ORDER_STATES:
+        return False
+    # A local worker can finish or fail before receiving the broker outcome.
+    # Only simulated work can be closed by the local queue alone.
+    if order.get("dry_run") is not True:
+        return True
     queue_state = str(order.get("queue_state") or "").strip().lower()
     terminal_queues = {
         "filled",
@@ -8251,7 +8257,7 @@ def _restore_order_is_pending_or_unknown(order: dict[str, Any]) -> bool:
         "blocked",
         "risk_blocked",
     }
-    return state_name not in _TERMINAL_ORDER_STATES and queue_state not in terminal_queues
+    return queue_state not in terminal_queues
 
 
 def _recent_and_unresolved_orders(orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
