@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from trading_runtime.artifact_governance import stable_sha256
 from trading_runtime.execution_quantity import seal_quantity_contract, validate_quantity_contract
 from .native_spot_quantity import decimal_value, RULE_FIELDS
-from .read_only_account import ReadFailure
+from .read_only_account import ReadFailure, upbit_chance_balances
 from .live_adapters import sign_binance_query
 
 SCHEMA = "live-native-spot-observation-v1"
@@ -110,7 +110,8 @@ def observe_native_spot(reader, source, *, side, now=None):
     settings_hash = stable_sha256(reader.settings)
     provider, symbol = source["provider"], source["symbol"]
     observation = reader.observe_preparation(provider, symbol, side=side)
-    if observation.get("account") != "AVAILABLE":
+    if (observation.get("account") != "AVAILABLE" or observation.get("status") != "OBSERVED"
+            or observation.get("currency") != source["quoteCurrency"]):
         raise ValueError("CURRENT_NATIVE_ACCOUNT_UNAVAILABLE")
     reference = None
     if provider == "binance":
@@ -159,7 +160,14 @@ def observe_native_spot(reader, source, *, side, now=None):
         from .live_adapters import build_upbit_authorization
         query={"market":symbol}
         chance,_=reader._get("upbit","/v1/orders/chance",query=query,headers={"Authorization":build_upbit_authorization(reader.settings["UPBIT_ACCESS_KEY"],reader.settings["UPBIT_SECRET_KEY"],query)})
-        market=chance.get("market",{})
+        try:
+            cash, asset = upbit_chance_balances(chance, symbol)
+        except ReadFailure:
+            raise ValueError("CURRENT_UPBIT_ACCOUNT_SCOPE_INVALID") from None
+        if (cash != decimal_value(observation.get("availableCash"), "observed cash")
+                or asset != decimal_value(observation.get("availableAssetQuantity"), "observed asset")):
+            raise ValueError("CURRENT_UPBIT_BALANCES_CHANGED")
+        market=chance["market"]
         if market.get("id") != symbol or market.get("state")!="active" or source["quoteCurrency"]!="KRW":
             raise ValueError("CURRENT_UPBIT_MARKET_MISMATCH")
         supported=market.get("bid_types" if side=="BUY" else "ask_types",[])
@@ -168,7 +176,11 @@ def observe_native_spot(reader, source, *, side, now=None):
         # The official 8-place BUY-formed quantity precision applies only to owned positions.
         if source["stepSize"]!="0.00000001" or source["minQuantity"]!="0.00000001" or source["notionalReferenceMinutes"]!=0 or UPBIT_PRECISION_REFERENCE not in source["provenance"]["references"]:
             raise ValueError("CURRENT_UPBIT_PRECISION_SCOPE_UNPROVEN")
-        current=seal_quantity_contract({**{k:v for k,v in source.items() if k!="contractHash"},"minNotional":str(decimal_value((market.get("bid") or {})["min_total"],"minimum")),"capabilityStatus":"VERIFIED","provenance":{"references":[UPBIT_PRECISION_REFERENCE],"chanceHash":stable_sha256(chance),"scope":"OWNED_BUY_FORMED_QUANTITY_ONLY"}})
+        side_rules = market.get("bid" if side == "BUY" else "ask")
+        if not isinstance(side_rules, Mapping):
+            raise ValueError("CURRENT_UPBIT_SIDE_RULES_MISSING")
+        minimum = decimal_value(side_rules.get("min_total"), "side minimum", positive=True)
+        current=seal_quantity_contract({**{k:v for k,v in source.items() if k!="contractHash"},"minNotional":str(minimum),"capabilityStatus":"VERIFIED","provenance":{"references":[UPBIT_PRECISION_REFERENCE],"chanceHash":stable_sha256(chance),"scope":"OWNED_BUY_FORMED_QUANTITY_ONLY"}})
         # Current max_total is also enforced even though the Source sentinel is only local.
         observation["currentMaximumQuoteAmount"]=str(decimal_value(market["max_total"],"maximum",positive=True))
         fee=decimal_value(chance["bid_fee" if side=="BUY" else "ask_fee"],"side fee")

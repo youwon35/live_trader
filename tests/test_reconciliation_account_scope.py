@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,11 +15,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_function(name, namespace):
+    namespace["math"] = math
     path = ROOT / 'live_trader/state.py'
     tree = ast.parse(path.read_text(encoding='utf-8'))
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
     node.decorator_list = []
-    module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), node], type_ignores=[])
+    amount = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_observed_amount")
+    module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), amount, node], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(path), 'exec'), namespace)
     return namespace[name]
 

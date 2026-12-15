@@ -2,6 +2,9 @@ import ast
 import copy
 import importlib.util
 import math
+import re
+from decimal import Decimal
+from typing import Any
 from pathlib import Path
 import sys
 import types
@@ -101,12 +104,12 @@ class RouterDisplayIntegrationTests(unittest.TestCase):
     """
     def setUp(self):
         tree=ast.parse((ROOT/'live_trader/brokers.py').read_text(encoding='utf-8'))
-        functions={'numeric_value','first_numeric','parse_binance_accounts','parse_binance_positions','parse_upbit_accounts','parse_upbit_positions'}
+        functions={'numeric_value','first_numeric','_spot_cash_observation','parse_binance_accounts','parse_binance_positions','parse_upbit_accounts','parse_upbit_positions'}
         selected=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in functions]
         router=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='LiveBrokerRouter')
         router.body=[n for n in router.body if isinstance(n,ast.FunctionDef) and n.name in {'poll_execution_events','list_positions'}]
         selected.append(router)
-        self.ns={'math':math,'now_datetime_text':lambda:'fixture',
+        self.ns={'math':math,'re':re,'Decimal':Decimal,'now_datetime_text':lambda:'fixture',
                  'ensure_response_ok':lambda broker,response:response['json'],
                  'broker_snapshot_events':lambda accounts,positions:[],
                  'build_binance_account_request':lambda:'signed-account',
@@ -121,12 +124,41 @@ class RouterDisplayIntegrationTests(unittest.TestCase):
         payload={'balances':[{'asset':'USDT','free':'10','locked':'2'},{'asset':'SOL','free':'1','locked':'1'},{'asset':'USDC','free':'4','locked':'0'}]}
         send=Mock(return_value={'json':payload}); self.ns['send_binance_signed_request']=send
         result=self.router.poll_execution_events('binance')
-        self.assertEqual(12,result['accounts'][0]['broker_cash']); self.assertEqual(12,result['accounts'][0]['broker_equity'])
+        self.assertEqual(12,result['accounts'][0]['broker_cash'])
+        self.assertEqual(10,result['accounts'][0]['available_cash'])
+        self.assertIsNone(result['accounts'][0]['broker_equity'])
+        self.assertFalse(result['accounts'][0]['valuation_complete'])
         self.assertEqual('cash_only',result['accounts'][0]['valuation_basis'])
         self.assertEqual(['SOL','USDC'],[r['symbol'] for r in result['positions']])
         self.assertEqual([240,3.96],[r['display_valuation']['value'] for r in result['positions']])
         self.assertEqual(['SOL'],[r['symbol'] for r in self.ns['parse_binance_positions'](payload)])
         send.assert_called_once()
+
+    def test_spot_missing_duplicate_invalid_and_zero_cash_are_distinct(self):
+        for broker, key, currency, free in (('binance','asset','USDT','free'), ('upbit','currency','KRW','balance')):
+            def observed(rows):
+                payload = {'balances': rows} if broker == 'binance' else rows
+                return self.ns[f'parse_{broker}_accounts'](payload)[0]
+            valid = {key: currency, free: '0', 'locked': '0'}
+            zero = observed([valid])
+            self.assertEqual(0, zero['broker_cash'])
+            self.assertEqual(0, zero['available_cash'])
+            self.assertIsNone(zero['broker_equity'])
+            split = observed([{key: currency, free: '0.10', 'locked': '0.20'}])
+            self.assertEqual(0.3, split['broker_cash'])
+            self.assertEqual(0.1, split['available_cash'])
+            cases = [[], [valid, {**valid, key:currency.lower()}], [{key:currency, free:'10'}], [{key:currency, 'locked':'1'}]]
+            for field in (free, 'locked'):
+                for invalid in (None, True, '', '-1', 'NaN', 'inf', '1e400', '1e-500', '1,2', '1_2'):
+                    cases.append([{**valid, field:invalid}])
+            for rows in cases:
+                with self.subTest(broker=broker, rows=rows):
+                    snapshot = observed(rows)
+                    self.assertIsNone(snapshot['broker_cash'])
+                    self.assertIsNone(snapshot['available_cash'])
+                    self.assertIsNone(snapshot['broker_equity'])
+                    self.assertFalse(snapshot['valuation_complete'])
+                    self.assertEqual('unavailable', snapshot['valuation_basis'])
 
     def test_binance_position_read_paths_keep_the_same_non_usdt_holdings(self):
         payload = {'balances': [
@@ -183,6 +215,9 @@ class RouterDisplayIntegrationTests(unittest.TestCase):
         send=Mock(return_value={'json':payload}); self.ns['send_prepared_request']=send
         result=self.router.poll_execution_events('upbit'); row=result['positions'][0]
         self.assertEqual(120,result['accounts'][0]['broker_cash']); self.assertEqual(200000,row['broker_value'])
+        self.assertEqual(100,result['accounts'][0]['available_cash'])
+        self.assertIsNone(result['accounts'][0]['broker_equity'])
+        self.assertFalse(result['accounts'][0]['valuation_complete'])
         self.assertEqual(0,row['current_price']); self.assertEqual('cost_basis',row['valuation_basis'])
         self.assertEqual(340000,row['display_valuation']['value']); send.assert_called_once()
 
@@ -213,17 +248,18 @@ class DisplayProjectionBoundaryTests(unittest.TestCase):
     def test_actual_state_projection_keeps_quote_on_matched_and_external_positions(self):
         tree=ast.parse((ROOT/'live_trader/state.py').read_text(encoding='utf-8'))
         function=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='positions')
+        observed=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='_observed_amount')
         quote=enrich([position()],[{'symbol':'SOLUSDT','price':120}])[0][0]
         key=('binance','SOL','')
         for has_ledger in (False,True):
             with self.subTest(has_ledger=has_ledger):
-                ns={'live_position_rows':lambda:{key:copy.deepcopy(quote)},
+                ns={'math':math,'Any':Any,'live_position_rows':lambda:{key:copy.deepcopy(quote)},
                     'program_position_rows':lambda:{key:dict(symbol='SOL',broker_id='binance',currency='SOL',quantity=2)} if has_ledger else {},
                     'broker_reconciliation_errors':lambda:{},'successful_position_brokers':lambda:{'binance'},
                     'normalized_reconciliation_position_side':lambda *args,**kwargs:'',
                     'format_quantity':str,'format_money':lambda amount,currency:str(amount),
                     'safe_float':lambda value,default=0:float(value) if value is not None else default}
-                exec(compile(ast.Module(body=[function],type_ignores=[]),'<production position projection>','exec'),ns)
+                exec(compile(ast.Module(body=[observed,function],type_ignores=[]),'<production position projection>','exec'),ns)
                 result=ns['positions']()[0]
                 self.assertEqual(240,result['display_valuation']['value'])
                 self.assertEqual(12,result['broker_value']); self.assertEqual(0,result['current_price'])

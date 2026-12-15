@@ -143,29 +143,41 @@ def account_choices(api=None, settings=None):
             "detail": "공식 API 계좌 목록입니다. 사용할 계좌를 직접 선택해 저장하세요. 일반 계좌번호를 입력하지 않습니다."}
 
 
+def _observed_amount(value):
+    amount = float(number(value))
+    if not isfinite(amount):
+        raise TossAdapterError("TOSS_INVALID_AMOUNT")
+    return amount
+
+
 def positions(payload):
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         raise TossAdapterError("TOSS_HOLDINGS_RESPONSE_INVALID")
     result = []
     for row in payload["items"]:
+        if not isinstance(row, dict):
+            raise TossAdapterError("TOSS_HOLDINGS_RESPONSE_INVALID")
         market, currency = market_identity(row)
         symbol = str(row.get("symbol") or "").strip().upper()
         if not symbol:
             raise TossAdapterError("TOSS_HOLDING_SYMBOL_REQUIRED")
-        quantity = number(row.get("quantity"))
-        market_value = row.get("marketValue") or {}
+        market_value = row.get("marketValue")
+        if not isinstance(market_value, dict):
+            raise TossAdapterError("TOSS_HOLDINGS_RESPONSE_INVALID")
+        if market_value.get("currency", currency) != currency:
+            raise TossAdapterError("TOSS_HOLDING_VALUE_CURRENCY_MISMATCH")
         result.append({"broker_id": "toss", "broker_name": "토스증권", "symbol": symbol,
                        "name": str(row.get("name") or symbol), "asset": "한국주식" if market == "KR" else "미국주식",
-                       "currency": currency, "market_country": market, "broker_qty": float(quantity),
-                       "broker_value": float(number(market_value.get("amount"))),
-                       "average_price": float(number(row.get("averagePurchasePrice"))),
-                       "current_price": float(number(row.get("lastPrice"))), "position_side": "LONG",
+                       "currency": currency, "market_country": market, "broker_qty": _observed_amount(row.get("quantity")),
+                       "broker_value": _observed_amount(market_value.get("amount")),
+                       "average_price": _observed_amount(row.get("averagePurchasePrice")),
+                       "current_price": _observed_amount(row.get("lastPrice")), "position_side": "LONG",
                        "valuation_basis": "market_value", "detail": "토스증권 보유 주식 조회 시점 평가입니다."})
     return result
 
 
 def account_snapshot(api=None, settings=None, *, allow_partial_buying_power=False):
-    from trading_runtime.toss_securities import TossError
+    from trading_runtime.toss_securities import TossConfigurationError, TossError
 
     settings = dict(os.environ if settings is None else settings)
     api = api or client(read_only=True, settings=settings)
@@ -181,9 +193,10 @@ def account_snapshot(api=None, settings=None, *, allow_partial_buying_power=Fals
             power = api.buying_power(currency=currency)
             if not isinstance(power, dict) or power.get("currency") != currency:
                 raise TossAdapterError("TOSS_BUYING_POWER_CURRENCY_MISMATCH")
-            available = float(number(power.get("cashBuyingPower")))
-            if not isfinite(available):
-                raise TossAdapterError("TOSS_INVALID_AMOUNT")
+            available = _observed_amount(power.get("cashBuyingPower"))
+        except TossConfigurationError:
+            # Token or account configuration failures affect both currencies.
+            raise
         except (TossError, TossAdapterError) as error:
             if not allow_partial_buying_power or (
                 isinstance(error, TossError) and (error.status in {401, 403} or error.code in {

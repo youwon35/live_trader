@@ -103,6 +103,15 @@ class ReadinessViewTests(unittest.TestCase):
         self.cache["errors"].append(dict(broker_id="kis", scope="position"))
         self.assertEqual("verified", self.view()["balance"]["status"])
 
+    def test_cash_only_feed_is_not_verified_equity_even_if_the_numbers_match(self):
+        for broker in ("kis", "upbit", "binance"):
+            self.observe(broker, valuation_basis="cash_only", broker_cash=100, broker_equity=100)
+            row = self.view(broker)
+            self.assertEqual("verified", row["api"]["status"])
+            self.assertEqual("현금만 확인", row["balance"]["label"])
+            self.assertEqual("attention", row["balance"]["status"])
+            self.assertNotEqual("verified", row["orders"]["status"])
+
     def test_toss_partial_buying_power_is_never_cash(self):
         power = dict(valuation_basis="buying_power_only", valuation_complete=False, broker_cash=None, broker_equity=None)
         self.observe("toss", buying_power=0, **power)

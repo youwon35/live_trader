@@ -181,7 +181,7 @@ class ReconciliationReviewTests(unittest.TestCase):
         fn=state_fn('refresh_broker_reconciliation',{'STATE':state,'os':SimpleNamespace(environ=env,getenv=env.get),
             'ACCOUNT_OBSERVATION_LOCK':RLock(),
             'datetime':datetime,'LiveBrokerRouter':lambda:object(),'fetch_broker_snapshots':synthetic_read,
-            'refresh_account_risk_budget':lambda rows:None})
+            'refresh_account_risk_budget':lambda rows, *, unavailable_brokers=None:None})
         result=fn();self.assertEqual(result['account_review_scopes'],expected)
         self.assertNotEqual(result['account_review_scopes'],configured_review_scopes(env));self.assertEqual(len(calls),1)
 

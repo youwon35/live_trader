@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from pathlib import Path
 import json, sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from trading_runtime.artifact_governance import stable_sha256
 from trading_runtime.order_coordination import currency_units
 from .native_spot_quantity import decimal_value
@@ -107,15 +107,11 @@ class OwnedCapitalStore:
                 return self.project(scope,{})
             # Existing allocations reserve principal until an explicit audited release
             # exists. Never silently reuse all cash for another deployment.
-            reserved=Decimal(0)
-            for existing_json,existing_principal in db.execute("SELECT scope_json,principal FROM principals WHERE account_key=?",(scope["accountFingerprint"],)):
-                existing_scope=json.loads(existing_json)
-                if not existing_scope.get("quoteCurrency"):
-                    raise ValueError("OWNED_CAPITAL_RESERVATION_CURRENCY_UNKNOWN")
-                if existing_scope["quoteCurrency"]==scope["quoteCurrency"]:
-                    reserved+=decimal_value(existing_principal,"reserved principal")
-            if reserved+principal>available:
-                raise ValueError("OWNED_CAPITAL_ALREADY_RESERVED_FOR_ANOTHER_DEPLOYMENT")
+            with localcontext() as precision:
+                precision.prec=2048
+                reserved,_=self._account_totals(db,scope,reserving=True)
+                if reserved+principal>available:
+                    raise ValueError("OWNED_CAPITAL_ALREADY_RESERVED_FOR_ANOTHER_DEPLOYMENT")
             body={"scope":scope,"principal":str(principal),"occurredAt":now.isoformat()}
             db.execute("INSERT INTO principals VALUES (?,?,?,?,?,?)",(scope["deploymentId"],scope["accountFingerprint"],json.dumps(scope,sort_keys=True),str(principal),now.isoformat(),stable_sha256(body)))
         return self.project(scope,{})
@@ -146,18 +142,65 @@ class OwnedCapitalStore:
             db.execute("INSERT INTO fills VALUES (?,?,?,?)",(fill["eventId"],scope["deploymentId"],json.dumps(fill,sort_keys=True),content))
         return True
 
+    def account_owned_totals(self, scope, expected):
+        """Compare broker availability with all owned cash, never inflate a member's budget."""
+        db=self._read()
+        if db is None:raise ValueError("OWNED_DEPLOYMENT_PRINCIPAL_NOT_INITIALIZED")
+        with closing(db), localcontext() as precision:
+            precision.prec=2048
+            db.execute("BEGIN")
+            return self._account_totals(db,scope,expected=expected)
+
+    def _account_totals(self, db, scope, *, reserving=False, expected=None):
+        cash=Decimal(0)
+        positions={}
+        found=False
+        for deployment_id,raw,principal,at,digest in db.execute(
+                "SELECT deployment_id,scope_json,principal,occurred_at,content_hash FROM principals WHERE account_key=?",
+                (scope["accountFingerprint"],)):
+            current=json.loads(raw)
+            if stable_sha256({"scope":current,"principal":principal,"occurredAt":at})!=digest:
+                raise ValueError("OWNED_CAPITAL_PRINCIPAL_SEAL_INVALID")
+            if not current.get("quoteCurrency"):
+                raise ValueError("OWNED_CAPITAL_RESERVATION_CURRENCY_UNKNOWN")
+            if current.get("accountFingerprint")!=scope["accountFingerprint"] or current.get("deploymentId")!=deployment_id:
+                raise ValueError("OWNED_CAPITAL_CURRENT_BINDING_CHANGED")
+            if current["quoteCurrency"]!=scope["quoteCurrency"]:
+                continue
+            projection=self._project_fills(db,current,principal,{})
+            if deployment_id==scope["deploymentId"] and expected is not None:
+                if current!=scope or any(projection[key]!=expected[key] for key in ("ownedCash","ownedPositions","fillCount")):
+                    raise ValueError("OWNED_CAPITAL_CURRENT_BINDING_CHANGED")
+                found=True
+            owned=decimal_value(projection["ownedCash"],"owned cash")
+            # Keep the unreleased principal floor and any realized surplus exactly once.
+            cash+=max(owned,decimal_value(principal,"reserved principal",positive=True)) if reserving else owned
+            for member in current["members"]:
+                symbol=member["symbol"]
+                quantity=projection["ownedPositions"][member["strategyInstanceId"]]
+                positions[symbol]=positions.get(symbol,Decimal(0))+decimal_value(quantity,"owned position")
+        if expected is not None and not found:
+            raise ValueError("OWNED_CAPITAL_CURRENT_BINDING_CHANGED")
+        return cash,positions
+
     def project(self,scope,marks):
         db=self._read()
         if db is None:raise ValueError("OWNED_DEPLOYMENT_PRINCIPAL_NOT_INITIALIZED")
-        try:
-            row=db.execute("SELECT scope_json,principal,occurred_at,content_hash FROM principals WHERE deployment_id=?",(scope["deploymentId"],)).fetchone()
-            if not row or json.loads(row[0])!=scope:raise ValueError("OWNED_CAPITAL_CURRENT_BINDING_CHANGED")
-            if stable_sha256({"scope":scope,"principal":row[1],"occurredAt":row[2]})!=row[3]:raise ValueError("OWNED_CAPITAL_PRINCIPAL_SEAL_INVALID")
-            records=db.execute("SELECT payload,content_hash FROM fills WHERE deployment_id=? ORDER BY rowid",(scope["deploymentId"],)).fetchall()
-        finally:db.close()
+        with closing(db):
+            db.execute("BEGIN")
+            return self._project(db,scope,marks)
+
+    def _project(self,db,scope,marks):
+        row=db.execute("SELECT scope_json,principal,occurred_at,content_hash FROM principals WHERE deployment_id=?",(scope["deploymentId"],)).fetchone()
+        if not row or json.loads(row[0])!=scope:raise ValueError("OWNED_CAPITAL_CURRENT_BINDING_CHANGED")
+        if stable_sha256({"scope":scope,"principal":row[1],"occurredAt":row[2]})!=row[3]:raise ValueError("OWNED_CAPITAL_PRINCIPAL_SEAL_INVALID")
+        return self._project_fills(db,scope,row[1],marks)
+
+    def _project_fills(self,db,scope,principal,marks):
+        records=db.execute("SELECT payload,content_hash FROM fills WHERE deployment_id=? ORDER BY rowid",(scope["deploymentId"],)).fetchall()
         with localcontext() as precision:
             precision.prec=2048
-            cash=decimal_value(row[1],"principal")
+            cash=decimal_value(principal,"principal",positive=True)
             positions={m["strategyInstanceId"]:Decimal(0) for m in scope["members"]}
             for raw,digest in records:
                 fill=json.loads(raw)
@@ -180,4 +223,4 @@ class OwnedCapitalStore:
                         equity=None
                         break
                     equity+=quantity*decimal_value(marks.get(sid),"owned position current mark",positive=True)
-        return {"equityScope":"OWNED_DEPLOYMENT_ONLY","deploymentEquity":str(equity) if equity is not None else None,"ownedCash":str(cash),"ownedPositions":{k:str(v) for k,v in positions.items()},"initialPrincipal":row[1],"capitalScopeHash":scope["scopeHash"],"fillCount":len(records),"orderAuthorityGranted":False}
+        return {"equityScope":"OWNED_DEPLOYMENT_ONLY","deploymentEquity":str(equity) if equity is not None else None,"ownedCash":str(cash),"ownedPositions":{k:str(v) for k,v in positions.items()},"initialPrincipal":principal,"capitalScopeHash":scope["scopeHash"],"fillCount":len(records),"orderAuthorityGranted":False}

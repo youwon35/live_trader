@@ -77,12 +77,10 @@ class KisOwnedCapitalStore:
                 ensure_schema(db)
                 reserve_in_transaction(db,policy=shared_reservation['policy'],request=shared_reservation['request'])
             if not prior:
-                reserved=Decimal(0)
-                for raw,digest in db.execute('SELECT payload,content_hash FROM principals WHERE account_currency=?',(key,)):
-                    item=json.loads(raw)
-                    if stable_sha256(item)!=digest:raise ValueError('KIS_OWNED_RESERVATION_SEAL_INVALID')
-                    reserved+=decimal_value(item['principal'],'existing reserved principal')
-                if reserved+principal>cash:raise ValueError('KIS_OWNED_CAPITAL_ALREADY_RESERVED')
+                with localcontext() as precision:
+                    precision.prec=2048
+                    reserved,_=self._account_totals(db,scope,reserving=True)
+                    if reserved+principal>cash:raise ValueError('KIS_OWNED_CAPITAL_ALREADY_RESERVED')
                 db.execute('INSERT INTO principals VALUES (?,?,?,?)',(scope['deploymentId'],key,json.dumps(body,sort_keys=True),stable_sha256(body)))
             if shared_reservation is not None:
                 assert_owned_books_covered(db,scope['accountFingerprint'],
@@ -170,11 +168,18 @@ class KisOwnedCapitalStore:
     def project(self,scope,marks):
         if not self.path.is_file():raise ValueError('KIS_OWNED_PRINCIPAL_NOT_INITIALIZED')
         with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
-            principal=db.execute('SELECT payload,content_hash FROM principals WHERE deployment_id=?',(scope['deploymentId'],)).fetchone()
-            records=db.execute('SELECT payload,content_hash FROM receipts WHERE deployment_id=? ORDER BY rowid',(scope['deploymentId'],)).fetchall()
+            db.execute('BEGIN')
+            return self._project(db,scope,marks)
+
+    def _project(self,db,scope,marks):
+        principal=db.execute('SELECT payload,content_hash FROM principals WHERE deployment_id=?',(scope['deploymentId'],)).fetchone()
         if not principal:raise ValueError('KIS_OWNED_PRINCIPAL_NOT_INITIALIZED')
         body=json.loads(principal[0])
         if body['scope']!=scope or stable_sha256(body)!=principal[1]:raise ValueError('KIS_OWNED_PRINCIPAL_CHANGED')
+        return self._project_receipts(db,scope,body,marks)
+
+    def _project_receipts(self,db,scope,body,marks):
+        records=db.execute('SELECT payload,content_hash FROM receipts WHERE deployment_id=? ORDER BY rowid',(scope['deploymentId'],)).fetchall()
         with localcontext() as precision:
             precision.prec=2048
             cash=decimal_value(body['principal'],'principal');gross=cash;holdback=Decimal(0)
@@ -198,21 +203,42 @@ class KisOwnedCapitalStore:
             'capitalScopeHash':scope['scopeHash'],'fillCount':len(records),'actualFeesReconciled':False,
             'netPerformanceStatus':'ESTIMATED_UNTIL_ACTUAL_COST_RECONCILIATION','orderAuthorityGranted':False}
 
-    def account_owned_totals(self,scope):
+    def account_owned_totals(self,scope,*,expected=None):
         """Across every KIS portfolio in this account/currency, excluding manual holdings."""
+        with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True)) as db, localcontext() as precision:
+            precision.prec=2048
+            db.execute('BEGIN')
+            cash,positions=self._account_totals(db,scope,expected=expected)
+        return {'ownedCash':text(cash),'ownedPositionsBySymbol':{k:text(v) for k,v in positions.items()}}
+
+    def _account_totals(self,db,scope,*,reserving=False,expected=None):
         key=scope['accountFingerprint']+':'+scope['quoteCurrency']
-        with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
-            rows=db.execute('SELECT payload,content_hash FROM principals WHERE account_currency=?',(key,)).fetchall()
-        cash=Decimal(0);positions={}
-        for raw,digest in rows:
+        cash=Decimal(0);positions={};found=False
+        for deployment_id,raw,digest in db.execute(
+                'SELECT deployment_id,payload,content_hash FROM principals WHERE account_currency=?',(key,)):
             body=json.loads(raw)
-            if stable_sha256(body)!=digest:raise ValueError('KIS_OWNED_ACCOUNT_PRINCIPAL_SEAL_INVALID')
-            current=body['scope'];projection=self.project(current,{})
-            cash+=decimal_value(projection['ownedCash'],'owned account cash')
+            current=body['scope']
+            if (stable_sha256(body)!=digest or current.get('deploymentId')!=deployment_id
+                    or current.get('accountFingerprint')!=scope['accountFingerprint']
+                    or current.get('quoteCurrency')!=scope['quoteCurrency']):
+                raise ValueError('KIS_OWNED_RESERVATION_SEAL_INVALID' if reserving else 'KIS_OWNED_ACCOUNT_PRINCIPAL_SEAL_INVALID')
+            projection=self._project_receipts(db,current,body,{})
+            if deployment_id==scope['deploymentId'] and expected is not None:
+                if current!=scope or any(projection[k]!=expected[k] for k in ('ownedCash','ownedPositions','fillCount')):
+                    raise ValueError('KIS_OWNED_PRINCIPAL_OR_RECEIPTS_CHANGED')
+                found=True
+            if reserving:
+                # Neither a realized surplus nor an unsettled cost holdback is new capital.
+                cash+=max(decimal_value(body['principal'],'reserved principal'),
+                          decimal_value(projection['grossCash'],'cash before cost holdback'))
+            else:
+                cash+=decimal_value(projection['ownedCash'],'owned account cash')
             members={m['strategyInstanceId']:m for m in current['members']}
             for sid,quantity in projection['ownedPositions'].items():
                 symbol=members[sid]['symbol'];positions[symbol]=positions.get(symbol,Decimal(0))+decimal_value(quantity,'owned account position')
-        return {'ownedCash':text(cash),'ownedPositionsBySymbol':{k:text(v) for k,v in positions.items()}}
+        if expected is not None and not found:
+            raise ValueError('KIS_OWNED_PRINCIPAL_OR_RECEIPTS_CHANGED')
+        return cash,positions
 
 
 def request_session_date_from_dispatch(spec,dispatch):

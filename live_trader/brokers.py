@@ -819,11 +819,11 @@ def ensure_kis_payload_ok(response: dict[str, object], *, scope: str) -> dict[st
     payload = ensure_response_ok("kis", response)
     if not isinstance(payload, dict):
         raise BrokerNotReadyError(f"kis {scope} API 응답 형식이 올바르지 않습니다.")
-    result_code = str(payload.get("rt_cd") or "0").strip()
+    result_code = str(payload.get("rt_cd")).strip()
     if result_code == "0":
         return payload
     message_code = str(payload.get("msg_cd") or "").strip()
-    message = str(payload.get("msg1") or "KIS API 오류").strip()
+    message = str(payload.get("msg1") or "KIS 성공 응답(rt_cd=0)을 확인할 수 없습니다.").strip()
     auth_text = f"{message_code} {message}".lower()
     auth_error = any(
         token in auth_text
@@ -850,6 +850,20 @@ def kis_symbol(pdno: str) -> str:
     return text
 
 
+def _kis_observed_amount(row: dict[str, object], *keys: str) -> float | None:
+    """Keep absent and malformed balances distinct from an observed zero."""
+    for key in keys:
+        raw = row.get(key)
+        if raw is None or raw == "":
+            continue
+        text = str(raw).strip()
+        if not re.fullmatch(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", text):
+            return None
+        amount = float(text.replace(",", ""))
+        return amount if math.isfinite(amount) else None
+    return None
+
+
 def _kis_position_quantity(
     row: dict[str, object],
     *keys: str,
@@ -873,7 +887,7 @@ def _kis_position_quantity(
         raise BrokerNotReadyError(
             f"kis {scope} 잔고 응답의 보유수량 형식이 올바르지 않습니다."
         ) from exc
-    if not quantity.is_finite() or quantity < 0:
+    if not quantity.is_finite() or quantity < 0 or not math.isfinite(float(quantity)):
         raise BrokerNotReadyError(
             f"kis {scope} 잔고 응답의 보유수량을 신뢰할 수 없습니다."
         )
@@ -884,22 +898,10 @@ def parse_kis_accounts(payload: object) -> list[dict[str, object]]:
     data = payload if isinstance(payload, dict) else {}
     output2 = data.get("output2")
     rows = output2 if isinstance(output2, list) else [output2] if isinstance(output2, dict) else []
-    row = rows[0] if rows else {}
-    cash = first_numeric(
-        row,
-        "dnca_tot_amt",
-        "dnca_tot_amt2",
-        "nxdy_excc_amt",
-        "tot_evlu_amt",
-        "nass_amt",
-        default=0.0,
-    )
-    equity = first_numeric(
-        row,
-        "tot_evlu_amt",
-        "nass_amt",
-        default=cash,
-    )
+    row = rows[0] if rows and isinstance(rows[0], dict) else {}
+    cash = _kis_observed_amount(row, "dnca_tot_amt", "dnca_tot_amt2")
+    equity = _kis_observed_amount(row, "tot_evlu_amt", "nass_amt")
+    missing = [label for label, value in (("예수금", cash), ("총평가액", equity)) if value is None]
     return [
         {
             "broker_id": "kis",
@@ -908,8 +910,10 @@ def parse_kis_accounts(payload: object) -> list[dict[str, object]]:
             "currency": "KRW",
             "broker_cash": cash,
             "broker_equity": equity,
-            "valuation_basis": "broker_equity",
-            "detail": "KIS 국내 주식 잔고 조회 결과입니다.",
+            "valuation_complete": not missing,
+            "valuation_basis": "broker_equity" if equity is not None else "cash_only" if cash is not None else "unavailable",
+            "detail": ("KIS 국내 주식 잔고에서 " + "·".join(missing) + " 확인이 필요합니다."
+                       if missing else "KIS 국내 주식 잔고 조회 결과입니다."),
         }
     ]
 
@@ -927,7 +931,6 @@ def parse_kis_positions(payload: object) -> list[dict[str, object]]:
         quantity = _kis_position_quantity(
             row,
             "hldg_qty",
-            "ord_psbl_qty",
             "qty",
             scope="국내주식",
         )
@@ -938,6 +941,7 @@ def parse_kis_positions(payload: object) -> list[dict[str, object]]:
             raise BrokerNotReadyError(
                 "kis 국내주식 잔고 응답에 종목코드가 없습니다."
             )
+        value = _kis_observed_amount(row, "evlu_amt")
         positions.append(
             {
                 "symbol": kis_symbol(pdno),
@@ -946,10 +950,10 @@ def parse_kis_positions(payload: object) -> list[dict[str, object]]:
                 "broker_name": "한국투자증권 Open API",
                 "currency": "KRW",
                 "broker_qty": float(quantity),
-                "broker_value": first_numeric(row, "evlu_amt", "pchs_amt", "pchs_avg_pric", default=0.0),
-                "average_price": first_numeric(row, "pchs_avg_pric", "avg_pric", default=0.0),
-                "current_price": first_numeric(row, "prpr", "stck_prpr", default=0.0),
-                "valuation_basis": "market_value",
+                "broker_value": value,
+                "average_price": _kis_observed_amount(row, "pchs_avg_pric", "avg_pric"),
+                "current_price": _kis_observed_amount(row, "prpr", "stck_prpr"),
+                "valuation_basis": "market_value" if value is not None else "unavailable",
                 "detail": first_text(row, "prdt_name", "prdt_name1", default="KIS 보유 종목"),
             }
         )
@@ -975,7 +979,6 @@ def parse_kis_overseas_positions(payload: object) -> list[dict[str, object]]:
         quantity = _kis_position_quantity(
             row,
             "ovrs_cblc_qty",
-            "ord_psbl_qty",
             scope="해외주식",
         )
         if quantity == 0:
@@ -989,6 +992,7 @@ def parse_kis_overseas_positions(payload: object) -> list[dict[str, object]]:
             )
         currency = first_text(row, "tr_crcy_cd", default="USD").strip().upper() or "USD"
         exchange = first_text(row, "ovrs_excg_cd", default="NASD").strip().upper() or "NASD"
+        value = _kis_observed_amount(row, "ovrs_stck_evlu_amt", "frcr_evlu_amt2")
         positions.append(
             {
                 "symbol": pdno,
@@ -997,21 +1001,10 @@ def parse_kis_overseas_positions(payload: object) -> list[dict[str, object]]:
                 "broker_name": "한국투자증권 Open API",
                 "currency": currency,
                 "broker_qty": float(quantity),
-                "broker_value": first_numeric(
-                    row,
-                    "ovrs_stck_evlu_amt",
-                    "frcr_evlu_amt2",
-                    "frcr_pchs_amt1",
-                    default=0.0,
-                ),
-                "average_price": first_numeric(
-                    row,
-                    "pchs_avg_pric",
-                    "avg_unpr3",
-                    default=0.0,
-                ),
-                "current_price": first_numeric(row, "now_pric2", "last", default=0.0),
-                "valuation_basis": "market_value",
+                "broker_value": value,
+                "average_price": _kis_observed_amount(row, "pchs_avg_pric", "avg_unpr3"),
+                "current_price": _kis_observed_amount(row, "now_pric2", "last"),
+                "valuation_basis": "market_value" if value is not None else "unavailable",
                 "exchange": exchange,
                 "detail": first_text(
                     row,
@@ -1066,7 +1059,6 @@ def fetch_kis_domestic_balance(
             quantity = _kis_position_quantity(
                 item,
                 "hldg_qty",
-                "ord_psbl_qty",
                 "qty",
                 scope="국내주식",
             )
@@ -1191,7 +1183,6 @@ def fetch_kis_overseas_balance(
             quantity = _kis_position_quantity(
                 item,
                 "ovrs_cblc_qty",
-                "ord_psbl_qty",
                 scope="해외주식",
             )
             if quantity > 0 and not first_text(
@@ -2703,10 +2694,13 @@ def broker_snapshot_events(accounts: list[dict[str, object]], positions: list[di
     occurred_at = now_datetime_text()
     events: list[dict[str, object]] = []
     for account in accounts:
+        cash = numeric_value(str(account.get("broker_cash")), math.nan)
+        if not math.isfinite(cash):
+            # No cash observation to write, even if equity is known.
+            continue
         broker_id = str(account.get("broker_id") or "kis")
         account_name = str(account.get("account") or broker_id)
         currency = str(account.get("currency") or "KRW")
-        cash = numeric_value(account.get("broker_cash"), 0.0)
         events.append(
             {
                 "event_id": f"{broker_id}:account:{account_name}:{currency}:{occurred_at}",
@@ -2761,22 +2755,53 @@ def broker_snapshot_events(accounts: list[dict[str, object]], positions: list[di
     return events
 
 
+def _spot_cash_observation(
+    rows: list, asset_key: str, currency: str, free_key: str,
+) -> dict[str, object]:
+    """Reconciliation includes locked cash. Neither balance is a valuation of the portfolio."""
+    result = {"broker_cash": None, "available_cash": None, "broker_equity": None,
+              "valuation_complete": False, "valuation_basis": "unavailable"}
+    matches = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get(asset_key), str):
+            return result
+        if row[asset_key].strip().upper() == currency:
+            matches.append(row)
+    if len(matches) != 1:
+        return result
+    amounts = []
+    for key in (free_key, "locked"):
+        text = str(matches[0].get(key)).strip()
+        if not re.fullmatch(r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text):
+            return result
+        try:
+            amount = Decimal(text)
+        except ArithmeticError:
+            return result
+        if not math.isfinite(float(amount)) or (amount and not float(amount)):
+            return result
+        amounts.append(amount)
+    free, locked = amounts
+    total = float(free + locked)
+    if math.isfinite(total):
+        result.update(broker_cash=total, available_cash=float(free), valuation_basis="cash_only")
+    return result
+
+
 def parse_binance_accounts(payload: object) -> list[dict[str, object]]:
     data = payload if isinstance(payload, dict) else {}
     balances = data.get("balances")
     rows = balances if isinstance(balances, list) else []
-    usdt = next((row for row in rows if isinstance(row, dict) and str(row.get("asset", "")).upper() == "USDT"), {})
-    cash = first_numeric(usdt, "free") + first_numeric(usdt, "locked")
+    cash = _spot_cash_observation(rows, "asset", "USDT", "free")
     return [
         {
             "broker_id": "binance",
             "broker_name": "Binance API",
             "account": "Binance Spot",
             "currency": "USDT",
-            "broker_cash": cash,
-            "broker_equity": cash,
-            "valuation_basis": "cash_only",
-            "detail": "Binance signed account endpoint 조회 결과입니다.",
+            **cash,
+            "detail": ("바이낸스 USDT 예수금에 잠긴 금액이 포함됩니다. 보유 자산을 포함한 총평가액은 미확인입니다."
+                       if cash["broker_cash"] is not None else "바이낸스 USDT 가용·잠금 잔고 확인이 필요합니다."),
         }
     ]
 
@@ -3041,18 +3066,16 @@ def validate_binance_futures_execution_policy(
 
 def parse_upbit_accounts(payload: object) -> list[dict[str, object]]:
     rows = payload if isinstance(payload, list) else []
-    krw = next((row for row in rows if isinstance(row, dict) and str(row.get("currency", "")).upper() == "KRW"), {})
-    cash = first_numeric(krw, "balance") + first_numeric(krw, "locked")
+    cash = _spot_cash_observation(rows, "currency", "KRW", "balance")
     return [
         {
             "broker_id": "upbit",
             "broker_name": "Upbit API",
             "account": "Upbit KRW",
             "currency": "KRW",
-            "broker_cash": cash,
-            "broker_equity": cash,
-            "valuation_basis": "cash_only",
-            "detail": "Upbit 전체 계좌 조회 결과입니다.",
+            **cash,
+            "detail": ("업비트 원화 예수금에 잠긴 금액이 포함됩니다. 보유 자산을 포함한 총평가액은 미확인입니다."
+                       if cash["broker_cash"] is not None else "업비트 원화 가용·잠금 잔고 확인이 필요합니다."),
         }
     ]
 

@@ -78,6 +78,31 @@ def numeric_value(value: object, default: float = 0.0) -> float:
         return default
 
 
+def _snapshot_cash_rows(rows, updated_at, source):
+    """Validate the entire replacement before deleting any existing ledger rows."""
+    prepared = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("원장에 저장할 계좌 정보를 확인할 수 없습니다.")
+        broker = str(row.get("broker_id") or "").strip().lower()
+        account = str(row.get("account") or broker).strip()
+        currency = str(row.get("currency") or "").strip().upper()
+        identity = (broker, account, currency)
+        if not all(identity) or identity in seen:
+            raise ValueError("계좌·통화 정보가 없거나 중복되어 원장 기준을 변경하지 않았습니다.")
+        seen.add(identity)
+        raw = row.get("broker_cash", row.get("cash"))
+        try:
+            cash = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            cash = math.nan
+        if isinstance(raw, bool) or not math.isfinite(cash) or row.get("valuation_basis") == "buying_power_only":
+            raise ValueError("예수금이 확인되지 않아 원장 기준을 변경하지 않았습니다.")
+        prepared.append((*identity, cash, updated_at, source))
+    return prepared
+
+
 def normalized_position_side(row: dict[str, Any]) -> str:
     broker_id = str(row.get("broker_id") or "").strip().lower()
     if broker_id != "binance-futures":
@@ -2509,15 +2534,7 @@ class ProgramLedger:
 
     def replace_cash_rows(self, rows: list[dict[str, Any]], source: str) -> int:
         updated_at = now_text()
-        prepared: list[tuple[str, str, str, float, str, str]] = []
-        for row in rows:
-            broker_id = str(row.get("broker_id") or "").strip()
-            if not broker_id:
-                continue
-            account = str(row.get("account") or broker_id).strip()
-            currency = str(row.get("currency") or "").strip()
-            cash = numeric_value(row.get("broker_cash", row.get("cash", 0.0)))
-            prepared.append((broker_id, account, currency, cash, updated_at, source))
+        prepared = _snapshot_cash_rows(rows, updated_at, source)
         with self.connection() as conn:
             conn.execute("DELETE FROM cash_balances")
             conn.executemany(
@@ -2533,15 +2550,7 @@ class ProgramLedger:
     def sync_cash_rows(self, rows: list[dict[str, Any]], broker_ids: list[str], source: str) -> int:
         updated_at = now_text()
         selected_brokers = [broker_id for broker_id in {str(item).strip() for item in broker_ids} if broker_id]
-        prepared: list[tuple[str, str, str, float, str, str]] = []
-        for row in rows:
-            broker_id = str(row.get("broker_id") or "").strip()
-            if not broker_id:
-                continue
-            account = str(row.get("account") or broker_id).strip()
-            currency = str(row.get("currency") or "").strip()
-            cash = numeric_value(row.get("broker_cash", row.get("cash", 0.0)))
-            prepared.append((broker_id, account, currency, cash, updated_at, source))
+        prepared = _snapshot_cash_rows(rows, updated_at, source)
 
         with self.connection() as conn:
             if selected_brokers:
@@ -2650,29 +2659,26 @@ class ProgramLedger:
         source: str = "broker_snapshot",
     ) -> dict[str, Any]:
         updated_at = now_text()
-        prepared_cash: list[tuple[str, str, str, float, str, str]] = []
-        for row in accounts:
-            broker_id = str(row.get("broker_id") or "").strip()
-            if not broker_id:
-                continue
-            prepared_cash.append(
-                (
-                    broker_id,
-                    str(row.get("account") or broker_id).strip(),
-                    str(row.get("currency") or "").strip(),
-                    numeric_value(row.get("broker_cash", row.get("cash", 0.0))),
-                    updated_at,
-                    source,
-                )
-            )
+        prepared_cash = _snapshot_cash_rows(accounts, updated_at, source)
+        seen_positions = set()
         prepared_positions: list[
             tuple[str, str, str, str, str, float, float, str, str]
         ] = []
         for row in positions:
+            if not isinstance(row, dict):
+                raise ValueError("보유종목 정보를 확인할 수 없습니다.")
             broker_id = str(row.get("broker_id") or "").strip()
             symbol = str(row.get("symbol") or "").strip()
-            if not broker_id or not symbol:
-                continue
+            identity = (broker_id.lower(), symbol.upper(), normalized_position_side(row))
+            quantity = row.get("broker_qty", row.get("quantity"))
+            try:
+                observed_qty = float(quantity)
+            except (TypeError, ValueError, OverflowError):
+                observed_qty = math.nan
+            if (not broker_id or not symbol or identity in seen_positions
+                    or isinstance(quantity, bool) or not math.isfinite(observed_qty)):
+                raise ValueError("보유종목 또는 수량이 불명확하거나 중복되어 원장 기준을 변경하지 않았습니다.")
+            seen_positions.add(identity)
             prepared_positions.append(
                 (
                     broker_id,
@@ -2680,9 +2686,7 @@ class ProgramLedger:
                     normalized_position_side(row),
                     str(row.get("asset") or ""),
                     str(row.get("currency") or ""),
-                    numeric_value(
-                        row.get("broker_qty", row.get("quantity", 0.0))
-                    ),
+                    observed_qty,
                     numeric_value(
                         row.get("broker_value", row.get("value", 0.0))
                     ),

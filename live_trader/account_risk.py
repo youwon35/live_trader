@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,11 @@ SCHEMA_VERSION = "live-account-risk-budget-v1"
 
 
 def _number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return result if math.isfinite(result) else None
 
@@ -73,6 +76,7 @@ def update_account_risk_budget(
     *,
     now: datetime | None = None,
     account_scopes: dict[str, str] | None = None,
+    unavailable_brokers: set[str] | None = None,
 ) -> dict[str, Any]:
     """Persist a restart-safe equity baseline for each broker/currency.
 
@@ -90,22 +94,35 @@ def update_account_risk_budget(
     current = load_account_risk_budget(path)
     budgets = dict(current["budgets"])
 
+    # A failed observation revokes spendability, not the daily loss history.
+    # Preserve the baseline through restart until a valid observation replaces it.
+    unavailable = unavailable_brokers or set()
+    for previous in budgets.values():
+        broker = previous.get("broker_id")
+        if broker in unavailable and (account_scopes is None or
+                                      previous.get("account_scope") == account_scopes.get(broker)):
+            previous["observation_invalid"] = True
+    counts = Counter(_account_key(row) for row in accounts if isinstance(row, dict))
     for row in accounts:
         if not isinstance(row, dict):
             continue
         key = _account_key(row)
         scope = account_scopes.get(str(row.get("broker_id") or "").strip().lower()) if account_scopes is not None else None
-        equity = _number(
-            row.get("broker_equity")
-            if row.get("broker_equity") is not None
-            else row.get("broker_cash")
-        )
-        available = _number(row.get("broker_cash"))
-        if not key or equity is None or equity < 0 or available is None or (account_scopes is not None and not scope):
+        # Legacy cash-only feeds omit the field. Explicit null is an incomplete valuation.
+        equity = _number(row.get("broker_equity", row.get("broker_cash")))
+        available = _number(row.get("available_cash", row.get("broker_cash")))
+        if not key or (account_scopes is not None and not scope):
             continue
+        ambiguous = counts[key] != 1
         if scope:
             key = f"{key}:{scope}"
         previous = budgets.get(key) if isinstance(budgets.get(key), dict) else {}
+        if (ambiguous or str(row["broker_id"]).strip().lower() in unavailable or equity is None or equity < 0
+                or available is None or row.get("valuation_complete", True) is not True
+                or row.get("valuation_basis") in ("buying_power_only", "cash_only", "unavailable")):
+            if previous:
+                previous["observation_invalid"] = True
+            continue
         starting_equity = _number(previous.get("starting_equity"))
         same_day = (
             str(previous.get("day") or "") == day
@@ -185,10 +202,11 @@ def broker_account_risk(
             "fresh": False,
             "reason": "account-risk-budget-missing",
         }
-    selected = max(
-        candidates,
-        key=lambda item: _number(item.get("observed_epoch")) or 0.0,
-    )
+    if len(candidates) != 1:
+        return {"known": False, "fresh": False, "reason": "account-risk-budget-ambiguous"}
+    selected = candidates[0]
+    if selected.get("observation_invalid") or snapshot.get("error"):
+        return {"known": False, "fresh": False, "reason": "account-risk-observation-invalid"}
     observed_epoch = _number(selected.get("observed_epoch"))
     current_epoch = (
         float(now_epoch)
@@ -196,8 +214,8 @@ def broker_account_risk(
         else datetime.now().astimezone().timestamp()
     )
     age_seconds = (
-        max(0.0, current_epoch - observed_epoch)
-        if observed_epoch is not None
+        current_epoch - observed_epoch
+        if observed_epoch is not None and observed_epoch <= current_epoch
         else float("inf")
     )
     return {

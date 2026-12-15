@@ -558,7 +558,8 @@ class NativeSpotRuntime:
         if last_fill is not None and update < int(round(last_fill.timestamp() * 1000)):
             raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_ACCOUNT_STALE")
         free_cash = balances.get(scope["quoteCurrency"])
-        if free_cash is None or free_cash < owned_cash:
+        total_cash, total_positions = self.store.account_owned_totals(scope, projection)
+        if free_cash is None or free_cash < total_cash:
             raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_NOT_AVAILABLE")
         common = {
             **projection, "deploymentId": self.deployment_id, "portfolioHash": observation.portfolio_hash,
@@ -567,7 +568,7 @@ class NativeSpotRuntime:
         }
         for key, spec in specs.items():
             free_base = balances.get(base_assets[key], Decimal(0))
-            if free_base < decimal_value(projection["ownedPositions"][key], "deployment-owned position"):
+            if free_base < total_positions[spec.symbol]:
                 raise ValueError("OWNED_SHARED_CASH_DEPLOYMENT_POSITION_UNAVAILABLE")
             for side, evidence in contexts[key].items():
                 valid_observation(evidence, observation.contracts[key], side=side, now=completed)
@@ -628,10 +629,10 @@ class NativeSpotRuntime:
         account, balances, completed = self._shared_cash_signed_balances(scope, base_assets.values(), started, now)
         quote = scope["quoteCurrency"]
         cash = decimal_value(owned["ownedCash"], "settled owned cash")
-        if (quote not in balances or balances[quote] < cash
-                or any(balances.get(asset, Decimal(0)) < decimal_value(owned["ownedPositions"][key], "owned position")
-                       for key, asset in base_assets.items())
-                or self.store.project(scope, {}) != owned):
+        total_cash, total_positions = self.store.account_owned_totals(scope, owned)
+        if (quote not in balances or balances[quote] < total_cash
+                or any(balances.get(asset, Decimal(0)) < total_positions[specs[key].symbol]
+                       for key, asset in base_assets.items())):
             raise ValueError("OWNED_SHARED_CASH_SETTLEMENT_NOT_AVAILABLE")
         return {**owned, "deploymentId": self.deployment_id, "portfolioHash": observation.portfolio_hash,
                 "quoteCurrency": quote, "accountFingerprint": scope["accountFingerprint"],
@@ -653,8 +654,12 @@ class NativeSpotRuntime:
                 refresh_conversion_observation(self.reader, native_currency="USDT", broker_id="binance")
             marks={s.strategy_instance_id:self._mark(s) for s in self.specs if decimal_value(projection["ownedPositions"][s.strategy_instance_id],"owned position")>0}
             projection=self.store.project(scope,marks)
-            if decimal_value(observation["availableCash"],"available cash") < decimal_value(projection["ownedCash"],"owned cash"):
+            total_cash,total_positions=self.store.account_owned_totals(scope,projection)
+            if decimal_value(observation["availableCash"],"available cash") < total_cash:
                 raise ValueError("OWNED_CAPITAL_EXTERNAL_CASH_CHANGE_RECONCILIATION_REQUIRED")
+            if total_positions[spec.symbol] and (observation.get("availableAssetQuantity") is None
+                    or decimal_value(observation["availableAssetQuantity"],"available asset") < total_positions[spec.symbol]):
+                raise ValueError("OWNED_CAPITAL_EXTERNAL_POSITION_CHANGE_RECONCILIATION_REQUIRED")
             if (datetime.now(timezone.utc)-started).total_seconds()>15:raise ValueError("NATIVE_QUANTITY_MULTIPLE_READS_STALE")
             if self.scope()!=scope:raise ValueError("NATIVE_CAPITAL_CURRENT_BINDING_CHANGED_DURING_READ")
             reference=observation.get("marketReference") or {}

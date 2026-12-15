@@ -240,6 +240,34 @@ def _complete_number(value):
     return result
 
 
+def upbit_chance_balances(chance, symbol):
+    market = chance.get("market") if isinstance(chance, dict) else None
+    bid = chance.get("bid_account") if isinstance(chance, dict) else None
+    ask = chance.get("ask_account") if isinstance(chance, dict) else None
+    quote, _, base = symbol.partition("-")
+    if (not quote or not base or not isinstance(market, dict) or market.get("id") != symbol
+            or not isinstance(bid, dict) or bid.get("currency") != quote
+            or not isinstance(ask, dict) or ask.get("currency") != base):
+        raise ReadFailure("INVALID_ACCOUNT_RESPONSE")
+    return _complete_number(bid.get("balance")), _complete_number(ask.get("balance"))
+
+
+def _required_balance(provider, facts, side, quantity, limit_price):
+    if side == "SELL":
+        return quantity
+    if side != "BUY" or quantity is None or limit_price is None:
+        return None
+    with localcontext() as context:
+        context.prec = 80
+        amount = quantity * limit_price
+        if provider == "upbit":
+            fee = decimal(facts.get("_fee"))
+            if fee is None or fee >= 1:
+                return None
+            amount *= 1 + fee
+        return amount
+
+
 class ReadOnlyBrokerReader:
     def __init__(self, settings, *, transport=None, toss_client=None):
         self.settings = dict(settings)
@@ -312,11 +340,8 @@ class ReadOnlyBrokerReader:
                 if resolve_funding_mode(self.settings) == "INTEGRATED_MARGIN":
                     facts["_quote"] = None  # No USD-cash fallback for a shared KRW funding preference.
             result.update({key: value for key, value in facts.items() if not key.startswith("_")})
-            with localcontext() as context:
-                context.prec = 80
-                amount = quantity * limit_price if quantity is not None and limit_price is not None else None
             available = facts.get("_quote") if side == "BUY" else facts.get("_base") if side == "SELL" else None
-            needed = amount if side == "BUY" else quantity
+            needed = _required_balance(provider, facts, side, quantity, limit_price)
             if available is not None and needed is not None:
                 result["fundsCheck"] = "WITHIN_OBSERVED_BALANCE" if needed <= available else "INSUFFICIENT_OBSERVED_BALANCE"
             if provider == "binance-futures":
@@ -376,10 +401,12 @@ class ReadOnlyBrokerReader:
                             raise ReadFailure("AMBIGUOUS_MARKET_CONSTRAINTS")
                         result["constraints"][kind] = {k: format(_complete_number(row.get(k)), "f") for k in allowed[kind]}
             elif provider == "upbit":
-                fee = decimal(facts.get("_fee"))
+                fee = decimal(facts.get("_ask_fee" if side == "SELL" else "_fee"))
                 market = facts.get("_chance", {})
-                bid = market.get("bid", {})
-                result["constraints"] = {"minNotional": format(_complete_number(bid.get("min_total")), "f"),
+                rules = market.get("ask" if side == "SELL" else "bid")
+                if not isinstance(rules, dict):
+                    raise ReadFailure("INVALID_MARKET_CONSTRAINTS")
+                result["constraints"] = {"minNotional": format(_complete_number(rules.get("min_total")), "f"),
                     "maxNotional": format(_complete_number(market.get("max_total")), "f"),
                     "limitBuySupported": "limit" in market.get("bid_types", []),
                     "quantityStep": None, "priceTick": None}
@@ -390,7 +417,7 @@ class ReadOnlyBrokerReader:
                                           "maximumBuyQuantity": str(facts.get("_maximumQty")) if facts.get("_maximumQty") is not None else None}
             result["feeRate"] = format(fee, "f") if fee is not None else None
             available = facts.get("_quote") if side == "BUY" else facts.get("_base") if side == "SELL" else None
-            needed = quantity * limit_price if side == "BUY" and quantity is not None and limit_price is not None else quantity if side == "SELL" else None
+            needed = _required_balance(provider, facts, side, quantity, limit_price)
             if available is not None and needed is not None:
                 result["fundsCheck"] = "WITHIN_OBSERVED_BALANCE" if needed <= available else "INSUFFICIENT_OBSERVED_BALANCE"
             result["status"] = "OBSERVED" if result["account"] == "AVAILABLE" else "PARTIAL"
@@ -582,30 +609,37 @@ class ReadOnlyBrokerReader:
         if not isinstance(account, dict) or not isinstance(account.get("balances" if provider == "binance" else "assets"), list):
             raise ReadFailure("INVALID_ACCOUNT_RESPONSE")
         facts = {"account": "AVAILABLE", "openOrders": "UNKNOWN", "orderability": "UNKNOWN", "currency": "", "openOrdersScope": "SELECTED_SYMBOL_ONLY", "conditionalOrders": "UNKNOWN" if provider == "binance-futures" else "INCLUDED_IN_REGULAR_QUERY"}
-        try:
-            orders, _ = self._get(provider, prefix + "/openOrders", query=signed({"symbol": symbol}), headers=headers)
-            if isinstance(orders, list):
-                facts["openOrders"] = "PRESENT" if orders else ("REGULAR_SYMBOL_NONE_ALGO_UNKNOWN" if provider == "binance-futures" else "SYMBOL_NONE_OBSERVED")
-        except ReadFailure:
-            pass
-        try:
-            info, _ = self._get(provider, prefix + "/exchangeInfo", query={"symbol": symbol} if provider == "binance" else {})
-            matches = [item for item in info.get("symbols", []) if item.get("symbol") == symbol]
-            if len(matches) != 1:
-                return facts
-            market = matches[0]
-            facts["_filters"] = market.get("filters", [])
-            facts["_commission"] = account.get("commissionRates", {}).get("taker") if isinstance(account.get("commissionRates"), dict) else None
-            facts["currency"] = str(market.get("quoteAsset") or "")
-            facts["orderability"] = ("MARKET_AND_ACCOUNT_ENABLED" if market.get("status") == "TRADING" and account.get("canTrade") is True
-                else "BLOCKED" if market.get("status") not in (None, "TRADING") or account.get("canTrade") is False else "UNKNOWN")
-            if provider == "binance":
-                for field, asset in (("_quote", market.get("quoteAsset")), ("_base", market.get("baseAsset"))):
-                    rows = [item for item in account["balances"] if item.get("asset") == asset]
-                    if len(rows) == 1:
-                        facts[field] = _complete_number(rows[0].get("free"))
-        except ReadFailure:
-            pass
+        orders, _ = self._get(provider, prefix + "/openOrders", query=signed({"symbol": symbol}), headers=headers)
+        if isinstance(orders, list):
+            facts["openOrders"] = "PRESENT" if orders else ("REGULAR_SYMBOL_NONE_ALGO_UNKNOWN" if provider == "binance-futures" else "SYMBOL_NONE_OBSERVED")
+        else:
+            raise ReadFailure("INVALID_ACCOUNT_RESPONSE")
+        info, _ = self._get(provider, prefix + "/exchangeInfo", query={"symbol": symbol} if provider == "binance" else {})
+        if not isinstance(info, dict) or not isinstance(info.get("symbols"), list) or any(not isinstance(row, dict) for row in info["symbols"]):
+            raise ReadFailure("INVALID_MARKET_CONSTRAINTS")
+        matches = [item for item in info.get("symbols", []) if item.get("symbol") == symbol]
+        if len(matches) != 1:
+            raise ReadFailure("AMBIGUOUS_MARKET_CONSTRAINTS")
+        market = matches[0]
+        facts["_filters"] = market.get("filters", [])
+        facts["_commission"] = account.get("commissionRates", {}).get("taker") if isinstance(account.get("commissionRates"), dict) else None
+        facts["currency"] = str(market.get("quoteAsset") or "")
+        facts["orderability"] = ("MARKET_AND_ACCOUNT_ENABLED" if market.get("status") == "TRADING" and account.get("canTrade") is True
+            else "BLOCKED" if market.get("status") not in (None, "TRADING") or account.get("canTrade") is False else "UNKNOWN")
+        if provider == "binance":
+            if market.get("isSpotTradingAllowed") is False:
+                facts["orderability"] = "BLOCKED"
+            base, quote = market.get("baseAsset"), market.get("quoteAsset")
+            if (not base or not quote or not isinstance(base, str) or not isinstance(quote, str)
+                    or base + quote != symbol or base == quote
+                    or any(not isinstance(item, dict) for item in account["balances"])):
+                raise ReadFailure("INVALID_ACCOUNT_RESPONSE")
+            for field, asset in (("_quote", market.get("quoteAsset")), ("_base", market.get("baseAsset"))):
+                rows = [item for item in account["balances"] if item.get("asset") == asset]
+                if len(rows) > 1:
+                    raise ReadFailure("INVALID_ACCOUNT_RESPONSE")
+                if len(rows) == 1:
+                    facts[field] = _complete_number(rows[0].get("free"))
         return facts
 
     def _upbit(self, symbol):
@@ -617,25 +651,18 @@ class ReadOnlyBrokerReader:
         if not isinstance(account, list):
             raise ReadFailure("INVALID_ACCOUNT_RESPONSE")
         facts = {"account": "AVAILABLE", "openOrders": "UNKNOWN", "orderability": "UNKNOWN", "currency": symbol.split("-")[0]}
-        try:
-            wait = get("/v1/orders/open", {"market": symbol, "state": "wait", "limit": 100})
-            watch = get("/v1/orders/open", {"market": symbol, "state": "watch", "limit": 100})
-            orders = wait + watch if isinstance(wait, list) and isinstance(watch, list) else None
-            if isinstance(orders, list):
-                facts["openOrders"] = "PRESENT" if orders else "SYMBOL_NONE_OBSERVED"
-                facts["openOrdersScope"] = "SELECTED_SYMBOL_WAIT_AND_WATCH"
-        except ReadFailure:
-            pass
-        try:
-            chance = get("/v1/orders/chance", {"market": symbol})
-            if isinstance(chance, dict) and isinstance(chance.get("market"), dict):
-                facts["orderability"] = "MARKET_AND_ACCOUNT_ENABLED" if chance["market"].get("state") == "active" else "BLOCKED"
-                facts["_quote"] = _complete_number((chance.get("bid_account") or {}).get("balance"))
-                facts["_base"] = _complete_number((chance.get("ask_account") or {}).get("balance"))
-                facts["_chance"] = chance["market"]
-                facts["_fee"] = chance.get("bid_fee")
-        except ReadFailure:
-            pass
+        wait = get("/v1/orders/open", {"market": symbol, "state": "wait", "limit": 100})
+        watch = get("/v1/orders/open", {"market": symbol, "state": "watch", "limit": 100})
+        if not isinstance(wait, list) or not isinstance(watch, list):
+            raise ReadFailure("INVALID_ACCOUNT_RESPONSE")
+        facts["openOrders"] = "PRESENT" if wait or watch else "SYMBOL_NONE_OBSERVED"
+        facts["openOrdersScope"] = "SELECTED_SYMBOL_WAIT_AND_WATCH"
+        chance = get("/v1/orders/chance", {"market": symbol})
+        facts["_quote"], facts["_base"] = upbit_chance_balances(chance, symbol)
+        facts["orderability"] = "MARKET_AND_ACCOUNT_ENABLED" if chance["market"].get("state") == "active" else "BLOCKED"
+        facts["_chance"] = chance["market"]
+        facts["_fee"] = chance.get("bid_fee")
+        facts["_ask_fee"] = chance.get("ask_fee")
         return facts
 
     def _kis_token(self):

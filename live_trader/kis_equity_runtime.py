@@ -287,7 +287,7 @@ class NativeEquityRuntime:
                             raise ValueError('KIS_V2_OTHER_HELD_MEMBER_MARK_UNVERIFIED')
                         marks[member.strategy_instance_id]=str(decimal_value(mark.get('price'),'fresh owned mark',positive=True))
             projection=self.store.project(scope,marks)
-            totals=self.store.account_owned_totals(scope)
+            totals=self.store.account_owned_totals(scope,expected=projection)
             if decimal_value(observation['availableCash'],'broker free cash')<decimal_value(totals['ownedCash'],'all owned account cash'):
                 raise ValueError('KIS_V2_EXTERNAL_CASH_CHANGE_RECONCILIATION_REQUIRED')
             if decimal_value(observation['holdingQuantity'],'broker holdings')<decimal_value(totals['ownedPositionsBySymbol'].get(spec.symbol,0),'all owned account shares'):

@@ -3153,7 +3153,8 @@ class OrderGateTest(unittest.TestCase):
                 and row["currency"] == "KRW"
                 and row["broker_cash"].startswith("100,000")
                 and row["broker_cash_value"] == 100000.0
-                and row["broker_equity_value"] == 100000.0
+                and row["broker_equity_value"] is None
+                and row["broker_equity"] == "평가 대기"
                 and row["status"] == "api_required"
                 for row in result["reconciliation"]["accounts"]
             )

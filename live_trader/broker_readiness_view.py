@@ -22,7 +22,7 @@ def _amount(value):
 
 def _balance(rows, observed):
     identities = set()
-    full = power = 0
+    full = power = cash_only = 0
     for row in rows:
         account, currency = row.get("account"), row.get("currency")
         if not all(isinstance(v, str) and v.strip() for v in (account, currency)):
@@ -33,16 +33,20 @@ def _balance(rows, observed):
         identities.add(identity)
         if row.get("valuation_basis") == "buying_power_only":
             power += int(_amount(row.get("buying_power", row.get("available_cash"))))
-        elif (row.get("valuation_complete") is not False and _amount(row.get("broker_cash"))
+        elif row.get("valuation_basis") == "cash_only":
+            cash_only += int(_amount(row.get("broker_cash")))
+        elif (row.get("valuation_complete", True) is True and _amount(row.get("broker_cash"))
               and _amount(row.get("broker_equity"))):
             full += 1
     if full == len(rows) and full:
         return _metric("verified", "조회 성공",
-                       f"계좌·통화 기준 {full}건의 잔고를 확인했습니다. 예수금만 제공하는 경로도 있습니다.", observed)
+                       f"계좌·통화 기준 {full}건의 예수금과 총자산을 확인했습니다.", observed)
+    if cash_only == len(rows) and cash_only:
+        return _metric("attention", "현금만 확인", "현금은 확인했지만 보유자산을 포함한 총자산은 미확인입니다.", observed)
     if power == len(rows) and power:
         return _metric("attention", "주문가능액만", "주문 가능 금액만 조회했습니다. 예수금과 총자산은 미확인입니다.", observed)
-    return _metric("attention", "일부 조회" if full + power else "잔고 미확인",
-                   f"조회 {len(rows)}건 중 잔고 {full}건, 주문 가능 금액만 {power}건입니다. 누락된 금액을 0으로 보지 않습니다.", observed)
+    return _metric("attention", "일부 조회" if full + power + cash_only else "잔고 미확인",
+                   f"조회 {len(rows)}건 중 잔고 {full}건, 현금만 {cash_only}건, 주문 가능 금액만 {power}건입니다. 누락된 금액은 미확인입니다.", observed)
 
 
 def _accounts(cache, broker, config, now):

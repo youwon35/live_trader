@@ -8956,7 +8956,7 @@ def positions() -> list[dict[str, str]]:
                 "broker_qty": format_quantity(float(broker_qty)) if broker_qty is not None else "API 필요",
                 "program_qty_value": program_qty,
                 "broker_qty_value": float(broker_qty) if broker_qty is not None else None,
-                "broker_value": safe_float(broker_row.get("broker_value"), 0.0) if broker_row else None,
+                "broker_value": _observed_amount(broker_row.get("broker_value")) if broker_row else None,
                 "average_price": safe_float(broker_row.get("average_price"), 0.0) if broker_row else None,
                 "current_price": safe_float(broker_row.get("current_price"), 0.0) if broker_row else None,
                 "unrealized_profit": safe_float(broker_row.get("unrealized_profit"), 0.0) if broker_row else None,
@@ -8999,7 +8999,7 @@ def positions() -> list[dict[str, str]]:
                 "broker_qty": format_quantity(broker_qty),
                 "program_qty_value": 0.0,
                 "broker_qty_value": broker_qty,
-                "broker_value": safe_float(broker_row.get("broker_value"), 0.0),
+                "broker_value": _observed_amount(broker_row.get("broker_value")),
                 "average_price": safe_float(broker_row.get("average_price"), 0.0),
                 "current_price": safe_float(broker_row.get("current_price"), 0.0),
                 "unrealized_profit": safe_float(broker_row.get("unrealized_profit"), 0.0),
@@ -9027,6 +9027,16 @@ def positions() -> list[dict[str, str]]:
             }
         )
     return rows
+
+
+def _observed_amount(raw: Any) -> float | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        amount = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if math.isfinite(amount) else None
 
 
 def account_reconciliation_rows() -> list[dict[str, Any]]:
@@ -9057,8 +9067,8 @@ def account_reconciliation_rows() -> list[dict[str, Any]]:
             elif current_identity != ledger_identity:
                 comparison_issue = "account_scope_changed"
                 identity_detail = "현재 조회와 과거 원장의 계좌 또는 통화가 다릅니다. 서로 다른 범위의 금액을 비교하지 않습니다."
-        broker_cash = live_account.get("broker_cash", item["broker_cash"])
-        broker_equity = live_account.get("broker_equity", broker_cash)
+        broker_cash = _observed_amount(live_account.get("broker_cash", item["broker_cash"]))
+        broker_equity = _observed_amount(live_account.get("broker_equity"))
         program_cash = ledger_account.get("cash") if ledger_account else item["program_cash"]
         currency = str(live_account.get("currency") or item["currency"])
         program_currency = str((ledger_account or {}).get("currency") or "")
@@ -9071,7 +9081,7 @@ def account_reconciliation_rows() -> list[dict[str, Any]]:
             status = "api_required"
             status_label = "API 필요"
             delta_cash = "-"
-            detail = errors.get(str(item["broker_id"]), str(item["detail"]))
+            detail = errors.get(str(item["broker_id"]), str(live_account.get("detail") or item["detail"]))
         elif program_cash is None:
             status = "api_required"
             status_label = "원장 필요"
@@ -9096,6 +9106,7 @@ def account_reconciliation_rows() -> list[dict[str, Any]]:
                 "broker_equity": format_money(broker_equity, currency) if broker_equity is not None else "평가 대기",
                 "program_cash_value": float(program_cash) if program_cash is not None else None,
                 "broker_cash_value": float(broker_cash) if broker_cash is not None else None,
+                "broker_available_cash_value": _observed_amount(live_account.get("available_cash")),
                 "broker_equity_value": float(broker_equity) if broker_equity is not None else None,
                 "valuation_basis": str(live_account.get("valuation_basis") or "cash_only"),
                 **broker_account_observation(STATE.get("broker_reconciliation", {}), broker_id,
@@ -14823,29 +14834,43 @@ def refresh_broker_reconciliation(*, publish_manager_report: bool = True) -> dic
             detail = f"{type(result).__name__}: {result}"[:500]
             data["errors"].append({"broker_id": broker_id, "scope": "snapshot", "detail": detail})
             continue
-        accounts = result.get("accounts", [])
-        positions_snapshot = result.get("positions", [])
-        if isinstance(accounts, list):
-            data["accounts"].extend(item for item in accounts if isinstance(item, dict))
+        accounts = result.get("accounts") if isinstance(result, dict) else None
+        positions_snapshot = result.get("positions") if isinstance(result, dict) else None
+        if isinstance(accounts, list) and accounts and all(
+            isinstance(row, dict) and row.get("broker_id") == broker_id for row in accounts
+        ):
+            data["accounts"].extend(accounts)
             data["successful_account_brokers"].append(broker_id)
             data["account_observations"][broker_id] = {"observedAt": data["fetched_at"],
                 "lastSuccessAt": data["fetched_at"], "lastAttemptAt": data["fetched_at"]}
-        if isinstance(positions_snapshot, list):
-            data["positions"].extend(item for item in positions_snapshot if isinstance(item, dict))
+        else:
+            data["errors"].append({"broker_id": broker_id, "scope": "account", "detail": "계좌 조회 응답을 확인할 수 없습니다."})
+        # Position evidence remains useful even when the cash read failed.
+        if isinstance(positions_snapshot, list) and all(
+            isinstance(row, dict) and row.get("broker_id") == broker_id for row in positions_snapshot
+        ):
+            data["positions"].extend(positions_snapshot)
             data["successful_position_brokers"].append(broker_id)
             data["position_observations"][broker_id] = {
                 "observedAt": data["fetched_at"],
             }
+        else:
+            data["errors"].append({"broker_id": broker_id, "scope": "position", "detail": "보유 종목 조회 응답을 확인할 수 없습니다."})
     with ACCOUNT_OBSERVATION_LOCK:
         if account_revision != STATE["account_configuration_revision"]:
             return STATE["broker_reconciliation"]
         STATE["broker_reconciliation"] = data
-        refresh_account_risk_budget(data["accounts"])
+        missing = set(broker_ids) - {row.get("broker_id") for row in data["accounts"]}
+        if missing:
+            refresh_account_risk_budget(data["accounts"], unavailable_brokers=missing)
+        else:
+            refresh_account_risk_budget(data["accounts"])
         return data
 
 
 def refresh_account_risk_budget(
     accounts: list[dict[str, Any]],
+    *, unavailable_brokers: set[str] | None = None,
 ) -> dict[str, Any]:
     """Update the durable account-equity baseline used by live order gates."""
 
@@ -14855,6 +14880,7 @@ def refresh_account_risk_budget(
                 ACCOUNT_RISK_BUDGET_PATH,
                 accounts,
                 account_scopes=account_observation_scopes(),
+                unavailable_brokers=unavailable_brokers,
             )
     except OSError as exc:
         previous = (
@@ -14927,7 +14953,23 @@ def seed_program_ledger_from_broker_snapshot(
             "program_ledger": program_ledger_snapshot(),
             "snapshot": snapshot(),
         }
-    result = PROGRAM_LEDGER.seed_from_broker_snapshot(accounts, positions_data, source="broker_snapshot")
+    try:
+        # Unconfigured adapters and buying-power-only feeds do not own a cash baseline.
+        accounts = [row for row in accounts if row.get("valuation_basis") != "buying_power_only"]
+        selected = {row["broker_id"] for row in accounts}
+        configured = {row.broker_id for row in broker_readiness() if row.status != "missing_credentials"}
+        failed = {row.get("broker_id") for row in broker_data.get("errors", [])}
+        old_scopes = {(r["broker_id"], r["account"], r["currency"].upper()) for r in PROGRAM_LEDGER.cash_rows()}
+        new_scopes = {(r["broker_id"], r.get("account"), str(r.get("currency")).upper()) for r in accounts}
+        held = {r["broker_id"] for r in PROGRAM_LEDGER.position_rows()}
+        if (not accounts or failed & (selected | configured) or not old_scopes <= new_scopes
+                or not held <= selected or ("successful_position_brokers" in broker_data
+                                            and not selected <= set(broker_data["successful_position_brokers"]))):
+            raise ValueError("일부 계좌 조회가 실패했거나 잔고가 없어 원장 기준을 변경하지 않았습니다.")
+        positions_data = [row for row in positions_data if row.get("broker_id") in selected]
+        result = PROGRAM_LEDGER.seed_from_broker_snapshot(accounts, positions_data, source="broker_snapshot")
+    except ValueError as exc:
+        return {"ok": False, "reason": str(exc), "program_ledger": program_ledger_snapshot(), "snapshot": snapshot()}
     STATE["program_ledger"]["last_baseline"] = result["updated_at"]
     STATE["program_ledger"]["last_baseline_source"] = "broker_snapshot"
     reconciliation = reconciliation_snapshot()
@@ -15954,7 +15996,9 @@ def stable_broker_snapshot_digest(
                 {
                     "account": str(item.get("account") or ""),
                     "currency": str(item.get("currency") or ""),
-                    "cash": safe_float(item.get("broker_cash", item.get("cash")), 0.0),
+                    "cash": _observed_amount(item.get("broker_cash", item.get("cash"))),
+                    "available_cash": _observed_amount(item.get("available_cash")),
+                    "equity": _observed_amount(item.get("broker_equity")),
                 }
                 for item in accounts
             ],
@@ -15970,7 +16014,7 @@ def stable_broker_snapshot_digest(
                     ),
                     "currency": str(item.get("currency") or ""),
                     "quantity": safe_float(item.get("broker_qty", item.get("quantity")), 0.0),
-                    "value": safe_float(item.get("broker_value", item.get("value")), 0.0),
+                    "value": _observed_amount(item.get("broker_value", item.get("value"))),
                 }
                 for item in positions_data
             ],
@@ -16089,7 +16133,10 @@ def merge_broker_reconciliation_cache(
         row for row in accounts
         if isinstance(row, dict) and str(row.get("broker_id") or "") in freshly_read_brokers
     ]
-    if fresh_accounts:
+    unavailable = failed | (account_success - {row["broker_id"] for row in fresh_accounts})
+    if unavailable:
+        refresh_account_risk_budget(fresh_accounts, unavailable_brokers=unavailable)
+    elif fresh_accounts:
         refresh_account_risk_budget(fresh_accounts)
 
 
@@ -16572,10 +16619,19 @@ def _poll_execution_events_unlocked(
         positions_data = result.get("positions", [])
         account_rows = [item for item in accounts if isinstance(item, dict)] if isinstance(accounts, list) else []
         position_rows = [item for item in positions_data if isinstance(item, dict)] if isinstance(positions_data, list) else []
-        snapshot_accounts.extend(account_rows)
-        snapshot_positions.extend(position_rows)
         account_snapshot_received = "accounts" in result and isinstance(result.get("accounts"), list)
         position_snapshot_received = "positions" in result and isinstance(result.get("positions"), list)
+        if ("accounts" in result or "positions" in result) and (
+            not account_snapshot_received or len(account_rows) != len(accounts) or
+            any(row.get("broker_id") != selected_broker for row in account_rows + position_rows)
+        ):
+            detail = "계좌 조회 응답의 형식 또는 거래소가 일치하지 않습니다."
+            errors.append({"broker_id": selected_broker, "detail": detail})
+            mark_broker_snapshot_failure(selected_broker, now_monotonic, detail, interval_seconds=poll_interval)
+            record_connectivity_state("broker_api", selected_broker, healthy=False)
+            continue
+        snapshot_accounts.extend(account_rows)
+        snapshot_positions.extend(position_rows)
         # A partial snapshot or absent events key is not an event/ledger read.
         # Empty event lists are valid completed polls; missing/malformed rows are not.
         full_poll_received = bool(

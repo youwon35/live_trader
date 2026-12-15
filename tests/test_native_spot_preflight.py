@@ -49,12 +49,13 @@ class Reader:
     def _credentials(self,provider):pass
     def observe_preparation(self,provider,symbol,**kwargs):
         p=next(p for p in profiles.saved_account_profiles(self.settings) if p["brokerId"]==provider)
-        return {"account":"AVAILABLE","accountBinding":"SAVED_CREDENTIAL_CONFIGURATION_OBSERVED","profileId":p["profileId"],"currency":self.spec.artifact["executionSizing"]["quantityContract"]["quoteCurrency"],"availableCash":self.cash,"openOrders":"SYMBOL_NONE_OBSERVED","orderability":"MARKET_AND_ACCOUNT_ENABLED","asOf":datetime.now(timezone.utc).isoformat()}
+        return {"status":"OBSERVED","account":"AVAILABLE","accountBinding":"SAVED_CREDENTIAL_CONFIGURATION_OBSERVED","profileId":p["profileId"],"currency":self.spec.artifact["executionSizing"]["quantityContract"]["quoteCurrency"],"availableCash":self.cash,"availableAssetQuantity":"1","openOrders":"SYMBOL_NONE_OBSERVED","orderability":"MARKET_AND_ACCOUNT_ENABLED","asOf":datetime.now(timezone.utc).isoformat()}
     def _get(self,provider,path,**kwargs):
         self.calls.append((provider,path))
         c=self.spec.artifact["executionSizing"]["quantityContract"]
         now=int(datetime.now(timezone.utc).timestamp()*1000)
-        chance={"market":{"id":self.spec.symbol,"state":"active","bid_types":["price","limit"],"ask_types":["market","limit"],"bid":{"min_total":"5000"},"max_total":"1000000000"},"bid_fee":"0.0005","ask_fee":"0.0007"}
+        chance={"market":{"id":self.spec.symbol,"state":"active","bid_types":["price","limit"],"ask_types":["market","limit"],"bid":{"min_total":"5000"},"ask":{"min_total":"5000"},"max_total":"1000000000"},"bid_fee":"0.0005","ask_fee":"0.0007",
+                "bid_account":{"currency":"KRW","balance":self.cash},"ask_account":{"currency":"ETH","balance":"1"}}
         values={"/api/v3/exchangeInfo":{"symbols":[market(self.spec)]},"/api/v3/time":{"serverTime":now},"/api/v3/avgPrice":{"mins":c["notionalReferenceMinutes"],"price":"100","closeTime":now},
           "/api/v3/account/commission":{"symbol":self.spec.symbol,
             "discount":{"enabledForAccount":False,"enabledForSymbol":True,"discountAsset":"BNB"},
@@ -296,6 +297,49 @@ class NativePreflightTests(unittest.TestCase):
         for key,value in (("actualFeeRate","0"),("notionalReferencePrice","999"),("availableCash","1001"),("currentQuantityContract",s.artifact["executionSizing"]["quantityContract"]),("asOf",(NOW-timedelta(seconds=1)).isoformat())):
             result=base.service.live_quantity(s,side="BUY",price=100,allocation_weight=1,identity={"deploymentId":"deployment"},context={**context,key:value})
             self.assertEqual("BLOCKED",result["status"],(key,result));self.assertIsNone(result["quantityForSubmission"])
+
+    def test_upbit_sell_checks_ask_minimum_and_current_balances(self):
+        s = spec("upbit")
+        c = s.artifact["executionSizing"]["quantityContract"]
+        for field, change in (("market", {"ask": {"min_total": "9999"}}),
+                              ("market", {"ask": {}}),
+                              ("bid_account", {"balance": "0"}),
+                              ("ask_account", {"balance": "0.5"}),
+                              ("ask_account", {"currency": "BTC"})):
+            reader = Reader(s)
+            chance, _ = reader._get("upbit", "/v1/orders/chance")
+            chance[field].update(change)
+            reader.mutations["/v1/orders/chance"] = chance
+            with self.subTest(field=field, change=change), self.assertRaises(ValueError):
+                pre.observe_native_spot(reader, c, side="SELL")
+
+    def test_failed_or_wrong_currency_account_read_cannot_seal_market_receipt(self):
+        for provider in ("binance", "upbit"):
+            s = spec(provider)
+            for key, value in (("status", "AUTH_REFRESH_REQUIRED"), ("currency", "USD")):
+                reader = Reader(s)
+                initial = reader.observe_preparation(provider, s.symbol)
+                reader.observe_preparation = Mock(return_value={**initial, key: value})
+                with self.subTest(provider=provider, key=key), self.assertRaises(ValueError):
+                    pre.observe_native_spot(reader, s.artifact["executionSizing"]["quantityContract"], side="BUY")
+                self.assertFalse(reader.calls)
+
+    def test_native_sell_cannot_exceed_free_asset_even_with_larger_owned_position(self):
+        for provider in ("binance", "upbit"):
+            s = spec(provider)
+            receipt = observed(s, "SELL")
+            ctx = {**base.context(s.artifact["executionSizing"]), "asOf": receipt["asOf"],
+                   "quoteCurrency": receipt["currency"], "sourceArtifactHash": SHA, "portfolioHash": PH,
+                   "currentQuantityContract": receipt["currentQuantityContract"], "nativeMarketObservation": receipt,
+                   "actualFeeRate": receipt["feeRate"], "notionalReferencePrice": (receipt["marketReference"] or {}).get("price")}
+            for position, expected in (("1", "READY"), ("1.1", "BLOCKED")):
+                result = base.service.live_quantity(s, side="SELL", price="100" if provider == "binance" else "10000",
+                    allocation_weight=1, identity={"deploymentId":"deployment"}, context=ctx, position_quantity=position)
+                with self.subTest(provider=provider, position=position):
+                    self.assertEqual(expected, result["status"], result["reasons"])
+                    if expected == "BLOCKED":
+                        self.assertIsNone(result["quantityForSubmission"])
+                        self.assertIn("NATIVE_QUANTITY_FREE_ASSET_EXCEEDED", result["reasons"])
 
     def test_upbit_sell_fee_and_owned_buy_formed_precision_are_explicit(self):
         s=spec("upbit",0);o=observed(s,"SELL");self.assertEqual("0.0007",o["feeRate"]);self.assertEqual("OWNED_BUY_FORMED_QUANTITY_ONLY",o["currentQuantityContract"]["provenance"]["scope"])

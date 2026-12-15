@@ -244,13 +244,81 @@ class TransportTests(unittest.TestCase):
             if path=="/v1/orders/open":
                 self.assertIn(kwargs["query"]["state"], ("wait","watch"))
                 return ([],{})
-            return ({"market":{"state":"active"},"bid_account":{"balance":"99887766"},"ask_account":{"balance":"99"}},{})
+            return ({"market":{"id":"KRW-BTC","state":"active"},"bid_fee":"0.0005",
+                     "bid_account":{"currency":"KRW","balance":"99887766"},"ask_account":{"currency":"BTC","balance":"99"}},{})
         transport.request.side_effect=request
         reader=account.ReadOnlyBrokerReader({"UPBIT_ACCESS_KEY":"fixture-key","UPBIT_SECRET_KEY":"fixture-secret"},transport=transport)
         result=reader.read("upbit","KRW-BTC",side="BUY",quantity=account.Decimal("1"),limit_price=account.Decimal("2"))
         self.assertEqual({"wait","watch"}, {call.kwargs["query"]["state"] for call in transport.request.call_args_list if call.args[2] == "/v1/orders/open"})
         self.assertEqual("SYMBOL_NONE_OBSERVED",result["openOrders"]);self.assertEqual("WITHIN_OBSERVED_BALANCE",result["fundsCheck"])
         for secret in ("99887766","private-account","fixture-key","fixture-secret"):self.assertNotIn(secret,json.dumps(result))
+
+    def test_upbit_cash_funds_include_buy_fee_and_use_side_specific_rules(self):
+        transport = Mock()
+        chance = {"market": {"id": "KRW-BTC", "state": "active", "bid": {"min_total": "5000"},
+                             "ask": {"min_total": "7000"}, "max_total": "100000"},
+                  "bid_fee": "0.0005", "ask_fee": "0.0007",
+                  "bid_account": {"currency": "KRW", "balance": "5000", "locked": "500"},
+                  "ask_account": {"currency": "BTC", "balance": "1", "locked": "2"}}
+        transport.request.side_effect = lambda p, m, path, **kw: (chance if path == "/v1/orders/chance" else [], {})
+        reader = account.ReadOnlyBrokerReader({"UPBIT_ACCESS_KEY":"fixture-key","UPBIT_SECRET_KEY":"fixture-secret"}, transport=transport)
+        for read in (reader.read, reader.observe_preparation):
+            for cash, expected in (("5000", "INSUFFICIENT_OBSERVED_BALANCE"), ("5002.5", "WITHIN_OBSERVED_BALANCE")):
+                chance["bid_account"]["balance"] = cash
+                result = read("upbit", "KRW-BTC", side="BUY", quantity=account.Decimal(1), limit_price=account.Decimal(5000))
+                with self.subTest(method=read.__name__, cash=cash):
+                    self.assertEqual(expected, result["fundsCheck"])
+        result = reader.observe_preparation("upbit", "KRW-BTC", side="SELL", quantity=account.Decimal(2))
+        self.assertEqual("INSUFFICIENT_OBSERVED_BALANCE", result["fundsCheck"])
+        self.assertEqual("0.0007", result["feeRate"])
+        self.assertEqual("7000", result["constraints"]["minNotional"])
+        chance["ask_account"]["currency"] = "ETH"
+        result = reader.observe_preparation("upbit", "KRW-BTC", side="SELL", quantity=account.Decimal(1))
+        self.assertEqual("UNKNOWN", result["fundsCheck"])
+        self.assertIsNone(result["availableAssetQuantity"])
+
+    def test_spot_open_orders_auth_failure_does_not_report_enabled(self):
+        for provider, symbol in (("binance", "BTCUSDT"), ("upbit", "KRW-BTC")):
+            def request(p, method, path, **kwargs):
+                if path.endswith("/time"): return {"serverTime": 123}, {}
+                if path.endswith("/account"): return {"balances": [], "canTrade": True}, {}
+                if path.endswith("/accounts"): return [], {}
+                if path.endswith(("openOrders", "/open")): raise account.ReadFailure("AUTH_REFRESH_REQUIRED")
+                self.fail("should stop before more reads")
+            transport = Mock()
+            transport.request.side_effect = request
+            reader = account.ReadOnlyBrokerReader({"BINANCE_API_KEY":"fixture-key","BINANCE_API_SECRET":"fixture-secret",
+                "UPBIT_ACCESS_KEY":"fixture-key","UPBIT_SECRET_KEY":"fixture-secret"}, transport=transport)
+            for read in (reader.read, reader.observe_preparation):
+                with self.subTest(provider=provider, method=read.__name__):
+                    result = read(provider, symbol)
+                    self.assertEqual("AUTH_REFRESH_REQUIRED", result["status"])
+                    self.assertEqual("UNKNOWN", result["orderability"])
+                    self.assertEqual("UNKNOWN", result["fundsCheck"])
+
+    def test_binance_ignores_locked_assets_and_rejects_duplicate_or_unrelated_balances(self):
+        transport = Mock()
+        settings = {"BINANCE_API_KEY": "fixture-key", "BINANCE_API_SECRET": "fixture-secret"}
+        reader = account.ReadOnlyBrokerReader(settings, transport=transport)
+        market = {"symbol":"BTCUSDT", "status":"TRADING", "baseAsset":"BTC", "quoteAsset":"USDT"}
+        balances = [{"asset":"USDT", "free":"5", "locked":"100"}, {"asset":"BTC", "free":"0", "locked":"1"}]
+        def request(provider, method, path, **kwargs):
+            if path.endswith("/time"): return {"serverTime": 123}, {}
+            if path.endswith("/account"): return {"balances": balances, "canTrade": True}, {}
+            if path.endswith("/openOrders"): return [], {}
+            return {"symbols": [market]}, {}
+        transport.request.side_effect = request
+        def observe():
+            return reader.observe_preparation("binance", "BTCUSDT", side="BUY", quantity=account.Decimal(1), limit_price=account.Decimal(6))
+        self.assertEqual("INSUFFICIENT_OBSERVED_BALANCE", observe()["fundsCheck"])
+        market["isSpotTradingAllowed"] = False
+        self.assertEqual("BLOCKED", observe()["orderability"])
+        market["isSpotTradingAllowed"] = True
+        balances.append({"asset":"USDT", "free":"100"})
+        self.assertEqual("INVALID_ACCOUNT_RESPONSE", observe()["status"])
+        balances.pop()
+        market["baseAsset"] = "ETH"
+        self.assertIsNone(observe()["availableCash"])
 
     def test_binance_futures_empty_regular_orders_does_not_claim_no_algo_orders(self):
         transport=Mock()

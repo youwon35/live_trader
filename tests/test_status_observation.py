@@ -283,6 +283,14 @@ class StatusObservationTests(unittest.TestCase):
         ledger.seed_snapshot.assert_not_called()
         return ledger
 
+    def test_malformed_full_poll_revokes_the_old_account_observation(self):
+        for extra in ({}, {"accounts": None}, {"accounts": [None]}, {"accounts": [{"broker_id": "kis"}]}):
+            with self.subTest(extra=extra):
+                self.run_synthetic_poll({"positions": [], "events": [], **extra})
+                observation = broker_account_observation(state.STATE["broker_reconciliation"], "binance")
+                self.assertEqual("error", observation["lookup_status"])
+                self.assertFalse(observation["account_observation_fresh"])
+
     def test_snapshot_only_crypto_poll_never_claims_actual_execution_read(self):
         for broker_id, source in (("binance", "binance_account_poll"), ("binance-futures", "binance_futures_account_poll"), ("upbit", "upbit_accounts_poll")):
             with self.subTest(broker_id=broker_id):
@@ -441,7 +449,12 @@ class StatusObservationTests(unittest.TestCase):
                 state.STATE["execution_events"] = {"errors": []}
                 state.STATE["program_ledger"] = {}
                 self.run_synthetic_poll(result)
-                self.assertNotIn("binance", state.STATE["execution_events"]["broker_observations"])
+                observations = state.STATE["execution_events"]["broker_observations"]
+                if "accounts" not in result:
+                    self.assertEqual("error", observations["binance"]["status"])
+                    self.assertNotIn("observedAt", observations["binance"])
+                else:
+                    self.assertNotIn("binance", observations)
                 self.assertFalse(cached_preflight_reconciliation("binance", self.reconciliation, state.STATE["broker_reconciliation"],
                     state.STATE["execution_events"], state.STATE["program_ledger"])["summary"]["three_way_verified"])
 

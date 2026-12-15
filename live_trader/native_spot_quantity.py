@@ -152,6 +152,12 @@ def live_quantity(spec, *, side, price, allocation_weight, identity, context=Non
         if blocked["nativeEligibility"] != "VERIFIED":
             raise ValueError("NATIVE_QUANTITY_MARKET_CAPABILITY_OR_REFERENCE_UNPROVEN")
         quantity = decimal_value(model["quantity"], "quantity", positive=True)
+        if side == "SELL" and market_verified:
+            free = decimal_value(market_observation.get("availableAssetQuantity"), "observed free asset")
+            if context.get("availableAssetQuantity") is not None:
+                free = min(free, decimal_value(context["availableAssetQuantity"], "context free asset"))
+            if quantity > free:
+                raise ValueError("NATIVE_QUANTITY_FREE_ASSET_EXCEEDED")
         # OrderIntent currently carries float. Refuse lossy decimal transport.
         transported = float(quantity)
         if not Decimal(str(transported)) == quantity:
