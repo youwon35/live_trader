@@ -22,6 +22,52 @@ from trading_runtime.realtime_feeds import FeedSubscription, KisWebSocketClosedB
 
 
 class ExecutionStreamTest(unittest.TestCase):
+    def test_failed_subscription_closes_socket_before_reconnect(self) -> None:
+        with (
+            patch.dict("os.environ", {
+                "UPBIT_ACCESS_KEY": "stub", "UPBIT_SECRET_KEY": "stub",
+                "BINANCE_API_KEY": "stub", "BINANCE_API_SECRET": "stub",
+            }),
+            patch.object(execution_stream_module, "upbit_websocket_token", return_value="stub"),
+            patch.object(execution_stream_module, "binance_stream_subscription_params", return_value={}),
+        ):
+            manager = ExecutionStreamManager(Path("."))
+            for broker in ("upbit", "binance"):
+                with self.subTest(broker=broker):
+                    socket = Mock()
+                    socket.send.side_effect = ConnectionResetError("subscription failed")
+                    manager._status[broker] = {"running": True, "connected": False}
+                    stop = threading.Event()
+
+                    def stop_on_retry(_timeout: float) -> None:
+                        stop.set()
+                        socket.close.assert_called_once_with()
+
+                    with (
+                        patch("websocket.create_connection", return_value=socket),
+                        patch.object(stop, "wait", side_effect=stop_on_retry),
+                    ):
+                        manager._run(broker, stop)
+                    self.assertEqual(1, manager._status[broker]["reconnectCount"])
+                    self.assertIn("subscription failed", manager._status[broker]["lastError"])
+                    self.assertFalse(manager._status[broker]["connected"])
+                    socket.recv.assert_not_called()
+
+    def test_binance_socket_closes_on_disconnect_journal_error(self) -> None:
+        bridge = Mock()
+        bridge.on_disconnect.side_effect = OSError("journal unavailable")
+        manager = ExecutionStreamManager(Path("."), binance_functional_stream_bridge=bridge)
+        stop = threading.Event()
+        stop.set()
+        with (
+            patch.dict("os.environ", {"BINANCE_API_KEY": "stub", "BINANCE_API_SECRET": "stub"}),
+            patch.object(execution_stream_module, "binance_stream_subscription_params", return_value={}),
+            patch("websocket.create_connection") as create,
+            self.assertRaisesRegex(OSError, "journal unavailable"),
+        ):
+            manager._run_binance(stop)
+        create.return_value.close.assert_called_once_with()
+
     def test_private_and_market_kis_approval_calls_share_one_limiter(self) -> None:
         self.assertIs(
             execution_stream_module.GLOBAL_KIS_REST_LIMITERS,

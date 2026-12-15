@@ -699,10 +699,10 @@ class ExecutionStreamManager:
             header=[f"Authorization: Bearer {token}"],
             timeout=20,
         )
-        socket.send(json.dumps([{"ticket": f"live-trader-{uuid.uuid4()}"}, {"type": "myOrder"}, {"format": "DEFAULT"}]))
-        with self._lock:
-            self._status["upbit"].update({"connected": True, "lastError": ""})
         try:
+            socket.send(json.dumps([{"ticket": f"live-trader-{uuid.uuid4()}"}, {"type": "myOrder"}, {"format": "DEFAULT"}]))
+            with self._lock:
+                self._status["upbit"].update({"connected": True, "lastError": ""})
             while not stop_event.is_set():
                 try:
                     raw = socket.recv()
@@ -733,26 +733,26 @@ class ExecutionStreamManager:
             "wss://ws-api.binance.com:443/ws-api/v3",
             timeout=2 if bridge is not None else 20,
         )
-        request_id = str(uuid.uuid4())
-        params = binance_stream_subscription_params(api_key, api_secret)
-        socket.send(json.dumps({
-            "id": request_id,
-            "method": "userDataStream.subscribe.signature",
-            "params": params,
-        }))
-        subscription_confirmed = bridge is None
-        liveness_request_id = ""
-        liveness_sent_monotonic = 0.0
-        terminal_sent_id = ""
-        if bridge is None:
-            # Preserve the ordinary stream's existing status semantics.  The
-            # stricter ACK proof below exists only when the isolated
-            # functional bridge was explicitly installed.
-            with self._lock:
-                self._status["binance"].update(
-                    {"connected": True, "lastError": ""}
-                )
         try:
+            request_id = str(uuid.uuid4())
+            params = binance_stream_subscription_params(api_key, api_secret)
+            socket.send(json.dumps({
+                "id": request_id,
+                "method": "userDataStream.subscribe.signature",
+                "params": params,
+            }))
+            subscription_confirmed = bridge is None
+            liveness_request_id = ""
+            liveness_sent_monotonic = 0.0
+            terminal_sent_id = ""
+            if bridge is None:
+                # Preserve the ordinary stream's existing status semantics.  The
+                # stricter ACK proof below exists only when the isolated
+                # functional bridge was explicitly installed.
+                with self._lock:
+                    self._status["binance"].update(
+                        {"connected": True, "lastError": ""}
+                    )
             while not stop_event.is_set():
                 inbound_ticket = ""
                 terminal_ack: dict[str, Any] | None = None
@@ -935,11 +935,13 @@ class ExecutionStreamManager:
                     )
                     self._binance_functional_terminal_done = True
                     self._binance_functional_terminal_condition.notify_all()
-            if bridge is not None:
-                bridge.on_disconnect(
-                    "Binance user stream socket closed or reconnecting"
-                )
-            socket.close()
+            try:
+                if bridge is not None:
+                    bridge.on_disconnect(
+                        "Binance user stream socket closed or reconnecting"
+                    )
+            finally:
+                socket.close()
 
     def _run_binance_futures(self, stop_event: threading.Event) -> None:
         import websocket  # type: ignore[import-not-found]
