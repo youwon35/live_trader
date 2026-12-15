@@ -190,6 +190,88 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
         self.assertEqual(0, confirmation["quantity"])
         self.assertEqual(0, confirmation["fee"])
 
+    def test_market_buy_does_not_call_only_the_last_trade_a_complete_fill(self):
+        row = order()
+        row["broker_request"].update(order_type="MARKET", notional=200)
+        state.STATE["orders"] = [row]
+        final = report(units=1)
+        final["terminal_executed_quantity"] = "2"
+        state.apply_execution_events_to_local_orders([final])
+        self.assertEqual(("unknown", "reconcile_required", 1),
+                         (row["state"], row["queue_state"], row["filled_quantity"]))
+        self.assertEqual("unknown", final["state"])
+
+    def test_stale_poller_adds_to_committed_quantity_and_replay_refreshes_memory(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "live.sqlite"
+        ledger = ProgramLedger(path)
+        ledger.checkpoint_order_dispatch(order())
+        self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value.poll_execution_events.return_value = {
+            "broker_id": "binance", "accounts": [], "positions": [], "events": []}
+        self.enterContext(patch.object(state, "record_new_execution_traces"))
+        self.enterContext(patch.object(state, "notify_new_live_fills", return_value=0))
+        self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
+        first = report("PARTIALLY_FILLED", units=1)
+        final = report("FILLED", units=1, trade=4)
+        final["price"] = 200
+        for batch, status, quantity, average in (
+            ([first], "partially_filled", 1, 100),
+            ([final], "filled", 2, 150),
+            ([first, final], "filled", 2, 150),
+        ):
+            stale = order()
+            state.STATE["orders"] = [stale]
+            with patch.object(state, "PROGRAM_LEDGER", ProgramLedger(path)), patch.object(
+                state.LIVE_EXECUTION_STREAMS, "drain", return_value=batch
+            ):
+                state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+            for current in (stale, ledger.order_dispatch_rows()[0]):
+                self.assertEqual((status, quantity, average, quantity * .01),
+                                 tuple(current.get(k) for k in ("state","filled_quantity","average_fill_price","fee")))
+        self.assertEqual(2, len(ledger.execution_event_rows()))
+
+    def test_fill_before_http_ack_survives_delayed_pending_writer(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "live.sqlite"
+        ledger = ProgramLedger(path)
+        pending = dict(order(), state="dispatch_pending", queue_state="reconcile_required", broker_order_id="-")
+        ledger.checkpoint_order_dispatch(pending)
+        self.enterContext(patch.object(state, "PROGRAM_LEDGER", ProgramLedger(path)))
+        self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value.poll_execution_events.return_value = {
+            "broker_id": "binance", "accounts": [], "positions": [], "events": []}
+        self.enterContext(patch.object(state, "record_new_execution_traces"))
+        self.enterContext(patch.object(state, "notify_new_live_fills", return_value=0))
+        self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
+        with patch.object(state.LIVE_EXECUTION_STREAMS, "drain", return_value=[report()]):
+            state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+        self.assertEqual("filled", ledger.order_dispatch_rows()[0]["state"])
+        self.assertFalse(ledger.update_order_dispatch(order(), pending_only=True))
+        self.assertEqual(2, ledger.order_dispatch_rows()[0]["filled_quantity"])
+
+    def test_fill_in_gap_between_saved_ack_and_local_publication_matches_only_by_exact_client_key(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "live.sqlite"
+        ledger = ProgramLedger(path)
+        original = order()
+        ledger.checkpoint_order_dispatch(original)
+        self.enterContext(patch.object(state, "PROGRAM_LEDGER", ledger))
+        self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value.poll_execution_events.return_value = {
+            "broker_id": "binance", "accounts": [], "positions": [], "events": []}
+        self.enterContext(patch.object(state, "record_new_execution_traces"))
+        self.enterContext(patch.object(state, "notify_new_live_fills", return_value=0))
+        self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
+        unrelated = dict(report(trade=88), order_id="other")
+        for event, expected in ((unrelated, False), (report(), True)):
+            with patch.object(state.LIVE_EXECUTION_STREAMS, "drain", return_value=[event]):
+                state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+            self.assertEqual(expected, state._use_committed_execution(original))
+        self.assertEqual(("filled", 2), (original["state"],original["filled_quantity"]))
+
+    def test_quote_buy_exceeding_budget_preserves_observation_for_review(self):
+        row = order()
+        row["broker_request"].update(order_type="MARKET", notional=150)
+        state.STATE["orders"] = [row]
+        state.apply_execution_events_to_local_orders([report(units=2)])
+        self.assertEqual(("unknown", "reconcile_required", 2),
+                         (row["state"], row["queue_state"], row["filled_quantity"]))
+
     def test_polled_partial_and_final_survive_reopening_the_dispatch_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "live.sqlite"

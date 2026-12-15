@@ -606,6 +606,32 @@ class OrderDispatchSafetyTest(unittest.TestCase):
             "json": {"output": {"ODNO": "KIS-ACK-1", "ORD_DT": "20260809", "KRX_FWDG_ORD_ORGNO": "001"}},
         }
 
+    def test_fill_committed_by_another_worker_beats_a_delayed_http_ack(self):
+        def send(payload):
+            other = ProgramLedger(self.ledger_path)
+            found = other.order_dispatch_for_idempotency_key(payload["identifier"])
+            self.assertEqual("dispatch_pending", found["state"])
+            fill = dict(event_id="early", broker_id="kis", broker_order_id="KIS-ACK-1",
+                        order_id=found["order_id"], symbol="005930", side="BUY", quantity=1,
+                        price=69999, fee=10, state="filled")
+            found.update(broker_order_id="KIS-ACK-1", last_execution_event_id="early",
+                         state="filled", queue_state="completed", filled_quantity=1,
+                         average_fill_price=69999, fee=10, reason="broker-filled")
+            other.record_execution_events([fill], order_updates=[found])
+            return self._accepted_reply()
+
+        with patch.object(state, "LiveBrokerRouter") as router:
+            router.return_value.place_order.side_effect = send
+            result = self.submit_with_passing_gate(self.intent(target_revision=971))
+        router.return_value.place_order.assert_called_once()
+        self.assertTrue(result["ok"], result.get("reason"))
+        for row in (result["order"], self.ledger.order_dispatch_rows()[0]):
+            self.assertEqual(("filled", 1, 69999, 10), tuple(row.get(k) for k in
+                             ("state", "filled_quantity", "average_fill_price", "fee")))
+        managed = state.LIVE_OMS.orders[result["order"]["oms_order_id"]]
+        self.assertEqual(("FILLED", 1, 69999, 10),
+                         (managed.status, managed.filled_quantity, managed.average_fill_price, managed.fee))
+
     def test_locked_dispatch_db_does_not_verify_an_older_empty_checkpoint(self):
         state.RECOVERY_JOURNAL.save({"orders": []}, reason="before-submit")
         self.ledger.checkpoint_order_dispatch({

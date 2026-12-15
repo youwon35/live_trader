@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Iterable, Mapping
 
 from .binance_cash_transfer_evidence import (
@@ -2272,6 +2272,7 @@ class ProgramLedger:
 
     def update_order_dispatch(
         self, order: dict[str, Any], *, expected_before_cancel: dict[str, Any] | None = None,
+        pending_only: bool = False,
     ) -> bool:
         """Persist the post-dispatch state; never creates missing evidence."""
 
@@ -2311,6 +2312,7 @@ class ProgramLedger:
                 SET broker_order_id = ?, state = ?, updated_at = ?,
                     order_json = ?
                 WHERE order_id = ? AND idempotency_key = ?
+                  AND (? = 0 OR state = 'dispatch_pending')
                 """,
                 (
                     str(order.get("broker_order_id") or ""),
@@ -2323,6 +2325,7 @@ class ProgramLedger:
                     ),
                     order_id,
                     idempotency_key,
+                    int(pending_only),
                 ),
             )
         return cursor.rowcount == 1
@@ -2452,11 +2455,12 @@ class ProgramLedger:
     def order_dispatch_for_idempotency_key(
         self,
         idempotency_key: str,
+        *, connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any] | None:
         normalized = str(idempotency_key or "").strip()
         if not normalized:
             return None
-        with self.connection() as conn:
+        with (nullcontext(connection) if connection is not None else self.connection()) as conn:
             row = conn.execute(
                 """
                 SELECT order_id, idempotency_key, broker_id, broker_order_id,
@@ -2532,7 +2536,9 @@ class ProgramLedger:
             ).fetchall()
         return [json.loads(row["payload_json"]) for row in rows]
 
-    def existing_execution_event_ids(self, event_ids: list[str]) -> set[str]:
+    def existing_execution_event_ids(
+        self, event_ids: list[str], *, connection: sqlite3.Connection | None = None,
+    ) -> set[str]:
         unique_ids = list(dict.fromkeys(str(item) for item in event_ids if str(item)))
         if not unique_ids:
             return set()
@@ -2545,7 +2551,7 @@ class ProgramLedger:
         }
         lookup = set(unique_ids) | {base for base, _ in legacy.values()}
         placeholders = ",".join("?" for _ in lookup)
-        with self.connection() as conn:
+        with (nullcontext(connection) if connection is not None else self.connection()) as conn:
             rows = conn.execute(
                 f"SELECT event_id, symbol FROM execution_events WHERE event_id IN ({placeholders})",
                 tuple(lookup),
@@ -2761,6 +2767,7 @@ class ProgramLedger:
         events: list[dict[str, Any]],
         *,
         order_updates: Iterable[dict[str, Any]] = (),
+        connection: sqlite3.Connection | None = None,
     ) -> int:
         """Commit event deduplication and the corresponding restart state together."""
         prepared: list[tuple[str, str, str, str, str, str, float, float, str, str, str, str]] = []
@@ -2791,7 +2798,7 @@ class ProgramLedger:
                     json.dumps(event, ensure_ascii=False, sort_keys=True),
                 )
             )
-        with self.connection() as conn:
+        with (nullcontext(connection) if connection is not None else self.connection()) as conn:
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO execution_events

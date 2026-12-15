@@ -12,7 +12,7 @@ from threading import RLock
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from urllib.parse import urlparse
 
 from live_trader.status_observation import completed_broker_poll_observations, broker_execution_read_coverage
@@ -106,7 +106,7 @@ class DisplayOnlyRefreshTests(unittest.TestCase):
               "completed_broker_poll_observations": completed_broker_poll_observations, "broker_execution_read_coverage": broker_execution_read_coverage,
               "STATE": {"program_ledger": {}, "account_configuration_revision": 1}, "LiveBrokerRouter": Mock(),
               "ACCOUNT_OBSERVATION_LOCK": RLock(), "os": os,
-              "LIVE_EXECUTION_STREAMS": Mock(), "PROGRAM_LEDGER": Mock(), "ORDER_DIAGNOSTICS": Mock()}
+              "LIVE_EXECUTION_STREAMS": Mock(), "PROGRAM_LEDGER": MagicMock(), "ORDER_DIAGNOSTICS": Mock()}
         ns["LIVE_EXECUTION_STREAMS"].drain.return_value = []
         ns["PROGRAM_LEDGER"].existing_execution_event_ids.return_value = set()
         ns["PROGRAM_LEDGER"].record_execution_events.return_value = 1
@@ -123,6 +123,9 @@ class DisplayOnlyRefreshTests(unittest.TestCase):
         poll = isolated_function("live_trader/state.py", "_poll_execution_events_unlocked", ns)
         poll("upbit", force_snapshot=True, include_snapshot=False, display_only=True)
         ns["PROGRAM_LEDGER"].record_execution_events.assert_called_once()
+        transaction = ns["PROGRAM_LEDGER"].connection.return_value.__enter__.return_value
+        transaction.execute.assert_called_once_with("BEGIN IMMEDIATE")
+        self.assertIs(transaction, ns["PROGRAM_LEDGER"].record_execution_events.call_args.kwargs["connection"])
         queued, snapshots, revision = ns["ORDER_DIAGNOSTICS"].schedule.call_args.args
         self.assertEqual((["fill-one"], {"upbit"}, 1), ([item["event_id"] for item in queued], snapshots, revision))
         ns["automatic_live_promotion_sweep"].assert_not_called()

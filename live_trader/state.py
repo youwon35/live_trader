@@ -15228,6 +15228,7 @@ def execution_event_increment(
         raw,
         "cumulative_quantity",
     )
+    recover_gap = False
     if cumulative_quantity_value not in {None, ""}:
         cumulative_quantity = max(
             0.0,
@@ -15237,8 +15238,16 @@ def execution_event_increment(
             cumulative_quantity,
             previous_quantity,
         )
-        if quantity_mode == "cumulative":
+        # A reconnect can deliver the second MyOrder trade before the first.
+        # Only a cumulative price can value the missing units in that case.
+        recover_gap = event.get("broker_id") == "upbit" and (
+            quantity_mode == "delta" and watermark_delta > quantity
+            and not math.isclose(watermark_delta, quantity, rel_tol=1e-12)
+        )
+        if quantity_mode == "cumulative" or recover_gap:
             quantity = watermark_delta
+            if recover_gap:
+                price = 0.0
             cumulative_average_price = max(
                 0.0,
                 safe_float(
@@ -15285,7 +15294,7 @@ def execution_event_increment(
         )
         fee = (
             fee_watermark_delta
-            if fee_mode == "cumulative"
+            if fee_mode == "cumulative" or recover_gap
             else min(fee, fee_watermark_delta)
         )
 
@@ -15299,16 +15308,25 @@ def execution_event_increment(
     return quantity, price, fee
 
 
-def _expected_order_units(order: dict[str, Any], managed: Any) -> float | None:
-    """Use the submitted units, not an approximate quantity from a cash budget."""
+def _quote_order_budget(order: dict[str, Any]) -> float | None:
     request = order.get("broker_request")
     request = request if isinstance(request, dict) else {}
     broker = str(order.get("broker_id") or request.get("broker_id") or "").lower()
     kind = str(request.get("order_type") or "").upper()
     side = str(request.get("side") or order.get("side") or "").upper()
-    if side == "BUY" and ((broker == "upbit" and kind == "PRICE")
-                          or (broker == "binance" and kind == "MARKET")):
+    if side == "BUY" and broker == "upbit" and kind == "PRICE":
+        return safe_float(request.get("price"), 0.0)
+    if side == "BUY" and broker == "binance" and kind == "MARKET":
+        return safe_float(request.get("notional"), 0.0)
+    return None
+
+
+def _expected_order_units(order: dict[str, Any], managed: Any) -> float | None:
+    """Use the submitted units, not an approximate quantity from a cash budget."""
+    if _quote_order_budget(order) is not None:
         return None
+    request = order.get("broker_request")
+    request = request if isinstance(request, dict) else {}
     quantity = safe_float(
         managed.intent.quantity if managed is not None else request.get("quantity", request.get("qty")),
         0.0,
@@ -15316,11 +15334,73 @@ def _expected_order_units(order: dict[str, Any], managed: Any) -> float | None:
     return quantity if math.isfinite(quantity) and quantity > 0 else None
 
 
+def _record_quote_execution(oms, managed, order, *, complete):
+    """A quote-sized order's original intent contains only an estimate of units."""
+    quantity = safe_float(order.get("filled_quantity"), 0.0)
+    average = safe_float(order.get("average_fill_price"), 0.0)
+    fee = safe_float(order.get("fee"), 0.0)
+    if (not all(math.isfinite(n) for n in (quantity, average, fee))
+            or quantity <= 0 or average <= 0 or quantity < managed.filled_quantity or fee < managed.fee):
+        raise ValueError("Invalid quote execution totals")
+    oms.transition(managed.order_id, "FILLED" if complete else "PARTIALLY_FILLED",
+                   "quote budget execution", {"filledQuantity": quantity, "averageFillPrice": average,
+                                              "fee": fee, "brokerOrderId": order.get("broker_order_id")})
+    managed.filled_quantity, managed.average_fill_price, managed.fee = quantity, average, fee
+    managed.broker_order_id = order.get("broker_order_id") or managed.broker_order_id
+
+
+def _refresh_managed_execution(oms, order):
+    """Bring an older in-process OMS up to the journal before adding a delta."""
+    managed = oms.orders.get(order.get("oms_order_id"))
+    if managed is None or managed.terminal:
+        return
+    filled = safe_float(order.get("filled_quantity"), 0.0)
+    fee = safe_float(order.get("fee"), 0.0)
+    if filled <= managed.filled_quantity and fee <= managed.fee:
+        return
+    if managed.status != "UNKNOWN":
+        oms.mark_unknown(managed.order_id, "refresh from committed execution journal")
+    if _quote_order_budget(order) is not None:
+        status = order.get("state")
+        _record_quote_execution(oms, managed, order, complete=status == "filled")
+        if status in {"canceled", "expired", "unknown"}:
+            oms.transition(managed.order_id, status.upper(), "committed broker outcome")
+        order["oms_status"] = managed.status
+        return
+    oms.reconcile_unknown(managed.order_id, {
+        "brokerOrderId": order.get("broker_order_id"), "filledQuantity": filled,
+        "averageFillPrice": order.get("average_fill_price"), "fee": fee,
+        "status": {"canceled": "CANCELED", "expired": "EXPIRED"}.get(order.get("state"), ""),
+    })
+    if managed.filled_quantity != filled or managed.fee != fee:
+        raise ValueError("Committed fills and local OMS disagree")
+    order["oms_status"] = managed.status
+
+
+def _use_committed_execution(order):
+    """Recover an execution that arrived while its request was still in flight."""
+    current = PROGRAM_LEDGER.order_dispatch_for_idempotency_key(order["idempotency_key"])
+    if (not current or current.get("order_id") != order.get("order_id")
+            or current.get("broker_id") != order.get("broker_id")
+            or not current.get("last_execution_event_id")):
+        return False
+    if order.get("broker_order_id") not in (None, "", "-", current.get("broker_order_id"),
+                                            order["idempotency_key"]):
+        raise ValueError("Broker acknowledgement conflicts with the committed execution")
+    order.update(current)
+    _refresh_managed_execution(LIVE_OMS, order)
+    managed = LIVE_OMS.orders.get(order.get("oms_order_id"))
+    if managed is not None:
+        order["oms_status"] = managed.status
+    return True
+
+
 def apply_execution_events_to_local_orders(
     events: list[dict[str, Any]],
     existing_event_ids: set[str] | None = None,
     *,
     staged: dict[int, tuple[dict[str, Any], dict[str, Any], Any]] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> int:
     """Advance the local order/OMS state from deduplicated broker events."""
 
@@ -15328,29 +15408,59 @@ def apply_execution_events_to_local_orders(
     # The poller must not publish an in-memory fill before SQLite commits its
     # event id. Stage only affected orders, retaining the original OMS intent.
     oms = LIVE_OMS if staged is None else OrderManagementSystem()
+    pending_by_key = {}
     updated = 0
     for event in events:
         event_id = str(event.get("event_id") or "").strip()
-        if not event_id or event_id in known_event_ids:
+        if not event_id or (event_id in known_event_ids and connection is None):
             continue
-        known_event_ids.add(event_id)
         matches = _matching_execution_orders(event)
+        # A stream fill can arrive before the HTTP call returns and before
+        # the submitting process publishes the order to the UI. Only use
+        # the exact client key, never infer a match from the instrument.
+        if not matches and connection is not None:
+            client_key = str(event.get("order_id") or "").strip()
+            if client_key and client_key != "-":
+                if client_key not in pending_by_key:
+                    pending_by_key[client_key] = PROGRAM_LEDGER.order_dispatch_for_idempotency_key(
+                        client_key, connection=connection,
+                    )
+                pending = pending_by_key[client_key]
+                if (pending and pending.get("state") in {"dispatch_pending", "unknown", "acknowledged", "partially_filled"}
+                        and execution_event_matches_local_order(event, pending)):
+                    matches = [pending]
         if len(matches) != 1:
             continue
         order = matches[0]
         if staged is not None:
             key = id(order)
             if key not in staged:
-                staged[key] = (order, dict(order), oms)
+                revised = dict(order)
+                dispatch_key = order.get("idempotency_key")
+                in_flight = pending_by_key.get(dispatch_key) is order
+                if connection is not None and dispatch_key and not in_flight:
+                    current = PROGRAM_LEDGER.order_dispatch_for_idempotency_key(dispatch_key, connection=connection)
+                    if current:
+                        if (current.get("order_id") != order.get("order_id")
+                                or not execution_event_matches_local_order(event, current)):
+                            raise ValueError("Dispatch identity changed while matching an execution")
+                        revised.update(current)
+                staged[key] = (order, revised, oms)
                 oms_id = str(order.get("oms_order_id") or "")
-                if oms_id in LIVE_OMS.orders:
+                if not in_flight and oms_id in LIVE_OMS.orders:
                     staged_order = copy(LIVE_OMS.orders[oms_id])
                     staged_order.events = list(staged_order.events)
                     oms.orders[oms_id] = staged_order
+                    _refresh_managed_execution(oms, revised)
             order = staged[key][1]
+            if not execution_event_matches_local_order(event, order):
+                continue
             if order.get("trace_id"):
                 event["trace_id"] = order["trace_id"]
                 event["strategy_id"] = str(order.get("strategy_id") or "")
+        if event_id in known_event_ids:
+            continue
+        known_event_ids.add(event_id)
         broker_order_id = str(
             event.get("broker_order_id")
             or order.get("broker_order_id")
@@ -15481,6 +15591,10 @@ def apply_execution_events_to_local_orders(
             previous_quantity = prior_units
             expected = _expected_order_units(order, managed)
             reported = previous_quantity + (quantity if has_fill_delta else 0.0)
+            # The last trade is a delta even for quote-sized buys.
+            missing_terminal_units = reported_terminal is not None and not math.isclose(
+                safe_float(reported_terminal, -1), reported, rel_tol=1e-12
+            )
             # Never truncate a contradictory execution to the remaining
             # quantity and call it a completed order.
             excess = (expected is not None and reported > expected
@@ -15498,6 +15612,10 @@ def apply_execution_events_to_local_orders(
                     previous_notional + quantity * price
                 ) / next_quantity
                 order["fee"] = safe_float(order.get("fee"), 0.0) + fee
+            budget = _quote_order_budget(order)
+            spent = safe_float(order.get("average_fill_price"), 0.0) * reported
+            budget_exceeded = (budget is not None and budget > 0 and spent > budget
+                               and not math.isclose(spent, budget, rel_tol=1e-10))
             if managed is not None:
                 try:
                     if managed.status == "SUBMITTING" and broker_order_id:
@@ -15511,7 +15629,10 @@ def apply_execution_events_to_local_orders(
                         - managed.filled_quantity,
                     )
                     applied_quantity = min(quantity, remaining)
-                    if has_fill_delta and applied_quantity > 0:
+                    if budget is not None and reported > 0 and (has_fill_delta or final_fill):
+                        _record_quote_execution(oms, managed, order,
+                                                complete=final_fill and not missing_terminal_units and not budget_exceeded)
+                    elif has_fill_delta and applied_quantity > 0:
                         managed = oms.apply_fill(
                             oms_order_id,
                             quantity=applied_quantity,
@@ -15524,8 +15645,9 @@ def apply_execution_events_to_local_orders(
                 order["filled_quantity"] = managed.filled_quantity
                 order["average_fill_price"] = managed.average_fill_price
                 order["fee"] = managed.fee
-            fill_quantity_mismatch = excess or (final_fill and (
-                (managed is not None and managed.status != "FILLED")
+            fill_quantity_mismatch = excess or budget_exceeded or (final_fill and (
+                missing_terminal_units
+                or (managed is not None and managed.status != "FILLED")
                 or (managed is None and (reported <= 0 or not math.isfinite(reported)
                     or (expected is not None and not math.isclose(reported, expected, rel_tol=1e-10))))
             ))
@@ -16736,27 +16858,28 @@ def _poll_execution_events_unlocked(
             )
         record_connectivity_state("broker_api", selected_broker, healthy=True)
     events = deduplicate_execution_events(events)
-    existing_event_ids = PROGRAM_LEDGER.existing_execution_event_ids([
-        str(event.get("event_id") or "") for event in events
-    ])
-    new_events = [
-        event
-        for event in events
-        if str(event.get("event_id") or "") not in existing_event_ids
-    ]
     with ACCOUNT_OBSERVATION_LOCK:
         if account_revision != STATE["account_configuration_revision"]:
             return _account_switch_interrupted_poll(include_snapshot)
         staged = {}
-        local_order_updates = apply_execution_events_to_local_orders(
-            new_events, existing_event_ids, staged=staged,
-        )
         try:
-            if staged:
-                recorded = PROGRAM_LEDGER.record_execution_events(
-                    new_events, order_updates=(item for _, item, _ in staged.values())
-                )
+            if events:
+                # All network reads are complete. Serialize the deduplication
+                # check, current dispatch read and fill write across processes.
+                with PROGRAM_LEDGER.connection() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    existing_event_ids = PROGRAM_LEDGER.existing_execution_event_ids(
+                        [str(event.get("event_id") or "") for event in events], connection=connection,
+                    )
+                    new_events = [event for event in events if event.get("event_id") not in existing_event_ids]
+                    local_order_updates = apply_execution_events_to_local_orders(
+                        events, existing_event_ids, staged=staged, connection=connection,
+                    )
+                    recorded = PROGRAM_LEDGER.record_execution_events(
+                        new_events, order_updates=(item for _, item, _ in staged.values()), connection=connection,
+                    )
             else:
+                existing_event_ids, new_events, local_order_updates = set(), [], 0
                 recorded = PROGRAM_LEDGER.record_execution_events(new_events)
         except (sqlite3.Error, OSError, TypeError, ValueError):
             # The broker may already have executed the order. Do not allow
@@ -24583,7 +24706,7 @@ def dispatch_live_order_with_checkpoint(
             if not session_id:
                 return _block_managed_order_before_dispatch(order, managed_order, "SHARED_CASH_COORDINATION_OWNER_MISSING")
             order["coordination_owner_id"] = "live-runtime:" + session_id
-            if not PROGRAM_LEDGER.update_order_dispatch(order):
+            if not PROGRAM_LEDGER.update_order_dispatch(order, pending_only=True):
                 return _block_managed_order_before_dispatch(order, managed_order, "SHARED_CASH_COORDINATION_OWNER_CHECKPOINT_FAILED")
 
         # Re-read the shared permit, today's live activation, the current
@@ -25132,7 +25255,14 @@ def dispatch_live_order_with_checkpoint(
     finally:
         order["updated_at"] = now_text()
         try:
-            terminal_saved = PROGRAM_LEDGER.update_order_dispatch(order)
+            terminal_saved = PROGRAM_LEDGER.update_order_dispatch(order, pending_only=True)
+            if not terminal_saved:
+                # The broker stream may already have advanced this dispatch.
+                # A delayed acknowledgement or timeout cannot undo that fill.
+                if _use_committed_execution(order):
+                    terminal_saved = True
+                    ok = order["state"] in {"filled", "partially_filled", "acknowledged"}
+                    reason = str(order.get("reason") or "broker-execution-observed")
         except (OSError, sqlite3.Error, ValueError):
             terminal_saved = False
         if not terminal_saved:
@@ -25619,8 +25749,21 @@ def submit_order_intent(
             "Rollout evidence",
             f"주문 게이트 evidence 저장 실패: {str(exc)[:240]}",
         )
-    STATE["orders"].insert(0, order)
-    STATE["orders"] = _recent_and_unresolved_orders(STATE["orders"])
+    with ACCOUNT_OBSERVATION_LOCK:
+        # Close the gap between saving the HTTP result and publishing the
+        # local row. The stream can have committed a fill during either step.
+        if (not dry_run and order.get("state") in {"acknowledged", "unknown", "partially_filled"}
+                and order.get("broker_request") and order.get("idempotency_key")):
+            try:
+                if _use_committed_execution(order):
+                    ok = order["state"] in {"filled", "partially_filled", "acknowledged"}
+                    reason = str(order.get("reason") or "broker-execution-observed")
+            except (OSError, sqlite3.Error, ValueError):
+                STATE["new_entries_blocked"] = True
+                ok, reason = False, "dispatch-terminal-checkpoint-failed"
+                order.update(state="unknown", queue_state="reconcile_required", reason=reason)
+        STATE["orders"].insert(0, order)
+        STATE["orders"] = _recent_and_unresolved_orders(STATE["orders"])
     trace_index = STATE.setdefault("order_trace_index", {})
     if not isinstance(trace_index, dict):
         trace_index = {}

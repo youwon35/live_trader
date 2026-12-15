@@ -69,12 +69,49 @@ class TerminalExecutionTests(unittest.TestCase):
             self.assertEqual(360, sum(e["quantity"] * e["price"] for e in events))
             self.assertEqual(3, sum(e["raw"]["fee"] for e in events))
 
+    def test_out_of_order_trade_recovers_skipped_quantity_and_cost_from_totals(self):
+        row = self.make_order(managed=True)
+        second = upbit("trade", trade_uuid="second", volume=1, price=200, executed_volume=2,
+                       remaining_volume=3, avg_price=150, paid_fee=3, trade_fee=2)
+        first = upbit("trade", trade_uuid="first", volume=1, price=100, executed_volume=1,
+                      remaining_volume=4, avg_price=100, paid_fee=1, trade_fee=1)
+        state.apply_execution_events_to_local_orders([second, first])
+        self.assertEqual(("partially_filled", 2, 150, 3),
+                         tuple(row.get(k) for k in ("state", "filled_quantity", "average_fill_price","fee")))
+        self.assertEqual((0, 0), (first["quantity"], first["fee"]))
+        self.assertTrue(state.LIVE_OMS.verify_event_chain(row["oms_order_id"]))
+
+    def test_quantity_gap_with_no_average_waits_for_cumulative_recovery(self):
+        row = self.make_order()
+        late = upbit("trade", trade_uuid="second", volume=1, price=200, executed_volume=2,
+                     remaining_volume=3, trade_fee=2, paid_fee=3)
+        state.apply_execution_events_to_local_orders([late])
+        self.assertEqual(("unknown", "reconcile_required"), (row["state"], row["queue_state"]))
+        self.assertEqual((0, 0), (late["quantity"], late["fee"]))
+        state.apply_execution_events_to_local_orders([upbit("cancel", executed_volume=2, avg_price=150, paid_fee=3)])
+        self.assertEqual(("canceled", 2, 150, 3),
+                         tuple(row.get(k) for k in ("state","filled_quantity","average_fill_price","fee")))
+
     def test_unpriced_cumulative_cancel_never_invents_a_fill_from_the_order_limit(self):
         row = self.make_order()
         event = upbit("cancel", executed_volume=3, price=180, paid_fee=3)
         state.apply_execution_events_to_local_orders([event])
         self.assertEqual(("unknown", "reconcile_required"), (row["state"],row["queue_state"]))
         self.assertEqual(0, event["quantity"])
+
+    def test_cash_budget_does_not_cap_actual_units_at_the_pretrade_estimate(self):
+        for actual in (4, 6):
+            with self.subTest(units=actual):
+                state.LIVE_OMS = state.OrderManagementSystem()
+                row = self.make_order(managed=True)
+                row["broker_request"].update(order_type="PRICE", price=600)
+                done = upbit("done", executed_volume=actual, avg_price=600 / actual, paid_fee=0.3)
+                state.apply_execution_events_to_local_orders([done])
+                self.assertEqual(("filled", actual, 0.3),
+                                 tuple(row.get(k) for k in ("state","filled_quantity","fee")))
+                managed = state.LIVE_OMS.orders[row["oms_order_id"]]
+                self.assertEqual(("FILLED", actual, 0.3), (managed.status, managed.filled_quantity, managed.fee))
+                self.assertTrue(state.LIVE_OMS.verify_event_chain(managed.order_id))
 
     def test_unpriced_completion_does_not_book_the_cash_budget_as_a_unit_price(self):
         for prior in (0, 1):
