@@ -387,7 +387,8 @@ class KisEquityOperationalTests(unittest.TestCase):
             report = json.loads(raw_report)
             final_summary = {key: value for key, value in report["reconciliation"].items() if key != "asOf"}
             self.assertEqual(final_summary, {"status": "VERIFIED", "scope": "KIS_OWNED_ORDERS", "filledCount": 1,
-                                             "openOrderCount": 0, "partialFillCount": 0, "unknownCount": 0})
+                                             "openOrderCount": 0, "partialFillCount": 0, "unknownCount": 0,
+                                             "terminalPartialFillCount": 1})
             self.assertEqual(report["protection"], {"status": "UNAVAILABLE", "scope": "KIS_OWNED_ORDERS"})
             self.assertEqual(report["account"], {"status": "UNAVAILABLE"})
             for private in (*[SETTINGS[key] for key in ("KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCOUNT_NO")],

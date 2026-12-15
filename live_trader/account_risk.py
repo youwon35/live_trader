@@ -5,6 +5,7 @@ import math
 import os
 from collections import Counter
 from datetime import datetime
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -130,12 +131,13 @@ def update_account_risk_budget(
         )
         if not same_day:
             starting_equity = equity
-        pnl = equity - starting_equity
-        pnl_pct = (
-            (pnl / starting_equity) * 100.0
-            if starting_equity > 0
-            else 0.0
-        )
+        # Decimal prices at a loss limit (e.g. 100 -> 99.9) must trip it exactly.
+        with localcontext() as ctx:
+            ctx.prec = 50
+            start = Decimal(str(starting_equity))
+            change = Decimal(str(equity)) - start
+            pnl = float(change)
+            pnl_pct = float(change * 100 / start) if start > 0 else 0.0
         previous_minimum = (
             _number(previous.get("minimum_daily_pnl_pct"))
             if same_day

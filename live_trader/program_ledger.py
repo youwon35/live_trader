@@ -2270,7 +2270,9 @@ class ProgramLedger:
                 }
         return {"created": True, "order": dict(order)}
 
-    def update_order_dispatch(self, order: dict[str, Any]) -> bool:
+    def update_order_dispatch(
+        self, order: dict[str, Any], *, expected_before_cancel: dict[str, Any] | None = None,
+    ) -> bool:
         """Persist the post-dispatch state; never creates missing evidence."""
 
         order_id = str(order.get("order_id") or "").strip()
@@ -2279,6 +2281,30 @@ class ProgramLedger:
             return False
         updated_at = str(order.get("updated_at") or now_text())
         with self.connection() as conn:
+            if expected_before_cancel is not None:
+                # Fence both sides of the cancel socket across processes. Never
+                # hold SQLite open over HTTP or regress an intervening fill.
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM order_dispatch_journal WHERE order_id=? AND idempotency_key=?",
+                    (order_id, idempotency_key),
+                ).fetchone()
+                if row is None:
+                    return False
+                current = self._dispatch_order_from_row(row)
+                if any(current.get(key) != expected_before_cancel.get(key) for key in (
+                    "order_id", "idempotency_key", "broker_id", "broker_order_id", "broker_order_key",
+                    "state", "queue_state", "cancel_request_id", "filled_quantity", "last_execution_event_id",
+                    "cancel_requested_at", "cancel_acknowledged_at", "symbol", "dry_run",
+                )):
+                    return False
+                # Preserve independently verified account and execution data.
+                for key in ("state", "queue_state", "reason", "cancel_request_id", "cancel_requested_at",
+                            "cancel_acknowledged_at", "cancel_error_type", "broker_cancel_response",
+                            "updated_at", "next_retry_at", "oms_status", "reconciliation_warning"):
+                    if key in order:
+                        current[key] = order[key]
+                order = current
             cursor = conn.execute(
                 """
                 UPDATE order_dispatch_journal

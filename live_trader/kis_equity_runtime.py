@@ -178,8 +178,9 @@ class NativeEquityRuntime:
         started = datetime.now(timezone.utc)
         summary = {"status": "UNKNOWN"}
         try:
-            count, distinct_filled_orders = self._sync_owned_fills(scope)
+            count, distinct_filled_orders, terminal_partials = self._sync_owned_fills(scope)
             summary = {"status": "VERIFIED", "filledCount": distinct_filled_orders,
+                       "terminalPartialFillCount": terminal_partials,
                        "openOrderCount": 0, "partialFillCount": 0, "unknownCount": 0}
             return count
         except KisOwnedOrderPending as pending:
@@ -205,6 +206,7 @@ class NativeEquityRuntime:
         else:rows=self.dispatch_reader()
         if not isinstance(rows,list) or len(rows)>=1000000:raise ValueError('KIS_V2_COMPLETE_DISPATCH_LEDGER_REQUIRED')
         members={s.strategy_instance_id:s for s in self.specs};official={};receipts=[];verified=[]
+        terminal_partials=set()
         scoped_rows = [row for row in rows if (row.get('metadata') or {}).get('deployment_id') == self.deployment_id]
         for row in scoped_rows:
             metadata=row.get('metadata') or {}
@@ -226,9 +228,12 @@ class NativeEquityRuntime:
                     raise ValueError('KIS_IDENTITY_DURABLE_VERIFIED_ACK_REREAD_REQUIRED')
                 row=recovered;day=row['order_date']
             identity=terminal_identity(scope,spec,row)
+            ordered=decimal_value(metadata['native_quantity_model']['quantity'],'ticket quantity',positive=True)
             cached=self.terminal_cache.get(identity)
             if cached is not None:
                 receipts.extend(cached['receipts'])
+                terminal_partials.update(item['eventKey'] for item in cached['receipts']
+                                         if Decimal(item['quantity']) < ordered)
                 continue
             key=(exchange,day)
             if key not in official:official[key]=self.observer.terminal_orders(exchange,day)
@@ -239,7 +244,10 @@ class NativeEquityRuntime:
             except KisOwnedOrderPending as pending:
                 pending.only_order = len(scoped_rows) == 1
                 raise
-            if receipt:receipts.append(receipt)
+            if receipt:
+                receipts.append(receipt)
+                if Decimal(receipt['quantity']) < ordered:
+                    terminal_partials.add(receipt['eventKey'])
             current=[receipt] if receipt else []
             proof=terminal_proof(identity,current,broker_response=matches[0],
                 executed_quantity=matches[0].get('tot_ccld_qty' if exchange=='KRX' else 'ft_ccld_qty'))
@@ -248,7 +256,7 @@ class NativeEquityRuntime:
         # neither field is represented as an actual execution/fill timestamp.
         for receipt in sorted(receipts,key=lambda r:(r['orderDate'],r['orderTime'],int(r['orderNo']),r['eventKey'])):self.store.append_terminal_receipt(scope,receipt)
         for identity,current,proof in verified:self.terminal_cache.put(identity,current,proof)
-        return len(receipts), len({receipt['eventKey'] for receipt in receipts})
+        return len(receipts), len({receipt['eventKey'] for receipt in receipts}), len(terminal_partials)
 
     def context(self,spec,side,price,specs,boundary):
         try:

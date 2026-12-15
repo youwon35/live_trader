@@ -7846,6 +7846,10 @@ def risk_checks(reconciliation_summary: dict[str, Any] | None = None) -> list[di
         "binance-futures",
         currency="USDT",
     )
+    minimum_pct = safe_float(futures_risk.get("minimum_daily_pnl_pct"),
+                             safe_float(futures_risk.get("daily_pnl_pct"), 0.0))
+    loss_blocked = bool(STATE.get("daily_loss_entries_blocked") or STATE.get("daily_loss_gate_tripped")
+                        or (futures_risk.get("known") and minimum_pct <= settings["daily_loss_limit_pct"]))
     if reconciliation_summary is None:
         reconciliation_summary = reconciliation_snapshot()["summary"]
     reconcile_status = str(reconciliation_summary["status"])
@@ -7886,24 +7890,16 @@ def risk_checks(reconciliation_summary: dict[str, Any] | None = None) -> list[di
             "value": f"{settings['daily_loss_limit_pct']:.1f}%",
             "status": (
                 "fail"
-                if settings["daily_loss_limit_pct"] >= 0
-                or (
-                    futures_risk.get("known") is True
-                    and safe_float(futures_risk.get("daily_pnl_pct"), 0.0)
-                    <= settings["daily_loss_limit_pct"]
-                )
+                if settings["daily_loss_limit_pct"] >= 0 or loss_blocked
                 else "warn"
-                if futures_risk.get("known") is not True
+                if futures_risk.get("fresh") is not True
                 else "pass"
             ),
             "detail": (
-                (
-                    "Binance Futures 현재 "
-                    f"{safe_float(futures_risk.get('daily_pnl_pct'), 0.0):.2f}% · "
-                    f"가용 {safe_float(futures_risk.get('available_cash'), 0.0):.2f} USDT"
-                )
-                if futures_risk.get("known") is True
-                else "실계좌를 새로고침하면 현재 자산 기준 손실률을 계산합니다."
+                ("일일 손실 한도 도달로 신규 진입 차단 · " if loss_blocked else "")
+                + (f"Binance Futures 현재 {safe_float(futures_risk.get('daily_pnl_pct'), 0.0):.2f}% · "
+                   f"당일 최저 {minimum_pct:.2f}% · 가용 {safe_float(futures_risk.get('available_cash'), 0.0):.2f} USDT"
+                   if futures_risk.get("fresh") is True else "최신 선물계좌 손익은 새로고침 후 확인하세요.")
             ),
         },
         {
@@ -14923,6 +14919,7 @@ def refresh_account_risk_budget(
         STATE["daily_loss_entries_blocked"] = False
         if (
             not STATE.get("kill_switch")
+            and not STATE.get("kill_switch_rearm_required")
             and not STATE.get("manual_new_entries_blocked")
             and not STATE.get("broker_truth_blocked")
         ):
@@ -15263,6 +15260,9 @@ def execution_event_increment(
                 delta_notional = cumulative_notional - previous_notional
                 if delta_notional > 0:
                     price = delta_notional / quantity
+                else:
+                    # A lower cumulative notional cannot price a positive fill.
+                    price = 0.0
         else:
             quantity = min(quantity, watermark_delta)
 
@@ -15289,6 +15289,13 @@ def execution_event_increment(
             else min(fee, fee_watermark_delta)
         )
 
+    if quantity == 0 and (
+        fee_mode != "cumulative" or cumulative_fee_value is None or not previous_quantity
+        or safe_float(cumulative_quantity_value, -1) != previous_quantity
+    ):
+        # A delayed trade covered by a newer cumulative snapshot cannot add
+        # its trade fee again, even when it omits the paid-fee watermark.
+        fee = 0.0
     return quantity, price, fee
 
 
@@ -15409,24 +15416,69 @@ def apply_execution_events_to_local_orders(
             event["price"] = price
             event["fee"] = fee
             event["applied_quantity_mode"] = "incremental"
-        if prior_state == "filled" and state_name != "canceled":
+        prior_units = safe_float(
+            managed.filled_quantity if managed is not None else order.get("filled_quantity"), 0.0
+        )
+        terminal_cancel = state_name in {"canceled", "expired"}
+        # A cancel is not itself a fill. Upbit can, however, include exact
+        # cumulative execution and fee evidence for trades missed offline.
+        cancel_fill = (terminal_cancel and quantity > 0 and event.get("broker_id") == "upbit"
+                       and _event_contract_value(event, raw, "quantity_mode") == "cumulative")
+        reported_terminal = _event_contract_value(event, raw, "terminal_executed_quantity")
+        late_fill = prior_state in {"canceled", "expired", "broker_rejected"} and quantity > 0
+        missing_trades = (terminal_cancel and reported_terminal is not None and not math.isclose(
+            safe_float(reported_terminal, -1), prior_units, rel_tol=1e-12
+        ))
+        unresolved_fill = (
+            late_fill or missing_trades
+            or (cancel_fill and not (safe_float(_event_contract_value(event, raw, "cumulative_average_price"), 0) > 0 and price > 0))
+            or (quantity > 0 and state_name in fill_states and price <= 0)
+            or not all(math.isfinite(value) for value in (quantity, price, fee))
+        )
+        if unresolved_fill and prior_state != "filled":
+            event.setdefault("reported_quantity", quantity)
+            event.setdefault("reported_fee", fee)
+            event.update(quantity=0.0, fee=0.0, reported_state=state_name, state="unknown",
+                         reconciliation_warning="broker-final-fill-quantity-mismatch")
+            order.update(state="unknown", queue_state="reconcile_required",
+                         reason="broker-final-fill-quantity-mismatch",
+                         reconciliation_warning="체결 내역과 주문 종료 통지의 누적 수량·가격을 대조해야 합니다.",
+                         updated_at=now_text(), last_execution_event_id=event_id)
+            if managed is not None and managed.status in {"SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "CANCEL_PENDING"}:
+                oms.mark_unknown(oms_order_id, "incomplete broker execution evidence")
+                order["oms_status"] = managed.status
+            updated += 1
+            continue
+        if quantity == 0 and fee > 0 and event.get("applied_quantity_mode") == "incremental":
+            # A later paid-fee watermark can complete the cost of an already
+            # booked fill. Persist it without manufacturing another trade.
+            if managed is not None:
+                managed.fee += fee
+            order["fee"] = managed.fee if managed is not None else safe_float(order.get("fee"), 0) + fee
+            if prior_state == "filled" or state_name in {"partial", "partially_filled", "partially-filled"}:
+                order.update(updated_at=now_text(), last_execution_event_id=event_id)
+                updated += 1
+                continue
+        if prior_state == "filled":
             # A late confirmation still needs cumulative-to-delta conversion.
             # A new positive delta after completion must not count twice.
-            if state_name in fill_states and quantity > 0:
+            if quantity > 0:
                 event.setdefault("reported_quantity", quantity)
                 event.setdefault("reported_fee", fee)
                 event.update(quantity=0.0, fee=0.0, reconciliation_warning="fill-after-completion")
-            continue
+                cancel_fill = False
+            if state_name != "canceled":
+                continue
         final_fill = state_name in {
             "filled",
             "done",
             "executed",
         }
         has_fill_delta = quantity > 0 and price > 0
-        if state_name in fill_states and (has_fill_delta or final_fill):
-            previous_quantity = safe_float(
-                managed.filled_quantity if managed is not None else order.get("filled_quantity"), 0.0
-            )
+        process_fill = (state_name in fill_states or cancel_fill) and (has_fill_delta or final_fill)
+        fill_quantity_mismatch = False
+        if process_fill:
+            previous_quantity = prior_units
             expected = _expected_order_units(order, managed)
             reported = previous_quantity + (quantity if has_fill_delta else 0.0)
             # Never truncate a contradictory execution to the remaining
@@ -15478,6 +15530,10 @@ def apply_execution_events_to_local_orders(
                     or (expected is not None and not math.isclose(reported, expected, rel_tol=1e-10))))
             ))
             if fill_quantity_mismatch:
+                if excess:
+                    event.setdefault("reported_quantity", quantity)
+                    event.setdefault("reported_fee", fee)
+                    event.update(quantity=0.0, fee=0.0)
                 order["reconciliation_warning"] = (
                     "브로커의 누적 체결 수량을 원 주문과 대조해야 합니다."
                 )
@@ -15493,8 +15549,16 @@ def apply_execution_events_to_local_orders(
                              reconciliation_warning="broker-final-fill-quantity-mismatch")
                 order.update(state="unknown", queue_state="reconcile_required",
                              reason="broker-final-fill-quantity-mismatch")
+            elif cancel_fill:
+                # The journal records an incremental partial fill and the
+                # original terminal status. The order itself closes below.
+                event.update(state="partially_filled", reported_state=state_name)
             elif final_fill:
                 order.update(state="filled", queue_state="completed", reason="broker-filled")
+            elif order.get("reason") == "broker-final-fill-quantity-mismatch":
+                # A missing trade can arrive after a terminal report. Keep
+                # reconciliation pending until terminal evidence agrees.
+                order.update(state="unknown", queue_state="reconcile_required")
             elif prior_state in {"cancel_pending", "unknown_cancel_result"} or order.get("cancel_request_id"):
                 order.update(queue_state="reconcile_required", reason="broker-partial-during-cancel")
             else:
@@ -15532,7 +15596,7 @@ def apply_execution_events_to_local_orders(
                 order["state"] = "acknowledged"
                 order["queue_state"] = "submitted"
                 order["reason"] = "broker-acknowledged"
-        elif state_name in {"rejected", "expired", "failed", "canceled"}:
+        if state_name in {"rejected", "expired", "failed", "canceled"} and not fill_quantity_mismatch:
             filled_truth = (
                 str(order.get("state") or "").lower() == "filled"
                 or (managed is not None and managed.status == "FILLED")
@@ -15558,6 +15622,10 @@ def apply_execution_events_to_local_orders(
             }[state_name]
             if managed is not None and not managed.terminal:
                 try:
+                    if target == "CANCELED" and managed.status == "SUBMITTING" and broker_order_id:
+                        managed = oms.acknowledge(oms_order_id, broker_order_id)
+                    if target == "CANCELED" and managed.status == "ACKNOWLEDGED":
+                        managed = oms.transition(oms_order_id, "CANCEL_PENDING", "broker cancellation observed")
                     managed = oms.transition(
                         oms_order_id,
                         target,
@@ -15577,7 +15645,7 @@ def apply_execution_events_to_local_orders(
                 else "failed"
             )
             order["reason"] = f"broker-{state_name}"
-        else:
+        elif not accepted and not process_fill:
             continue
         if managed is not None:
             order["oms_status"] = managed.status
@@ -29095,13 +29163,18 @@ def durable_dispatch_orders_for_restore() -> list[dict[str, Any]]:
         rows = PROGRAM_LEDGER.order_dispatch_rows(5000, terminal_states=_TERMINAL_ORDER_STATES)
     except (AttributeError, OSError, sqlite3.Error, ValueError):
         return []
-    return [
+    restored = [
         dict(item)
         for item in rows
         if isinstance(item, dict)
         and str(item.get("order_id") or "")
         and str(item.get("idempotency_key") or "")
     ]
+    for item in restored:
+        if item.get("state") == "cancel_pending" and not item.get("cancel_acknowledged_at"):
+            item.update(state="unknown_cancel_result", queue_state="reconcile_required",
+                        reason="cancel-interrupted-before-acknowledgement")
+    return restored
 
 
 def merge_recovered_orders(
@@ -29641,16 +29714,50 @@ def retry_order(order_id: str) -> dict[str, Any]:
     }
 
 
-def _persist_cancel_progress(order: dict[str, Any]) -> bool:
-    if not order.get("idempotency_key"):
-        return True
+def _persist_cancel_progress(order: dict[str, Any], expected: dict[str, Any]) -> bool:
     try:
-        if PROGRAM_LEDGER.update_order_dispatch(order):
+        if not expected.get("idempotency_key"):
+            # Older checkpoints can lack the original submission reservation.
+            # A unique journal insert still has to win before sending a cancel.
+            order["idempotency_key"] = "legacy-" + order["cancel_request_id"]
+            if PROGRAM_LEDGER.checkpoint_order_dispatch(order)["created"] is True:
+                return True
+        elif PROGRAM_LEDGER.update_order_dispatch(order, expected_before_cancel=expected):
             return True
     except (OSError, sqlite3.Error, ValueError, TypeError):
         pass
     STATE["new_entries_blocked"] = True
     return False
+
+
+def _cancel_acknowledged(broker_id: str, broker_order_id: str, response: dict[str, Any]) -> bool:
+    if response.get("ok") is not True or response.get("outcomeAmbiguous") or response.get("redirectBlocked"):
+        return False
+    status = response.get("statusCode")
+    body = response.get("json")
+    if isinstance(body, dict):
+        if str(body.get("state") or body.get("status") or "").upper() in ("DONE", "FILLED", "REJECTED", "EXPIRED"):
+            return False
+    # Raw HTTP adapters report transport success independently of broker errors.
+    if "statusCode" in response:
+        if type(status) is not int or not 200 <= status < 300 or not isinstance(body, dict):
+            return False
+        if broker_id == "kis":
+            return str(body.get("rt_cd")) == "0"
+        if broker_id in ("binance", "binance-futures"):
+            return (str(body.get("orderId")) == broker_order_id and not body.get("code")
+                    and body.get("status") in ("CANCELED", "PENDING_CANCEL"))
+        if broker_id == "upbit":
+            return str(body.get("uuid")) == broker_order_id and not body.get("error")
+        return False
+    # Some routers return an already normalized acknowledgement.
+    if isinstance(body, dict):
+        if body.get("error") or body.get("code") not in (None, 0, "0") or str(body.get("rt_cd", "0")) != "0":
+            return False
+        for field in ("orderId", "uuid"):
+            if field in body and str(body[field]) != broker_order_id:
+                return False
+    return True
 
 
 def _cancel_order_after_kis_route_selection(
@@ -29662,12 +29769,14 @@ def _cancel_order_after_kis_route_selection(
     order = find_order(order_id)
     if not order:
         return {"ok": False, "reason": "order not found", "snapshot": snapshot()}
-    if order.get("state") == "canceled":
+    before_cancel = dict(order)
+    status = str(order.get("state") or "").strip().lower()
+    if status in {"canceled", "cancelled"}:
         return {"ok": True, "reason": "order already canceled", "snapshot": snapshot()}
     if str(order.get("state") or "").lower() == "filled":
         return {"ok": False, "reason": "filled order cannot be canceled", "snapshot": snapshot()}
     if order.get("cancel_request_id"):
-        pending = str(order.get("state") or "").lower() == "cancel_pending"
+        pending = status == "cancel_pending" and bool(order.get("cancel_acknowledged_at"))
         return {
             "ok": pending,
             "reason": (
@@ -29682,6 +29791,7 @@ def _cancel_order_after_kis_route_selection(
     broker_order_id = str(order.get("broker_order_id") or "").strip()
     submitted_to_broker = (
         not bool(order.get("dry_run"))
+        and status in {"acknowledged", "sent", "submitted", "partially_filled", "accepted", "working"}
         and broker_order_id not in {"", "-"}
         and str(order.get("queue_state") or "").lower() in {"submitted", "sent", "partially_filled"}
     )
@@ -29772,13 +29882,14 @@ def _cancel_order_after_kis_route_selection(
                 except ValueError as exc:
                     order["reconciliation_warning"] = str(exc)
             order["oms_status"] = managed.status
-        if not _persist_cancel_progress(order):
+        if not _persist_cancel_progress(order, before_cancel):
             order.update(state="unknown_cancel_result", reason="cancel-request-checkpoint-failed")
             append_audit(
                 "error", "주문 취소 실패", f"{order_id} · 취소 요청 checkpoint 저장 실패",
                 telegram_alert=True,
             )
             return {"ok": False, "reason": order["reason"], "reconciliation_required": True, "snapshot": snapshot()}
+        prepared_cancel_order = dict(order)
         kis_kill_intent: dict[str, Any] | None = None
         kis_kill_revision = 0
         try:
@@ -29928,10 +30039,10 @@ def _cancel_order_after_kis_route_selection(
                     order["oms_status"] = managed.status
                 except ValueError as transition_error:
                     order["reconciliation_warning"] = str(transition_error)
-            _persist_cancel_progress(order)
+            _persist_cancel_progress(order, prepared_cancel_order)
             append_audit("error", "주문 취소 실패", f"{order_id} · {reason}", telegram_alert=True)
             return {"ok": False, "reason": reason, "reconciliation_required": True, "snapshot": snapshot()}
-        if cancel_response.get("ok") is not True:
+        if not _cancel_acknowledged(broker_id, broker_order_id, cancel_response):
             reason = str(cancel_response.get("text") or cancel_response.get("status") or "broker cancel rejected")
             order.update(
                 {
@@ -29948,7 +30059,7 @@ def _cancel_order_after_kis_route_selection(
                     order["oms_status"] = managed.status
                 except ValueError as transition_error:
                     order["reconciliation_warning"] = str(transition_error)
-            _persist_cancel_progress(order)
+            _persist_cancel_progress(order, prepared_cancel_order)
             append_audit("error", "주문 취소 실패", f"{order_id} · {reason}", telegram_alert=True)
             return {"ok": False, "reason": reason, "reconciliation_required": True, "snapshot": snapshot()}
         order.update(
@@ -29961,7 +30072,7 @@ def _cancel_order_after_kis_route_selection(
                 "updated_at": now_text(),
             }
         )
-        if not _persist_cancel_progress(order):
+        if not _persist_cancel_progress(order, prepared_cancel_order):
             order.update(state="unknown_cancel_result", reason="cancel-ack-checkpoint-failed")
             return {"ok": False, "reason": order["reason"], "reconciliation_required": True, "snapshot": snapshot()}
         append_audit("warn", "주문 취소", f"{order_id} 브로커 취소 요청 접수 · 상태/체결 대조 대기")

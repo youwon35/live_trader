@@ -464,11 +464,15 @@ def collect_live_soak_sample(
     account_daily_pnl = _number(account_risk.get("daily_pnl"))
     account_daily_pnl_pct = _number(account_risk.get("daily_pnl_pct"))
     account_equity = _number(account_risk.get("current_equity"))
-    account_risk_available = account_risk.get("known") is True
+    account_risk_available = account_risk.get("known") is True and account_risk.get("fresh") is True
+    worst_pct = _number(account_risk.get("minimum_daily_pnl_pct"))
+    if worst_pct is None:
+        worst_pct = account_daily_pnl_pct
+    controls = getattr(state_module, "STATE", {})
     loss_gate_tripped = (
-        account_daily_pnl_pct is not None
-        and daily_loss_limit_pct is not None
-        and account_daily_pnl_pct <= daily_loss_limit_pct
+        (isinstance(controls, Mapping) and (controls.get("daily_loss_entries_blocked") is True
+                                          or controls.get("daily_loss_gate_tripped") is True))
+        or (worst_pct is not None and daily_loss_limit_pct is not None and worst_pct <= daily_loss_limit_pct)
     )
     last_poll = (
         daemon_status.get("lastExecutionPoll")

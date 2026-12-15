@@ -98,6 +98,102 @@ class DispatchRecoveryFaultTests(unittest.TestCase):
         self.assertTrue(state.STATE["new_entries_blocked"])
         self.assertEqual(order["state"], "unknown_cancel_result")
 
+    def working(self, **changes):
+        order = pending_order(state="acknowledged", queue_state="submitted", broker_order_id="4412")
+        order.update(changes)
+        state.STATE["orders"] = [order]
+        if order.get("idempotency_key"):
+            self.assertTrue(self.ledger.checkpoint_order_dispatch(order)["created"])
+        return order
+
+    def test_process_exit_after_cancel_write_is_not_a_broker_ack(self):
+        order = self.working()
+        self.router.return_value.cancel_order.side_effect = SystemExit("power loss")
+        with self.assertRaises(SystemExit):
+            state.cancel_order(order["order_id"])
+        state.STATE["orders"] = state.durable_dispatch_orders_for_restore()
+        restored, = state.STATE["orders"]
+        self.assertEqual(restored["state"], "unknown_cancel_result")
+        result = state.cancel_order(order["order_id"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["reconciliation_required"])
+        self.router.return_value.cancel_order.assert_called_once()
+
+    def test_stale_worker_cannot_repeat_a_cancel_after_lost_reply(self):
+        order = self.working()
+        stale = dict(order)
+        cancel = self.router.return_value.cancel_order
+        cancel.side_effect = TimeoutError("lost reply")
+        self.assertFalse(state.cancel_order(order["order_id"])["ok"])
+        state.STATE["orders"] = [stale]
+        with patch.object(state, "PROGRAM_LEDGER", ProgramLedger(self.ledger.path)):
+            self.assertFalse(state.cancel_order(order["order_id"])["ok"])
+        cancel.assert_called_once()
+        self.assertEqual(self.ledger.order_dispatch_for_idempotency_key("lost-key")["reason"],
+                         "broker-cancel-outcome-unknown")
+
+    def test_missing_original_key_does_not_lose_cancel_on_restart(self):
+        order = self.working(idempotency_key="")
+        self.router.return_value.cancel_order.side_effect = TimeoutError("lost reply")
+        self.assertFalse(state.cancel_order(order["order_id"])["ok"])
+        restored, = state.durable_dispatch_orders_for_restore()
+        self.assertEqual(restored["state"], "unknown_cancel_result")
+        self.assertEqual(restored["broker_order_id"], "4412")
+
+    def test_concurrent_terminal_fill_wins_before_and_after_cancel_request(self):
+        for when in ("before", "after"):
+            with self.subTest(when=when):
+                order = self.working(order_id=when, idempotency_key=when)
+                def fill(*args, **kwargs):
+                    current = self.ledger.order_dispatch_for_idempotency_key(when)
+                    self.assertTrue(self.ledger.update_order_dispatch(
+                        dict(current, state="filled", queue_state="completed", filled_quantity=1)))
+                    return {"ok": True}
+                cancel = self.router.return_value.cancel_order
+                cancel.reset_mock()
+                cancel.side_effect = fill
+                if when == "before":
+                    fill()
+                result = state.cancel_order(order["order_id"])
+                self.assertFalse(result["ok"])
+                self.assertEqual(cancel.call_count, int(when == "after"))
+                self.assertEqual(self.ledger.order_dispatch_for_idempotency_key(when)["state"], "filled")
+
+    def test_cancel_receipt_checks_identity_and_stays_pending_until_reconciled(self):
+        for broker, body, valid in (
+            ("binance", {"orderId": 4412, "status": "CANCELED"}, True),
+            ("binance-futures", {"orderId": 4412, "status": "PENDING_CANCEL"}, True),
+            ("kis", {"rt_cd": "0"}, True),
+            ("kis", {"rt_cd": "1"}, False),
+            ("upbit", {"uuid": "4412", "state": "cancel"}, True),
+            ("upbit", {"uuid": "4412", "state": "done"}, False),
+            ("upbit", {"uuid": "other", "state": "cancel"}, False),
+        ):
+            with self.subTest(broker=broker, body=body):
+                self.assertIs(valid, state._cancel_acknowledged(broker, "4412", {"ok": True, "statusCode": 200, "json": body}))
+        order = self.working()
+        cancel = self.router.return_value.cancel_order
+        cancel.return_value = {"ok": True, "statusCode": 200, "json": {"orderId":4412, "status":"CANCELED"}}
+        self.assertTrue(state.cancel_order(order["order_id"])["ok"])
+        state.STATE["orders"] = state.durable_dispatch_orders_for_restore()
+        self.assertEqual("cancel_pending", state.STATE["orders"][0]["state"])
+        self.assertTrue(state.cancel_order(order["order_id"])["reconciliation_required"])
+        cancel.assert_called_once()
+
+    def test_http_success_alone_cannot_confirm_cancel(self):
+        for i, reply in enumerate((
+            {"json": {}}, {"outcomeAmbiguous": True}, {"statusCode": 503},
+            {"json": {"orderId": 33, "status": "CANCELED"}}, {"json": {"status": "FILLED"}},
+            {"json": {"code": -2011}}, {"json": {"orderId": 4412, "status": "NEW"}},
+        )):
+            with self.subTest(reply=reply):
+                order = self.working(order_id=str(i), idempotency_key=str(i))
+                self.router.return_value.cancel_order.return_value = {"ok":True, "statusCode":200, **reply}
+                result = state.cancel_order(order["order_id"])
+                self.assertFalse(result["ok"])
+                self.assertEqual(order["state"], "unknown_cancel_result")
+                self.assertNotIn("cancel_acknowledged_at", order)
+
     def test_dispatch_row_overrides_stale_checkpoint_even_after_many_closed_orders(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = ProgramLedger(Path(directory) / "orders.sqlite3")

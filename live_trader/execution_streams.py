@@ -272,6 +272,8 @@ def parse_binance_execution_report(payload: Any) -> dict[str, Any] | None:
         "side": str(event.get("S") or event.get("side") or "").upper(),
         "quantity": quantity,
         "price": price,
+        # z is order-level evidence, never another incremental trade.
+        "terminal_executed_quantity": event.get("z", event.get("cumulativeFilledQuantity")),
         "fee": _float(event.get("n") or event.get("commissionAmount") or 0),
         "actual_fee_observed": _observed_fee(event.get("n", event.get("commissionAmount"))),
         "fee_currency": _commission_asset(event.get("N", event.get("commissionAsset"))),
@@ -323,6 +325,7 @@ def parse_binance_futures_order_update(
         "reduce_only": order.get("R") is True,
         "quantity": quantity,
         "price": price,
+        "terminal_executed_quantity": order.get("z"),
         "fee": _float(order.get("n") or 0),
         "actual_fee_observed": _observed_fee(order.get("n")),
         "fee_currency": _commission_asset(order.get("N")),
