@@ -89,6 +89,11 @@ class OrderGateTest(unittest.TestCase):
         self.original_recovery_journal = state.RECOVERY_JOURNAL
         self.original_decision_trace_store = state.DECISION_TRACE_STORE
         self.recovery_temp_dir = tempfile.TemporaryDirectory()
+        # A previous test's persisted cancel reservation must not act as a
+        # second broker submission or invalidate another test's recovery drill.
+        self.enterContext(patch.object(
+            state, "PROGRAM_LEDGER", ProgramLedger(Path(self.recovery_temp_dir.name) / "isolated.sqlite3"),
+        ))
         self.previous_emergency_stop_path = os.environ.get(
             "LIVE_TRADER_EMERGENCY_STOP_PATH"
         )

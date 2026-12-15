@@ -146,6 +146,7 @@ class LiveTelegramAuditAlertTests(unittest.TestCase):
         self.assertIn("client_order_id=client-123", rendered)
 
     def test_missing_first_checkpoint_fails_closed_without_alert(self) -> None:
+        self.enterContext(mock.patch.object(state, "durable_dispatch_orders_for_restore", return_value=[]))
         state.STATE.update({"mode": "FULL_LIVE", "dry_run": False, "new_entries_blocked": False})
         with tempfile.TemporaryDirectory() as temporary:
             journal = state.RecoveryJournal(Path(temporary) / "recovery")

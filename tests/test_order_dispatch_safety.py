@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import os
 import re
 import tempfile
@@ -588,6 +588,119 @@ class OrderDispatchSafetyTest(unittest.TestCase):
             second["reason"],
         )
         second_router.place_order.assert_not_called()
+
+    def _no_wait_sqlite(self):
+        connect = self.ledger.connect
+
+        def immediate():
+            connection = connect()
+            connection.execute("PRAGMA busy_timeout=0")
+            return connection
+
+        return patch.object(self.ledger, "connect", side_effect=immediate)
+
+    def _accepted_reply(self):
+        return {
+            "ok": True, "statusCode": 200,
+            "kisOrderAccountBinding": self.kis_wire_account_binding(),
+            "json": {"output": {"ODNO": "KIS-ACK-1", "ORD_DT": "20260809", "KRX_FWDG_ORD_ORGNO": "001"}},
+        }
+
+    def test_locked_dispatch_db_does_not_verify_an_older_empty_checkpoint(self):
+        state.RECOVERY_JOURNAL.save({"orders": []}, reason="before-submit")
+        self.ledger.checkpoint_order_dispatch({
+            "order_id": "interrupted", "idempotency_key": "reserved", "broker_id": "kis",
+            "state": "dispatch_pending", "queue_state": "reconcile_required",
+        })
+        with closing(self.ledger.connect()) as lock, self._no_wait_sqlite():
+            lock.execute("BEGIN EXCLUSIVE")
+            restored = state.restore_runtime_from_checkpoint()
+        self.assertFalse(restored["verified"])
+        self.assertTrue(restored["safeMode"])
+        self.assertTrue(state.STATE["new_entries_blocked"])
+        self.assertEqual("durable-dispatch-journal-unavailable", restored["reason"])
+        state.restore_runtime_from_checkpoint()
+        self.assertIn("reserved", state.STATE["persisted_idempotency_keys"])
+
+    def test_database_locked_before_checkpoint_never_submits_or_claims_recovery(self):
+        with (closing(self.ledger.connect()) as lock, self._no_wait_sqlite(),
+              patch.object(state, "LiveBrokerRouter") as router):
+            lock.execute("BEGIN IMMEDIATE")
+            result = self.submit_with_passing_gate(self.intent(target_revision=212))
+        router.return_value.place_order.assert_not_called()
+        self.assertEqual("durable-dispatch-checkpoint-failed", result["reason"])
+        self.assertIsNone(result["snapshot"])
+        self.assertTrue(result["recovery"]["storageFailure"])
+        self.assertTrue(state.STATE["new_entries_blocked"])
+        self.assertFalse(state.STATE["recovery_status"]["verified"])
+        self.assertTrue(state.STATE["recovery_status"]["safeMode"])
+
+    def test_database_locked_after_send_does_not_report_recovery_success(self):
+        with (closing(self.ledger.connect()) as lock, self._no_wait_sqlite(),
+              patch.object(state, "LiveBrokerRouter") as router):
+            def accepted(payload):
+                lock.execute("BEGIN IMMEDIATE")
+                return self._accepted_reply()
+
+            router.return_value.place_order.side_effect = accepted
+            result = self.submit_with_passing_gate(self.intent(target_revision=213))
+        router.return_value.place_order.assert_called_once()
+        self.assertFalse(result["ok"])
+        self.assertEqual("dispatch-terminal-checkpoint-failed", result["reason"])
+        self.assertTrue(state.STATE["new_entries_blocked"])
+        self.assertFalse(state.STATE["recovery_status"]["verified"])
+        self.assertTrue(state.STATE["recovery_status"]["safeMode"])
+        self.assertEqual("dispatch_pending", self.ledger.order_dispatch_rows()[0]["state"])
+
+    def test_failed_after_order_save_preserves_ack_and_blocks_resubmission(self):
+        original = state.RECOVERY_JOURNAL.save
+
+        def fail_after_order(*args, **kwargs):
+            if kwargs.get("reason") == "after-order":
+                raise OSError("disk full")
+            return original(*args, **kwargs)
+
+        intent = self.intent(target_revision=214)
+        with (patch.object(state, "LiveBrokerRouter") as router,
+              patch.object(state.RECOVERY_JOURNAL, "save", side_effect=fail_after_order)):
+            router.return_value.place_order.return_value = self._accepted_reply()
+            result = self.submit_with_passing_gate(intent)
+            self.assertTrue(result["ok"])
+            self.assertEqual("acknowledged", result["order"]["state"])
+            self.assertTrue(state.STATE["new_entries_blocked"])
+            self.assertFalse(state.STATE["recovery_status"]["verified"])
+            self.assertTrue(state.STATE["recovery_status"]["safeMode"])
+            state.restore_runtime_from_checkpoint()
+            self.assertEqual("KIS-ACK-1", state.STATE["orders"][0]["broker_order_id"])
+            self.assertTrue(self.submit_with_passing_gate(intent)["duplicate"])
+            router.return_value.place_order.assert_called_once()
+
+    def test_recovery_drill_does_not_certify_missing_or_unresolved_dispatches(self):
+        self.ledger.checkpoint_order_dispatch({
+            "order_id": "lost", "idempotency_key": "pending", "broker_id": "kis",
+            "state": "dispatch_pending", "queue_state": "reconcile_required",
+        })
+        with (patch.object(state, "snapshot", return_value={}),
+              patch.object(state, "reconciliation_snapshot", return_value={"summary": {"status": "pass"}})):
+            with closing(self.ledger.connect()) as lock, self._no_wait_sqlite():
+                lock.execute("BEGIN EXCLUSIVE")
+                blocked = state.run_recovery_drill()
+            self.assertFalse(blocked["ok"])
+            self.assertIsNone(blocked["snapshot"])
+            self.assertTrue(blocked["recovery"]["safeMode"])
+            unresolved = state.run_recovery_drill()
+            self.assertFalse(unresolved["ok"])
+            self.assertTrue(unresolved["recovery"]["safeMode"])
+            self.assertFalse(unresolved["recovery"]["assurance"]["checks"]["brokerReconciled"])
+
+    def test_recovery_drill_file_write_failure_returns_a_blocked_result(self):
+        with (patch.object(state, "snapshot", return_value={}),
+              patch.object(state.RECOVERY_JOURNAL, "save", side_effect=OSError("disk full"))):
+            result = state.run_recovery_drill()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["recovery"]["verified"])
+        self.assertTrue(result["recovery"]["safeMode"])
+        self.assertTrue(state.STATE["new_entries_blocked"])
 
     def test_gate_evidence_is_append_only(self) -> None:
         order = {

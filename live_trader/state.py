@@ -25641,8 +25641,26 @@ def submit_order_intent(
         trace_index.pop(next(iter(trace_index)))
     STATE.setdefault("persisted_idempotency_keys", []).append(idempotency_key)
     STATE["persisted_idempotency_keys"] = list(dict.fromkeys(STATE["persisted_idempotency_keys"]))[-5000:]
-    checkpoint = RECOVERY_JOURNAL.save(recovery_state_payload(), reason="after-order", idempotency_keys=[str(item.get("idempotency_key") or "") for item in STATE.get("orders", [])])
-    STATE["recovery_status"] = {"verified": True, "safeMode": False, "generation": checkpoint["generation"], "detail": "주문 전후 원자적 체크포인트 저장 완료"}
+    # A successful secondary file write cannot repair a failed SQLite reservation
+    # or outcome. Conversely a failed file write cannot undo a broker receipt.
+    storage_failure = reason if reason in {
+        "durable-dispatch-journal-unavailable", "durable-dispatch-checkpoint-failed",
+        "dispatch-terminal-checkpoint-failed", "SHARED_CASH_COORDINATION_OWNER_CHECKPOINT_FAILED",
+    } else ""
+    if storage_failure:
+        STATE["new_entries_blocked"] = True
+    try:
+        checkpoint = RECOVERY_JOURNAL.save(
+            recovery_state_payload(), reason="after-order",
+            idempotency_keys=[str(item.get("idempotency_key") or "") for item in STATE.get("orders", [])],
+        )
+    except (OSError, ValueError, TypeError):
+        checkpoint = {}
+        storage_failure = storage_failure or "after-order-checkpoint-failed"
+    if storage_failure:
+        _order_recovery_failure(storage_failure, checkpoint, "Order Recovery")
+    elif not STATE.get("recovery_status", {}).get("storageFailure"):
+        STATE["recovery_status"] = {"verified": True, "safeMode": False, "generation": checkpoint["generation"], "detail": "주문 전후 원자적 체크포인트 저장 완료"}
     append_audit(
         "info" if ok else "danger",
         audit_event,
@@ -25659,6 +25677,9 @@ def submit_order_intent(
         queue_live_order_failure_notification(order, reason=str(order.get("reason") or reason))
     except Exception:
         pass  # A notification failure cannot change the broker outcome.
+    if storage_failure:
+        return {"ok": ok, "reason": reason, "order": order, "snapshot": None,
+                "recovery": dict(STATE["recovery_status"])}
     return {"ok": ok, "reason": reason, "order": order, "snapshot": snapshot()}
 
 
@@ -29120,6 +29141,19 @@ def submit_test_intent() -> dict[str, Any]:
     return submit_order_intent(checks, intent, dry_run=bool(STATE["dry_run"]), audit_event="주문 게이트")
 
 
+def _order_recovery_failure(reason: str, checkpoint: dict[str, Any], event: str) -> dict[str, Any]:
+    STATE["new_entries_blocked"] = True
+    STATE["recovery_status"] = {
+        "verified": False, "safeMode": True, "storageFailure": True,
+        "generation": int(checkpoint.get("generation") or 0),
+        "corruptCheckpoints": checkpoint.get("corruptCheckpoints", []),
+        "reason": reason,
+        "detail": "주문 기록을 확인할 수 없어 신규 진입을 차단했습니다. 저장소 복구 후 주문 내역을 대조하세요.",
+    }
+    append_audit("danger", event, STATE["recovery_status"]["detail"])
+    return dict(STATE["recovery_status"])
+
+
 def recovery_state_payload() -> dict[str, Any]:
     return {
         "mode": STATE.get("mode"), "dry_run": STATE.get("dry_run"), "kill_switch": STATE.get("kill_switch"),
@@ -29132,12 +29166,30 @@ def recovery_state_payload() -> dict[str, Any]:
 @_serialized_safety_mutation
 @_two_phase_kis_route_control("SETTINGS")
 def run_recovery_drill() -> dict[str, Any]:
-    checkpoint = RECOVERY_JOURNAL.save(recovery_state_payload(), reason="operator-recovery-drill", idempotency_keys=[str(item.get("idempotency_key") or "") for item in STATE.get("orders", [])])
-    loaded = RECOVERY_JOURNAL.load_latest()
+    try:
+        durable_orders = durable_dispatch_orders_for_restore()
+        checkpoint = RECOVERY_JOURNAL.save(
+            recovery_state_payload(), reason="operator-recovery-drill",
+            idempotency_keys=[str(item.get("idempotency_key") or "") for item in STATE.get("orders", [])],
+        )
+        loaded = RECOVERY_JOURNAL.load_latest()
+    except (AttributeError, OSError, sqlite3.Error, ValueError, TypeError):
+        STATE["mode"] = "MONITOR"
+        recovery = _order_recovery_failure("recovery-storage-unavailable", {}, "Recovery Drill")
+        # The regular dashboard would query the same unavailable DB again.
+        return {"ok": False, "reason": recovery["detail"], "recovery": recovery, "snapshot": None}
     verified = loaded.get("contentHash") == checkpoint.get("contentHash") and loaded.get("state") == checkpoint.get("state")
     idempotency_keys = [str(item.get("idempotency_key") or "") for item in STATE.get("orders", []) if item.get("idempotency_key")]
     reconciliation_status = reconciliation_snapshot().get("summary", {}).get("status")
-    broker_reconciled = reconciliation_status == "pass"
+    # Balances alone cannot confirm a submission whose reply was lost.
+    unresolved = any(
+        item.get("dry_run") is not True and (
+            item.get("state") in {"dispatch_pending", "unknown", "unknown_cancel_result"}
+            or item.get("queue_state") == "reconcile_required"
+        )
+        for item in [*durable_orders, *STATE.get("orders", [])]
+    )
+    broker_reconciled = reconciliation_status == "pass" and not unresolved
     assurance = assess_recovery_drill(
         checkpoint_saved=bool(checkpoint.get("contentHash")),
         checkpoint_hash_verified=verified,
@@ -29147,22 +29199,22 @@ def run_recovery_drill() -> dict[str, Any]:
     STATE["recovery_status"] = {
         "verified": assurance["status"] == "pass", "safeMode": bool(loaded.get("safeMode")) or assurance["safeModeRequired"],
         "generation": int(loaded.get("generation") or 0),
-        "detail": "복구·멱등성·브로커 대조 훈련 통과" if assurance["status"] == "pass" else "복구 훈련 미통과: 안전 모드에서 신규 위험 차단",
+        "detail": "미확인 주문을 증권사 내역과 대조하기 전까지 신규 진입을 차단합니다." if unresolved else (
+            "복구·멱등성·브로커 대조 훈련 통과" if assurance["status"] == "pass"
+            else "복구 훈련 미통과: 안전 모드에서 신규 위험 차단"
+        ),
         "corruptCheckpoints": loaded.get("corruptCheckpoints", []),
         "assurance": assurance,
     }
     if assurance["status"] != "pass":
         STATE["new_entries_blocked"] = True
         STATE["mode"] = "MONITOR"
-    append_audit("info" if verified else "danger", "Recovery Drill", STATE["recovery_status"]["detail"])
+    append_audit("info" if assurance["status"] == "pass" else "danger", "Recovery Drill", STATE["recovery_status"]["detail"])
     return {"ok": assurance["status"] == "pass", "recovery": dict(STATE["recovery_status"]), "snapshot": snapshot()}
 
 
 def durable_dispatch_orders_for_restore() -> list[dict[str, Any]]:
-    try:
-        rows = PROGRAM_LEDGER.order_dispatch_rows(5000, terminal_states=_TERMINAL_ORDER_STATES)
-    except (AttributeError, OSError, sqlite3.Error, ValueError):
-        return []
+    rows = PROGRAM_LEDGER.order_dispatch_rows(5000, terminal_states=_TERMINAL_ORDER_STATES)
     restored = [
         dict(item)
         for item in rows
@@ -29214,7 +29266,19 @@ def merge_recovered_orders(
 def restore_runtime_from_checkpoint() -> dict[str, Any]:
     loaded = RECOVERY_JOURNAL.load_latest()
     generation = int(loaded.get("generation") or 0)
-    durable_dispatch_orders = durable_dispatch_orders_for_restore()
+    try:
+        durable_dispatch_orders = durable_dispatch_orders_for_restore()
+    except (AttributeError, OSError, sqlite3.Error, TypeError, ValueError):
+        # Never certify an old checkpoint as a complete view of broker orders.
+        # Retain known orders and previously reserved keys while the DB is locked.
+        recovered = loaded.get("state") if isinstance(loaded.get("state"), dict) else {}
+        STATE["orders"] = merge_recovered_orders(recovered.get("orders"), STATE.get("orders", []))
+        STATE["persisted_idempotency_keys"] = list(dict.fromkeys([
+            *STATE.get("persisted_idempotency_keys", []),
+            *[str(key) for key in loaded.get("idempotencyKeys", []) if key],
+        ]))
+        STATE.update(mode="MONITOR", dry_run=True)
+        return _order_recovery_failure("durable-dispatch-journal-unavailable", loaded, "Startup Recovery")
     durable_idempotency_keys = [
         str(item.get("idempotency_key") or "")
         for item in durable_dispatch_orders
