@@ -334,12 +334,24 @@ class LiveEquityCashReservationTests(unittest.TestCase):
         operation.prepared = {"identity": identity, "config": {}, "sourceHash": "same-source", "baseline": {"000660": "0"},
                               "specs": [spec], "settingsHash": native.settings_fingerprint(fixture.settings)}
         operation.api = fixture.toss_client()
-        observed_position = {"unresolvedOrders": 0, "positions": {"owned-sleeve": "2"}, "cash": {"KRW": "1000"}}
+        # Registration rechecks durable ownership under the ledger write lock.
+        # A mocked position snapshot alone cannot authorize a sale.
+        ledger, owner = operation.ledger, operation.owner
+        ledger.initialize(owner, {"identity": identity}, {"KRW": "1120"})
+        buy_request = {"symbol": spec.symbol, "currency": "KRW", "side": "BUY", "quantity": "2"}
+        ledger.register(owner, "prior", buy_request, spec.strategy_instance_id)
+        ledger.acknowledge(owner, "prior", {"clientOrderId": "prior", "orderId": "prior-fill"})
+        ledger.append(owner, "TERMINAL", owner + ":terminal:prior-fill", {
+            **buy_request, "orderId": "prior-fill", "strategyInstanceId": spec.strategy_instance_id,
+            "amount": "120", "fee": "0", "state": "filled",
+        })
+        self.assertEqual({"owned-sleeve": "2"}, ledger.project(owner)["positions"])
+        with self.assertRaisesRegex(ValueError, "TOSS_SELL_EXCEEDS_OWNED_QUANTITY"):
+            ledger.register(owner, "other-sell", {**buy_request, "side": "SELL"}, "other-sleeve")
         quote = {"executionModel": native.EXECUTION_MODEL, "symbol": "000660", "currency": "KRW", "bid": "59", "ask": "60"}
         with (patch.object(operation, "_guard"), patch.object(operation, "_sleeve_cash", return_value=Decimal(1000)),
               patch.object(operation.api, "sellable_quantity", return_value={"sellableQuantity": "1"}),
               patch.object(operation.api, "orderbook", return_value={}),
-              patch.object(operation.ledger, "project", return_value=observed_position),
               patch.object(native, "holdings", return_value={"000660": "2"}),
               patch.object(native, "profile_open", return_value=True), patch.object(native, "signal_current", return_value=True),
               patch.object(native, "open_orders", return_value=[]), patch.object(native, "stock_metadata", return_value=[{}]),

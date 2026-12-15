@@ -18,7 +18,9 @@ from live_trader.order_management import OrderIntent
 from live_trader.portfolio_execution import (
     LIVE_PORTFOLIO_PLAN_SCHEMA,
     LivePortfolioLedger,
+    SleeveAllocation,
     SleeveTarget,
+    _proportional_signed_quantities,
     build_symbol_net_plan,
 )
 from live_trader.program_ledger import ProgramLedger
@@ -105,6 +107,48 @@ class LivePortfolioLedgerTest(unittest.TestCase):
             Decimal("1"),
             sum((item.signed_quantity for item in plan.allocations), Decimal("0")),
         )
+
+    def test_partial_fill_ownership_is_independent_of_cumulative_snapshot_delivery(self):
+        def replay(snapshots):
+            path = Path(self.temporary.name) / f"fills-{len(snapshots)}.sqlite3"
+            ledger = LivePortfolioLedger(path)
+            scope = dict(scope_id=self.scope_id, portfolio_id="portfolio-one", portfolio_hash="hash-one")
+            ledger.register_scope(**scope, account_id="kis-account:test")
+            holdings = [0, 0, 0]
+            partial = []
+            for side, targets in (("BUY", [5, 3, 1]), ("SELL", [0, 0, 0])):
+                plan = build_symbol_net_plan(
+                    **scope, targets=tuple(SleeveTarget(f"{side}-{k}", k, "005930", q) for k, q in zip("abc", targets)),
+                    current_positions={(k, "005930"): q for k, q in zip("abc", holdings)},
+                    broker_quantity=sum(holdings),
+                )
+                _accept(ledger, plan, side, local_id=f"local-{side}")
+                for quantity in (*snapshots, 9):
+                    event = {
+                        **_execution_identity(ledger, self.scope_id, side),
+                        "event_id": f"{side}-{quantity}", "symbol": "005930", "side": side,
+                        "quantity_mode": "cumulative", "quantity": quantity, "price": 100,
+                        "state": "FILLED" if quantity == 9 else "PARTIALLY_FILLED",
+                    }
+                    self.assertEqual(1, ledger.apply_execution_events(self.scope_id, [event]).applied_fills)
+                    ledger = LivePortfolioLedger(path)
+                    holdings = [ledger.sleeve_quantity(self.scope_id, k, "005930") for k in "abc"]
+                    if quantity == 5:
+                        partial.append(holdings)
+                self.assertEqual(targets, holdings)
+            ledger.verify_hash_chain(self.scope_id)
+            return partial
+
+        self.assertEqual(replay((5,)), replay((4, 5)))
+
+    def test_legacy_fill_allocations_are_lower_bounds_for_both_sides(self):
+        for side, sign in (("BUY", 1), ("SELL", -1)):
+            allocations = [SleeveAllocation(f"i-{key}", key, Decimal(sign * qty))
+                           for key, qty in zip("abc", (5, 3, 1))]
+            previous = [Decimal(sign * n) for n in (2, 1, 1)]
+            result = _proportional_signed_quantities(allocations, Decimal(5), side, previous)
+            self.assertEqual(sum(result), 5 * sign)
+            self.assertTrue(all(sign * (new - old) >= 0 for new, old in zip(result, previous)))
 
     def test_partial_fill_rounding_never_reverses_a_sleeve_after_restart(self):
         holdings = [0, 0, 0]

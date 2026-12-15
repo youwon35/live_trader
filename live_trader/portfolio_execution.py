@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
@@ -566,37 +567,31 @@ def _proportional_signed_quantities(
         raise ValueError("allocation net does not match broker side")
     if cumulative_filled > abs(net):
         raise ValueError("cumulative fill exceeds accepted order")
-    # Rounding each cumulative snapshot independently can take a share
-    # back from a sleeve as more shares fill. Past fills are immutable.
-    targets = [item.signed_quantity * sign for item in allocations]
-    floors = [quantity * sign for quantity in previous]
-    if (len(floors) != len(targets) or sum(floors, _ZERO) > cumulative_filled
-            or any(not _ZERO <= lower <= target for lower, target in zip(floors, targets))):
+    # Webster ranks share k by (2k - 1) / requested shares. A skipped
+    # cumulative snapshot must not change which sleeve owns the next share.
+    targets = [int(item.signed_quantity * sign) for item in allocations]
+    if any(target <= 0 for target in targets):
+        raise ValueError("allocation does not match broker side")
+    total, filled = sum(targets), int(cumulative_filled)
+    # Preserve actual allocations on orders started under an earlier rule.
+    floors = [int(quantity * sign) for quantity in previous]
+    if (len(floors) != len(targets) or sum(floors) > filled
+            or any(not 0 <= lower <= target for lower, target in zip(floors, targets))):
         raise ValueError("prior sleeve fills do not match accepted allocations")
-    ideals = [target * cumulative_filled / abs(net) for target in targets]
-    actual = [max(lower, value.to_integral_value(rounding=ROUND_DOWN))
-              for value, lower in zip(ideals, floors)]
-    difference = cumulative_filled - sum(actual, _ZERO)
-    while difference != _ZERO:
-        direction = _ONE if difference > _ZERO else -_ONE
-        candidates: list[tuple[Decimal, str, str, int]] = []
-        for index, (allocation, ideal, allocated) in enumerate(
-            zip(allocations, ideals, actual)
-        ):
-            if direction > _ZERO and allocated < targets[index]:
-                score = ideal - allocated
-            elif direction < _ZERO and allocated > floors[index]:
-                score = allocated - ideal
-            else:
-                continue
-            candidates.append(
-                (score, allocation.sleeve_id, allocation.intent_id, index)
-            )
-        if not candidates:
-            raise RuntimeError("unable to conserve sleeve fill quantity")
-        candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
-        actual[candidates[0][3]] += direction
-        difference -= direction
+    actual = [
+        max(lower, (2 * filled * target + total) // (2 * total))
+        for target, lower in zip(targets, floors)
+    ]
+    difference = filled - sum(actual)
+    direction = 1 if difference > 0 else -1
+    for _ in range(abs(difference)):
+        priorities = (
+            (Fraction(2 * count + direction, target), item.sleeve_id, item.intent_id, index)
+            for index, (item, count, target) in enumerate(zip(allocations, actual, targets))
+            if (count < target if direction > 0 else count > floors[index])
+        )
+        chosen = min(priorities) if direction > 0 else max(priorities)
+        actual[chosen[-1]] += direction
     return [value * sign for value in actual]
 
 

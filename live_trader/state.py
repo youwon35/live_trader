@@ -15438,17 +15438,25 @@ def apply_execution_events_to_local_orders(
         if not event_id or (event_id in known_event_ids and connection is None):
             continue
         matches = _matching_execution_orders(event)
+        pending = None
         # A stream fill can arrive before the HTTP call returns and before
         # the submitting process publishes the order to the UI. Only use
         # the exact client key, never infer a match from the instrument.
         if not matches and connection is not None:
             client_key = str(event.get("order_id") or "").strip()
             if client_key and client_key != "-":
-                if client_key not in pending_by_key:
-                    pending_by_key[client_key] = PROGRAM_LEDGER.order_dispatch_for_idempotency_key(
-                        client_key, connection=connection,
-                    )
-                pending = pending_by_key[client_key]
+                broker = str(event.get("broker_id") or "").strip().lower()
+                key = (broker, client_key)
+                if key not in pending_by_key:
+                    if broker == "binance" and re.fullmatch(r"(?:lt|sc)-[0-9a-f]{32}", client_key):
+                        pending_by_key[key] = PROGRAM_LEDGER.binance_dispatch_for_client_identifier(
+                            client_key, connection=connection,
+                        )
+                    else:
+                        pending_by_key[key] = PROGRAM_LEDGER.order_dispatch_for_idempotency_key(
+                            client_key, connection=connection,
+                        )
+                pending = pending_by_key[key]
                 if (pending and pending.get("state") in {"dispatch_pending", "unknown", "acknowledged", "partially_filled"}
                         and execution_event_matches_local_order(event, pending)):
                     matches = [pending]
@@ -15460,7 +15468,7 @@ def apply_execution_events_to_local_orders(
             if key not in staged:
                 revised = dict(order)
                 dispatch_key = order.get("idempotency_key")
-                in_flight = pending_by_key.get(dispatch_key) is order
+                in_flight = pending is order
                 if connection is not None and dispatch_key and not in_flight:
                     current = PROGRAM_LEDGER.order_dispatch_for_idempotency_key(dispatch_key, connection=connection)
                     if current:

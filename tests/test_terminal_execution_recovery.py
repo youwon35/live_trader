@@ -38,6 +38,79 @@ class TerminalExecutionTests(unittest.TestCase):
             row["oms_order_id"] = oms.order_id
         return row
 
+    def test_binance_fills_before_ack_use_the_saved_wire_id_and_keep_manual_trades_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProgramLedger(Path(directory) / "fixture.sqlite")
+            wire = {}
+            for strategy in ("A", "B"):
+                key = f"fixture:binance:BTCUSDT:BUY:{strategy}"
+                intent = state.OrderIntent(
+                    strategy_id=strategy, symbol="BTCUSDT", asset="crypto", side="BUY", quantity=5,
+                    reference_price=100, mode="LIVE", reason="fixture",
+                    metadata={"broker_id": "binance", "native_open_boundary": {}},
+                )
+                request = state.live_broker_payload(intent, idempotency_key=key)
+                wire[strategy] = request["identifier"]
+                self.assertNotEqual(key, wire[strategy])
+                store.checkpoint_order_dispatch(dict(
+                    strategy_id=strategy, trace_id="trace-" + strategy, order_id="local-" + strategy,
+                    broker_id="binance", broker_order_id="-", idempotency_key=key, symbol="BTCUSDT",
+                    side="BUY", state="dispatch_pending", broker_request=request,
+                ))
+            self.enterContext(patch.object(state, "PROGRAM_LEDGER", store))
+            router = self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value
+            router.poll_execution_events.return_value = dict(accounts=[], positions=[], events=[])
+            self.enterContext(patch.object(state, "record_new_execution_traces"))
+            self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
+            self.enterContext(patch.object(state, "notify_new_live_fills", return_value=0))
+
+            def trade(identifier, number, trade_id, quantity, cumulative):
+                return parse_binance_execution_report(dict(
+                    e="executionReport", s="BTCUSDT", c=identifier, i=number, t=trade_id, S="BUY",
+                    X="PARTIALLY_FILLED", x="TRADE", L=100, l=quantity, z=cumulative,
+                ))
+
+            batch = [trade(wire["A"], 41, 1, 2, 2), trade("manual", 42, 2, 7, 7),
+                     trade(wire["B"], 43, 3, 1, 1), trade(wire["A"], 41, 4, 1, 3)]
+            for _ in range(2):
+                with patch.object(state.LIVE_EXECUTION_STREAMS, "drain", return_value=[dict(e) for e in batch]):
+                    state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+            self.assertEqual([], state.STATE["orders"])
+            self.assertEqual({"A": ("41", 3), "B": ("43", 1)},
+                             {o["strategy_id"]: (o["broker_order_id"], o.get("filled_quantity"))
+                              for o in store.order_dispatch_rows()})
+            events = store.execution_event_rows()
+            self.assertEqual(4, len(events))
+            self.assertEqual({"41": "trace-A", "42": "", "43": "trace-B"},
+                             {e["broker_order_id"]: e["trace_id"] for e in events})
+
+    def test_shared_cash_client_id_requires_consistent_and_unique_dispatch_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProgramLedger(Path(directory) / "fixture.sqlite")
+            wire = "sc-" + "a" * 32
+
+            def persist(key, client, recorded):
+                store.checkpoint_order_dispatch(dict(
+                    order_id="local-" + key, idempotency_key=key, broker_id="binance",
+                    state="dispatch_pending", broker_request=dict(identifier=client),
+                    metadata=dict(shared_cash_intent_key=recorded),
+                ))
+
+            def resolve(identifier):
+                with store.connection() as conn:
+                    return store.binance_dispatch_for_client_identifier(identifier, connection=conn)
+
+            persist("one", wire, wire)
+            self.assertEqual("one", resolve(wire)["idempotency_key"])
+            bad = "sc-" + "b" * 32
+            persist("two", bad, wire)
+            self.assertIsNone(resolve(bad))
+            persist("three", wire, wire)
+            self.assertIsNone(resolve(wire))
+            wrong_hash = "lt-" + "a" * 32
+            persist("four", wrong_hash, wrong_hash)
+            self.assertIsNone(resolve(wrong_hash))
+
     def test_cancel_recovers_only_missing_partial_fill_and_survives_replay_after_restart(self):
         row = self.make_order(managed=True)
         first = upbit("trade", trade_uuid="one", volume=1, price=100, executed_volume=1,

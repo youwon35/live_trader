@@ -2477,6 +2477,43 @@ class ProgramLedger:
             else None
         )
 
+    def binance_dispatch_for_client_identifier(
+        self, identifier: str, *, connection: sqlite3.Connection,
+    ) -> dict[str, Any] | None:
+        """Resolve a transformed spot client ID against the original pre-send request."""
+        rows = connection.execute(
+            """
+            SELECT order_id, idempotency_key, broker_id, broker_order_id,
+                   state, created_at, updated_at, order_json
+            FROM order_dispatch_journal
+            WHERE broker_id = 'binance' AND (
+                idempotency_key = ? OR
+                CASE WHEN json_valid(order_json)
+                     THEN json_extract(order_json, '$.broker_request.identifier') END = ?
+            )
+            LIMIT 2
+            """,
+            (identifier, identifier),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        order = self._dispatch_order_from_row(row)
+        if order.get("idempotency_key") != row["idempotency_key"]:
+            return None
+        if identifier == row["idempotency_key"]:
+            return order
+        if identifier.startswith("lt-"):
+            from .verified_terminal_cache import spot_client_identifier
+
+            if spot_client_identifier("binance", row["idempotency_key"]) == identifier:
+                return order
+        elif identifier.startswith("sc-"):
+            metadata = order.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("shared_cash_intent_key") == identifier:
+                return order
+        return None
+
     def order_dispatch_rows(
         self,
         limit: int = 5000,
