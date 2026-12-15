@@ -106,6 +106,42 @@ class LivePortfolioLedgerTest(unittest.TestCase):
             sum((item.signed_quantity for item in plan.allocations), Decimal("0")),
         )
 
+    def test_partial_fill_rounding_never_reverses_a_sleeve_after_restart(self):
+        holdings = [0, 0, 0]
+        cash = 0
+        fees = 0
+        path = Path(self.temporary.name) / "portfolio.sqlite3"
+        for side, targets, direction in (("BUY", [1, 3, 3], 1), ("SELL", [0, 0, 0], -1)):
+            plan = build_symbol_net_plan(
+                scope_id=self.scope_id, portfolio_id="portfolio-one", portfolio_hash="hash-one",
+                targets=tuple(SleeveTarget(f"{side}-{k}", k, "005930", q) for k, q in zip("abc", targets)),
+                current_positions={(k, "005930"): q for k, q in zip("abc", holdings)},
+                broker_quantity=sum(holdings),
+            )
+            _accept(self.ledger, plan, side, local_id=f"local-{side}")
+            # At 3 shares the allocations are (1, 1, 1). Rounding 4 afresh
+            # would produce (0, 2, 2), inventing a trade in the other direction.
+            for n, (quantity, price) in enumerate(((3, 100), (1, 200), (3, 300))):
+                event = {
+                    **_execution_identity(self.ledger, self.scope_id, side),
+                    "event_id": f"{side}-{n}", "symbol": "005930", "side": side,
+                    "quantity": quantity, "price": price, "fee": 1,
+                    "state": "FILLED" if n == 2 else "PARTIALLY_FILLED",
+                }
+                self.ledger.apply_execution_events(self.scope_id, [event])
+                self.ledger = LivePortfolioLedger(path)
+                self.assertEqual(0, self.ledger.apply_execution_events(self.scope_id, [event]).applied_fills)
+                current = [self.ledger.sleeve_quantity(self.scope_id, k, "005930") for k in "abc"]
+                self.assertTrue(all((b - a) * direction >= 0 for a, b in zip(holdings, current)))
+                self.assertEqual(sum(holdings) + direction * quantity, sum(current))
+                holdings = current
+                cash -= direction * quantity * price + 1
+                fees += 1
+                balance = self.ledger.balances(self.scope_id)["portfolio"]
+                self.assertEqual((cash, fees), (balance["cashFlow"], balance["fees"]))
+            self.assertEqual(targets, holdings)
+        self.ledger.verify_hash_chain(self.scope_id)
+
     def test_partial_fills_and_late_exact_fee_are_append_only(self) -> None:
         plan = self._two_sleeve_buy()
         _accept(

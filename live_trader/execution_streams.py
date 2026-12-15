@@ -168,18 +168,13 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
             if remaining_volume is not None and remaining_volume <= 0
             else "partially_filled"
         )
-    price = _float(
-        payload.get("trade_price")
-        or payload.get("tradePrice")
-        or (
-            payload.get("price")
-            if is_trade_delta
-            else payload.get("avg_price")
-            or payload.get("avgPrice")
-            or payload.get("price")
-        )
-        or 0
-    )
+    average = _float(payload.get("avg_price") or payload.get("avgPrice"))
+    if not math.isfinite(average) or average < 0:
+        average = 0.0
+    # A PRICE buy reports the entire budget in price. Only a trade delta
+    # can use a single trade's price to value its executed quantity.
+    price = (_float(payload.get("trade_price") or payload.get("tradePrice") or payload.get("price"))
+             if is_trade_delta else average)
     event_component = (
         f"{trade_uuid}:{state}"
         if trade_uuid
@@ -188,6 +183,9 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
             f"{payload.get('trades_count') or payload.get('tradesCount') or 0}"
         )
     )
+    if not is_trade_delta and executed > 0 and not average:
+        # An otherwise identical, priced confirmation must survive deduplication.
+        event_component += ":unpriced"
     return {
         "event_id": f"upbit:{order_uuid}:{event_component}",
         "broker_id": "upbit",
@@ -216,11 +214,7 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
         "cumulative_fee": (
             paid_fee if paid_fee_value is not None else None
         ),
-        "cumulative_average_price": _float(
-            payload.get("avg_price")
-            or payload.get("avgPrice")
-            or 0
-        ),
+        "cumulative_average_price": average,
     }
 
 

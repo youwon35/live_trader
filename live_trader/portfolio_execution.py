@@ -24,6 +24,7 @@ _ZERO = Decimal("0")
 _ONE = Decimal("1")
 _MONEY_QUANTUM = Decimal("0.00000001")
 _DOMESTIC_SYMBOL = re.compile(r"^[0-9]{6}$")
+_FillTotals = tuple[Decimal, Decimal, dict[tuple[str, str], Decimal]]
 
 
 def _text(value: Any, field: str) -> str:
@@ -557,6 +558,7 @@ def _proportional_signed_quantities(
     allocations: Sequence[SleeveAllocation],
     cumulative_filled: Decimal,
     side: str,
+    previous: Sequence[Decimal],
 ) -> list[Decimal]:
     net = sum((item.signed_quantity for item in allocations), _ZERO)
     sign = _ONE if side == "BUY" else -_ONE
@@ -564,31 +566,26 @@ def _proportional_signed_quantities(
         raise ValueError("allocation net does not match broker side")
     if cumulative_filled > abs(net):
         raise ValueError("cumulative fill exceeds accepted order")
-    ratio = cumulative_filled / abs(net)
-    ideals = [item.signed_quantity * ratio for item in allocations]
-    actual = [
-        abs(value).to_integral_value(rounding=ROUND_DOWN)
-        * (_ONE if value >= _ZERO else -_ONE)
-        for value in ideals
-    ]
-    difference = cumulative_filled * sign - sum(actual, _ZERO)
+    # Rounding each cumulative snapshot independently can take a share
+    # back from a sleeve as more shares fill. Past fills are immutable.
+    targets = [item.signed_quantity * sign for item in allocations]
+    floors = [quantity * sign for quantity in previous]
+    if (len(floors) != len(targets) or sum(floors, _ZERO) > cumulative_filled
+            or any(not _ZERO <= lower <= target for lower, target in zip(floors, targets))):
+        raise ValueError("prior sleeve fills do not match accepted allocations")
+    ideals = [target * cumulative_filled / abs(net) for target in targets]
+    actual = [max(lower, value.to_integral_value(rounding=ROUND_DOWN))
+              for value, lower in zip(ideals, floors)]
+    difference = cumulative_filled - sum(actual, _ZERO)
     while difference != _ZERO:
         direction = _ONE if difference > _ZERO else -_ONE
         candidates: list[tuple[Decimal, str, str, int]] = []
         for index, (allocation, ideal, allocated) in enumerate(
             zip(allocations, ideals, actual)
         ):
-            if (
-                direction > _ZERO
-                and allocation.signed_quantity > _ZERO
-                and allocated < allocation.signed_quantity
-            ):
+            if direction > _ZERO and allocated < targets[index]:
                 score = ideal - allocated
-            elif (
-                direction < _ZERO
-                and allocation.signed_quantity < _ZERO
-                and allocated > allocation.signed_quantity
-            ):
+            elif direction < _ZERO and allocated > floors[index]:
                 score = allocated - ideal
             else:
                 continue
@@ -600,7 +597,7 @@ def _proportional_signed_quantities(
         candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
         actual[candidates[0][3]] += direction
         difference -= direction
-    return actual
+    return [value * sign for value in actual]
 
 
 def _allocate_money(total: Decimal, weights: Sequence[Decimal]) -> list[Decimal]:
@@ -1136,7 +1133,7 @@ class LivePortfolioLedger:
 
     def _fill_totals(
         self, connection: sqlite3.Connection, scope_id: str
-    ) -> dict[str, tuple[Decimal, Decimal]]:
+    ) -> dict[str, _FillTotals]:
         rows = connection.execute(
             """
             SELECT payload_json FROM live_portfolio_events_v1
@@ -1145,16 +1142,19 @@ class LivePortfolioLedger:
             """,
             (scope_id,),
         ).fetchall()
-        result: dict[str, tuple[Decimal, Decimal]] = {}
+        result: dict[str, _FillTotals] = {}
         for row in rows:
             payload = json.loads(row["payload_json"])
             if not payload.get("brokerOrderKey") or not payload.get("accountFingerprint"):
                 continue
             plan_id = str(payload.get("planId") or "")
-            quantity, notional = result.get(plan_id, (_ZERO, _ZERO))
+            quantity, notional, sleeves = result.get(plan_id, (_ZERO, _ZERO, {}))
             fill_quantity = _quantity(payload.get("brokerQuantity"), "stored broker fill")
             fill_notional = _decimal(payload["fillNotional"], "stored broker fill notional", minimum=_ZERO)
-            result[plan_id] = quantity + fill_quantity, notional + fill_notional
+            for item in payload["allocations"]:
+                key = (item["sleeveId"], item["intentId"])
+                sleeves[key] = sleeves.get(key, _ZERO) + _signed_quantity(item["signedQuantity"], "stored allocation")
+            result[plan_id] = quantity + fill_quantity, notional + fill_notional, sleeves
         return result
 
     def apply_execution_events(
@@ -1392,7 +1392,7 @@ class LivePortfolioLedger:
                                 )
                             )
                         continue
-                    previous, previous_notional = filled.get(plan_id, (_ZERO, _ZERO))
+                    previous, previous_notional, sleeves = filled.get(plan_id, (_ZERO, _ZERO, {}))
                     fill_notional = source_notional
                     if event.get("quantity_mode") == "cumulative":
                         if quantity <= previous:
@@ -1408,15 +1408,12 @@ class LivePortfolioLedger:
                     if cumulative > order_quantity:
                         raise ValueError("cumulative execution exceeds accepted order")
                     allocations = self._row_allocations(order)
+                    keys = [(item.sleeve_id, item.intent_id) for item in allocations]
+                    previous_signed = [sleeves.get(key, _ZERO) for key in keys]
+                    if abs(sum(previous_signed, _ZERO)) != previous:
+                        raise ValueError("prior sleeve fills do not equal broker fill quantity")
                     cumulative_signed = _proportional_signed_quantities(
-                        allocations, cumulative, str(order["side"])
-                    )
-                    previous_signed = (
-                        _proportional_signed_quantities(
-                            allocations, previous, str(order["side"])
-                        )
-                        if previous > _ZERO
-                        else [_ZERO for _item in allocations]
+                        allocations, cumulative, str(order["side"]), previous_signed
                     )
                     increments = [
                         current - prior
@@ -1490,7 +1487,7 @@ class LivePortfolioLedger:
                         })
                     inserted = self._append_events(connection, ledger_events)
                     if inserted:
-                        filled[plan_id] = cumulative, previous_notional + fill_notional
+                        filled[plan_id] = cumulative, previous_notional + fill_notional, dict(zip(keys, cumulative_signed))
                         applied_fills += 1
                 if state in {"CANCELED", "CANCELLED", "REJECTED", "EXPIRED"}:
                     status_event = {
@@ -1654,7 +1651,7 @@ class LivePortfolioLedger:
         return tuple(
             str(row["broker_order_key"] or row["broker_order_id"])
             for row in orders
-            if filled.get(str(row["plan_id"]), (_ZERO, _ZERO))[0]
+            if filled.get(str(row["plan_id"]), (_ZERO, _ZERO, {}))[0]
             < _quantity(row["quantity"], "accepted quantity")
             and str(row["plan_id"]) not in terminal
         )

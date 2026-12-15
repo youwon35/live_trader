@@ -9,6 +9,7 @@ from live_trader.execution_streams import (
     parse_binance_execution_report, parse_binance_futures_order_update, parse_upbit_my_order,
 )
 from live_trader.program_ledger import ProgramLedger
+from live_trader.order_diagnostic_rows import build_order_diagnostic_rows
 
 
 def upbit(status, **details):
@@ -74,6 +75,41 @@ class TerminalExecutionTests(unittest.TestCase):
         state.apply_execution_events_to_local_orders([event])
         self.assertEqual(("unknown", "reconcile_required"), (row["state"],row["queue_state"]))
         self.assertEqual(0, event["quantity"])
+
+    def test_unpriced_completion_does_not_book_the_cash_budget_as_a_unit_price(self):
+        for prior in (0, 1):
+            with self.subTest(prior=prior):
+                row = self.make_order()
+                row["broker_request"].update(order_type="PRICE", price=200000)
+                if prior:
+                    trade = upbit("trade", trade_uuid="one", volume=1, price=90000, executed_volume=1,
+                                  remaining_volume=1, paid_fee=45, trade_fee=45)
+                    state.apply_execution_events_to_local_orders([trade])
+                missing = upbit("done", executed_volume=2, price=200000, paid_fee=100)
+                state.apply_execution_events_to_local_orders([missing])
+                self.assertEqual(("unknown", "reconcile_required"), (row["state"], row["queue_state"]))
+                self.assertEqual((prior, prior * 45), (row.get("filled_quantity", 0), row.get("fee", 0)))
+                final = upbit("done", executed_volume=2, price=200000, avg_price=100000, paid_fee=100)
+                state.apply_execution_events_to_local_orders([final], {missing["event_id"]})
+                self.assertEqual(("filled", 2, 100000, 100),
+                                 tuple(row[k] for k in ("state", "filled_quantity", "average_fill_price", "fee")))
+
+    def test_persisted_cancel_with_missed_fill_and_late_fee_preserves_both_facts(self):
+        row = self.make_order()
+        row.update(expected_fee=3, expected_fee_currency="KRW")
+        row["broker_request"].update(price=150)
+        events = [upbit("cancel", executed_volume=3, avg_price=120, paid_fee=2),
+                  upbit("cancel", executed_volume=3, avg_price=120, paid_fee=3)]
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = ProgramLedger(Path(directory) / "synthetic.sqlite")
+            expected = ("canceled", "confirmed", "3", "360")
+            for event, fee in zip(events, ("2", "3")):
+                state.apply_execution_events_to_local_orders([event])
+                ledger.record_execution_events([event])
+                [diagnosis] = build_order_diagnostic_rows([row], ledger.execution_event_rows())
+                self.assertEqual(expected, tuple(diagnosis[k] for k in
+                    ("broker_state", "cancel_status", "filled_quantity", "filled_amount")))
+                self.assertEqual(fee, diagnosis["actual_fee"])
 
     def test_cancel_can_add_confirmed_fee_without_another_fill(self):
         row = self.make_order(managed=True)

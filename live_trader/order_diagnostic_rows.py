@@ -197,6 +197,7 @@ def _fill_totals(events: list[_Row], broker: str, currency: str | None, issues: 
     watermarks = {}
     fee_units = set()
     cumulative_fees = defaultdict(set)
+    fee_increases = defaultdict(dict)
     invalid = False
     for event in events:
         if event.get("reconciliation_warning") or event.get("financial_projection_proven") is False:
@@ -219,7 +220,10 @@ def _fill_totals(events: list[_Row], broker: str, currency: str | None, issues: 
                 watermarks[watermark] = average
             else:
                 watermarks.setdefault(watermark, None)
-        if _state(event) not in _FILL:
+        # Upbit may confirm the paid fee only on a zero-delta cancellation.
+        cancel_fee = (broker == "upbit" and applied and cumulative and _state(event) == "canceled"
+                      and qty == 0 and watermark and not event.get("reconciliation_warning"))
+        if _state(event) not in _FILL and not cancel_fee:
             if qty:
                 issues.append("체결 외 상태에 양수 수량이 있어 체결 합계에서 제외했습니다.")
             continue
@@ -236,6 +240,10 @@ def _fill_totals(events: list[_Row], broker: str, currency: str | None, issues: 
             if paid is not None and watermark is not None:
                 cumulative_fees[watermark].add(paid)
                 fee_units.add(unit)
+                increase = _number(event.get("fee"))
+                if (broker == "upbit" and applied and qty == 0 and event.get("fee_mode") == "cumulative"
+                        and increase and event.get("actual_fee_observed") is True):
+                    fee_increases[watermark][paid] = increase
         if not qty or (cumulative and not applied):
             continue
         if cumulative and broker == "upbit" and not _number(event.get("cumulative_average_price")):
@@ -271,7 +279,14 @@ def _fill_totals(events: list[_Row], broker: str, currency: str | None, issues: 
         if len(cumulative_fees[total]) == 1:
             fee = next(iter(cumulative_fees[total]))
         elif cumulative_fees[total]:
-            issues.append("같은 누적 체결 수량의 수수료 기록이 서로 다릅니다.")
+            # Require each change to be backed by the exact delta applied to
+            # the ledger. A conflicting raw report alone cannot settle costs.
+            amounts = sorted(cumulative_fees[total])
+            if all(current in fee_increases[total] and _close(previous + fee_increases[total][current], current)
+                   for previous, current in zip(amounts, amounts[1:])):
+                fee = amounts[-1]
+            else:
+                issues.append("같은 누적 체결 수량의 수수료 기록이 서로 다릅니다.")
         elif complete and all(f is not None for _, _, f in deltas):
             fee = sum(f for _, _, f in deltas)
     elif fee_units:
@@ -294,6 +309,13 @@ def _diagnose(order: _Row, events: list[_Row], reference: str, issues: list[str]
     expected_unit = _currency(request.get("expected_fee_currency", order.get("expected_fee_currency", currency)))
     local = _state(order) if order else "missing"
     states = {_state(event) for event in events}
+    # A coalesced Upbit cancellation is stored as a partial fill to account
+    # for its positive delta, with the terminal state retained separately.
+    if broker == "upbit":
+        states.update(e["reported_state"] for e in events
+                      if _state(e) == "partially_filled" and e.get("reported_state") in ("canceled", "expired")
+                      and e.get("applied_quantity_mode") == "incremental" and e.get("quantity_mode") == "cumulative"
+                      and not e.get("reconciliation_warning"))
     terminal = states & _TERMINAL
     conflicts = []
     if len(terminal) > 1:
