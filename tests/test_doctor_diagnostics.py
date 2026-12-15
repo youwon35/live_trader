@@ -26,6 +26,17 @@ class DoctorDiagnosticsTests(unittest.TestCase):
         state.STATE["broker_reconciliation"] = self.original_reconciliation
         state.STATE["reconciliation_last_run"] = self.original_reconciliation_last_run
 
+    def test_cancel_capability_does_not_advertise_amendment(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            kis = next(row for row in brokers.broker_diagnostics() if row["broker_id"] == "kis")
+        cancel = next(item for item in kis["capabilities"] if item["key"] == "cancel_order")
+        self.assertTrue(cancel["implemented"])
+        self.assertIn("취소", cancel["label"])
+        self.assertNotIn("정정", cancel["label"])
+        self.assertIn("정정은 지원하지 않습니다", cancel["detail"])
+        contract = next(row for row in brokers.broker_adapter_contract() if row["method"] == "cancel_order")
+        self.assertEqual("주문 취소", contract["purpose"])
+
     def test_configured_adapter_diagnostics_do_not_grant_runtime_order_authority(self) -> None:
         environment = {
             "LIVE_TRADER_ENABLE_REAL_ORDERS": "false",

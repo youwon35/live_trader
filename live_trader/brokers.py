@@ -276,7 +276,7 @@ BROKER_SPECS = (
                 "inquire-daily-ccld 전체 페이지에서 미체결·부분체결·체결·취소·거부를 공식 ODNO 기준으로 확정함",
             ),
             ("place_order", "현금 주문 전송", True, "국내/해외 주식 실계좌 주문 요청 생성 구현됨"),
-            ("cancel_order", "주문 취소/정정", True, "국내/해외 원주문번호 기반 전량 취소 요청 구현됨"),
+            ("cancel_order", "주문 취소", True, "국내·해외 원주문번호로 미체결 잔량 전부를 취소 요청합니다. 가격·수량 정정은 지원하지 않습니다."),
         ),
         "automation_group": "stock",
         "asset_scope": ("한국주식", "미국주식", "금/오일 ETF", "ETF"),
@@ -522,7 +522,7 @@ def broker_adapter_contract() -> list[dict[str, str]]:
         {"method": "get_account_snapshot", "purpose": "현금/잔고/평가금액 조회", "status": "interface_ready"},
         {"method": "list_positions", "purpose": "브로커 포지션 대조", "status": "interface_ready"},
         {"method": "place_order", "purpose": "서명된 실주문 요청 생성/전송", "status": "interface_ready"},
-        {"method": "cancel_order", "purpose": "주문 취소/정정", "status": "interface_ready"},
+        {"method": "cancel_order", "purpose": "주문 취소", "status": "interface_ready"},
         {"method": "stream_executions", "purpose": "체결/계좌 이벤트 스트림", "status": "interface_ready"},
         {
             "method": "poll_execution_events",
