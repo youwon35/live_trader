@@ -24,6 +24,19 @@ def evidence(selected,phase,symbol,now,exchange='KRX'):
   'window':session_window_at(selected,now)}
 
 class ProfileIntegrationTests(unittest.TestCase):
+ def test_us_ticker_containing_kr_uses_overseas_order_and_cancel(self):
+  with patch.dict(os.environ,ENV,clear=True):
+   for symbol in ("KR", "XKRA"):
+    p={"symbol":symbol,"asset":"US_STOCK","exchange":"NYSE","side":"BUY","quantity":1,"price":12.34}
+    order=build_kis_live_order_request(p,access_token="synthetic")
+    cancel=build_kis_cancel_order_request({**p,"broker_order_id":"2"},access_token="synthetic")
+    for request in (order,cancel):
+     with self.subTest(symbol=symbol,route=request.endpoint):
+      self.assertIn("/overseas-stock/",request.endpoint)
+      self.assertEqual("NYSE",request.body["OVRS_EXCG_CD"])
+    self.assertEqual("12.34",order.body["OVRS_ORD_UNPR"])
+    self.assertFalse(build_kis_cancel_order_request(p,access_token="synthetic").can_send)
+
  def test_actual_live_builder_and_cancel_keep_original_nxt_pre_class(self):
   selected=profile('EXTENDED',market='KR',provider='kis');now=datetime(2026,11,17,23,tzinfo=UTC)
   p={'stockSessionProfile':selected,'stockSessionProfileHash':profile_hash(selected),'sessionPhase':'PRE',

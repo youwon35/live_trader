@@ -33,7 +33,7 @@ def _shared_request_hash(row, proof):
         raise ValueError("OWNED_SHARED_CASH_TERMINAL_REQUEST_CHANGED")
 
 
-def _shared_placement_matches(row, order, client):
+def _binance_placement_matches(row, order, client):
     if order.get("clientOrderId") == client:
         return True
     # Cancellation can replace the original venue client ID. The previously
@@ -41,6 +41,7 @@ def _shared_placement_matches(row, order, client):
     ack = row.get("broker_response") or {}
     placed = ack.get("json") or {}
     return (order.get("status") == "CANCELED" and ack.get("ok") is True
+            and type(order.get("time")) is int and order["time"] > 0
             and placed.get("clientOrderId") == client
             and placed.get("symbol") == order.get("symbol")
             and placed.get("orderId") == order.get("orderId")
@@ -228,6 +229,27 @@ class NativeSpotRuntime:
         metadata = row["metadata"]
         venue_time = order.get("updateTime")
         executed = decimal_value(order.get("executedQty"), "actual executed quantity")
+        ordinary_spend = None
+        if not shared:
+            kind = str(request.get("order_type") or "").upper()
+            if (not _binance_placement_matches(row, order, request["identifier"])
+                    or kind not in {"MARKET", "LIMIT"} or order.get("type") != kind
+                    or (order["status"] == "FILLED" and not executed)
+                    or (order["status"] == "REJECTED" and executed)):
+                raise ValueError("OWNED_BINANCE_TERMINAL_IDENTITY_MISMATCH")
+            if side == "BUY" and kind == "MARKET":
+                # Quantity may exceed the estimate on a better fill. Compare quote spend.
+                cap = decimal_value(request.get("native_spot_quote_amount") or request.get("notional"),
+                                    "market buy quote cap", positive=True)
+                ordinary_spend = decimal_value(order.get("cummulativeQuoteQty"), "spent quote")
+                if (decimal_value(order.get("origQuoteOrderQty"), "ordered quote") != cap
+                        or ordinary_spend > cap or bool(ordinary_spend) != bool(executed)):
+                    raise ValueError("OWNED_BINANCE_BUY_QUOTE_MISMATCH")
+            else:
+                requested = decimal_value(request.get("quantity"), "requested quantity", positive=True)
+                ordered = decimal_value(order.get("origQty"), "ordered quantity", positive=True)
+                if ordered > requested or executed > ordered or (order["status"] == "FILLED" and executed != ordered):
+                    raise ValueError("OWNED_BINANCE_ORDER_QUANTITY_MISMATCH")
         fills = []
         unsupported_fee = False
         with localcontext() as precision:
@@ -235,6 +257,7 @@ class NativeSpotRuntime:
             total = gross = quote_fees = Decimal(0)
             for trade in trades:
                 if (trade.get("symbol") != spec.symbol or str(trade.get("orderId")) != broker_order
+                        or type(trade.get("id")) is not int or trade["id"] < 0
                         or type(trade.get("isBuyer")) is not bool
                         or ("BUY" if trade["isBuyer"] else "SELL") != side):
                     raise ValueError("OWNED_TRADE_EXACT_ORDER_MISMATCH")
@@ -244,6 +267,8 @@ class NativeSpotRuntime:
                 currency = "BASE" if asset == contract["baseCurrency"] else asset
                 stamp = trade["time"]
                 fee = trade.get("commission")
+                if ordinary_spend is not None:
+                    gross += decimal_value(trade.get("quoteQty"), "actual quote amount", positive=True)
                 if shared:
                     order_time = order.get("time")
                     trade_id = trade.get("id")
@@ -271,6 +296,8 @@ class NativeSpotRuntime:
                 ))
             if total != executed:
                 raise ValueError("OWNED_TRADES_TOTAL_DIFFERS_FROM_ORDER")
+            if ordinary_spend is not None and gross != ordinary_spend:
+                raise ValueError("OWNED_BINANCE_BUY_QUOTE_MISMATCH")
             shared_facts = None
             if shared:
                 client = request.get("identifier")
@@ -281,7 +308,7 @@ class NativeSpotRuntime:
                 if (metadata.get("native_deployment_scope_hash") != scope["scopeHash"]
                         or not isinstance(client, str) or not re.fullmatch(r"sc-[a-f0-9]{32}", client)
                         or client != metadata.get("shared_cash_intent_key")
-                        or not _shared_placement_matches(row, order, client)
+                        or not _binance_placement_matches(row, order, client)
                         or request.get("symbol") != spec.symbol or request.get("side") != side
                         or request.get("order_type") != "MARKET" or order.get("type") != "MARKET"
                         or type(order_time) is not int or type(venue_time) is not int
@@ -352,6 +379,8 @@ class NativeSpotRuntime:
                     raise ValueError("OWNED_DISPATCH_UNRESOLVED")
                 continue
             spec=members[sid]
+            if not isinstance(row.get("broker_request"),dict):
+                raise ValueError("OWNED_SPOT_DISPATCH_REQUEST_MISSING")
             identity=terminal_identity(scope,spec,row)
             cached=self.terminal_cache.get(identity)
             if cached is not None:
@@ -373,11 +402,35 @@ class NativeSpotRuntime:
                 order,_=self.reader._get("upbit","/v1/order",query=query,headers={"Authorization":build_upbit_authorization(self.reader.settings["UPBIT_ACCESS_KEY"],self.reader.settings["UPBIT_SECRET_KEY"],query)})
                 if order.get("uuid")!=broker_order or order.get("market")!=spec.symbol or order.get("side")!=("bid" if row.get("side")=="BUY" else "ask") or order.get("state") not in {"done","cancel"}:
                     raise ValueError("OWNED_ORDER_TERMINAL_FILL_TRUTH_PENDING")
+                request = row["broker_request"]
+                kind = str(request.get("order_type") or "").lower()
+                if (order.get("identifier") != request["identifier"] or order.get("ord_type") != kind
+                        or kind not in ({"price","limit"} if row["side"] == "BUY" else {"market","limit"})):
+                    raise ValueError("OWNED_UPBIT_TERMINAL_IDENTITY_MISMATCH")
                 trades=order.get("trades")
                 if not isinstance(trades,list) or type(order.get("trades_count")) is not int or len(trades)!=order["trades_count"]:
                     raise ValueError("OWNED_UPBIT_TRADES_INCOMPLETE")
-                volume=sum((decimal_value(t.get("volume"),"trade volume",positive=True) for t in trades),Decimal(0))
+                seen = set()
+                for trade in trades:
+                    trade_id = trade.get("uuid") if isinstance(trade,dict) else None
+                    if (not isinstance(trade_id,str) or not trade_id.strip() or trade_id in seen
+                            or trade.get("market",spec.symbol) != spec.symbol
+                            or trade.get("side",order["side"]) != order["side"]):
+                        raise ValueError("OWNED_UPBIT_TRADE_IDENTITY_MISMATCH")
+                    seen.add(trade_id)
+                with localcontext() as precision:
+                    precision.prec=2048
+                    volume=sum((decimal_value(t.get("volume"),"trade volume",positive=True) for t in trades),Decimal(0))
+                    funds=sum((decimal_value(t.get("funds"),"trade funds",positive=True) for t in trades),Decimal(0))
                 if volume!=decimal_value(order.get("executed_volume"),"executed volume"):raise ValueError("OWNED_UPBIT_TRADES_TOTAL_MISMATCH")
+                if kind == "price":
+                    cap = decimal_value(request.get("price"), "requested spend", positive=True)
+                    if decimal_value(order.get("price"), "ordered spend", positive=True) != cap or funds > cap:
+                        raise ValueError("OWNED_UPBIT_BUY_QUOTE_MISMATCH")
+                else:
+                    requested = decimal_value(request.get("quantity"), "requested quantity", positive=True)
+                    if decimal_value(order.get("volume"), "ordered volume", positive=True) != requested or volume > requested:
+                        raise ValueError("OWNED_UPBIT_ORDER_QUANTITY_MISMATCH")
                 fee=decimal_value(order.get("paid_fee"),"paid fee")
                 if not volume and fee:raise ValueError('OWNED_ZERO_FILL_FEE_UNRECONCILED')
                 # Final immutable order-level receipt avoids reassigning a changing
@@ -385,7 +438,6 @@ class NativeSpotRuntime:
                 if volume:
                     with localcontext() as precision:
                         precision.prec=2048
-                        funds=sum((decimal_value(t.get("funds"),"trade funds",positive=True) for t in trades),Decimal(0))
                         pending.append((self._fill(scope,spec,row,"terminal-order",volume,funds/volume,fee,scope["quoteCurrency"],max(str(t["created_at"]) for t in trades)),row))
             fills=[fill for fill,_ in pending[first:]]
             proof=terminal_proof(identity,fills,broker_response=order,

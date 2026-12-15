@@ -46,6 +46,22 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
                 self.assertEqual("filled", correct["state"])
                 self.assertEqual("acknowledged", other["state"])
 
+    def test_client_binding_survives_lost_response_and_rejects_manual_stream_fills(self):
+        from live_trader.verified_terminal_cache import spot_client_identifier
+        for broker,stream in (("binance","binance_execution_report"),("upbit","upbit_my_order")):
+            with self.subTest(broker=broker):
+                item=order(broker=broker)
+                key="deployment:member:instrument:1:REBALANCE"
+                client=spot_client_identifier(broker,key)
+                item.update(idempotency_key=key,broker_order_id="-")
+                item["broker_request"]["identifier"]=client
+                match=dict(report(),broker_id=broker,raw_type=stream,order_id=client)
+                self.assertTrue(state.execution_event_matches_local_order(match,item))
+                item["broker_order_id"]="44"
+                for foreign in ("manual-order",""):
+                    self.assertFalse(state.execution_event_matches_local_order(dict(match,order_id=foreign),item))
+                self.assertTrue(state.execution_event_matches_local_order(match,item))
+
     def test_conflicts_and_ambiguous_ids_do_not_mutate_or_inherit_a_trace(self):
         for orders in ([dict(order(), broker_order_id="45")], [order(), order()],
                        [dict(order(), side="SELL")], [dict(order(), dry_run=True)]):

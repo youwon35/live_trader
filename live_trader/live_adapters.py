@@ -564,8 +564,11 @@ def split_kis_account(account_no: str, product_code: str) -> tuple[str, str]:
 
 
 def normalize_kis_market(symbol: str, asset_class: str = "") -> str:
-    text = f"{symbol} {asset_class}".upper()
-    if ".KS" in text or ".KQ" in text or "KR" in text or "한국" in text:
+    from .market_routes import market_asset
+
+    # "KR" may be part of a US ticker. Apply class hints to the class only.
+    category = str(asset_class or "").upper()
+    if "KR" in category or "한국" in category or market_asset(symbol, broker_id="kis") == "한국주식":
         return "KR"
     return "US"
 

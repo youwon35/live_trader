@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from collections import Counter
 from datetime import datetime
 from decimal import Decimal, localcontext
@@ -27,6 +28,83 @@ def _account_key(row: dict[str, Any]) -> str:
     broker_id = str(row.get("broker_id") or "").strip().lower()
     currency = str(row.get("currency") or "").strip().upper()
     return f"{broker_id}:{currency}" if broker_id and currency else ""
+
+
+def kis_risk_currency(symbol: str, asset: str, metadata: dict[str, Any]) -> str:
+    """Use one market identity for the balance and the absolute risk ceiling."""
+    from .kis_equity_execution import VENUES
+
+    ticker = str(symbol or "").strip().upper()
+    venue = str(metadata.get("exchange") or "").strip().upper()
+    if re.fullmatch(r"[0-9]{6}(?:\.K[QS])?", ticker) or (
+        venue == "KRX" and re.fullmatch(r"[0-9][A-Z0-9]{5}", ticker)
+    ):
+        currency = "KRW"
+    elif re.fullmatch(r"[A-Z][A-Z.\-]{0,9}", ticker) and not ticker.endswith((".KS", ".KQ")):
+        currency = "USD"
+    else:
+        return ""
+    if venue and VENUES.get(venue, (None,))[0] != currency:
+        return ""
+    markets = {"KR": "KRW", "KR_STOCK": "KRW", "한국주식": "KRW",
+               "US": "USD", "US_STOCK": "USD", "미국주식": "USD"}
+    for value in (asset, metadata.get("marketGroup"), metadata.get("market_group")):
+        market = str(value or "").strip().upper().replace("-", "_")
+        if market in markets and markets[market] != currency:
+            return ""
+    for key in ("quote_currency", "currency"):
+        value = metadata.get(key)
+        if value not in (None, "") and str(value).strip().upper() != currency:
+            return ""
+    return currency
+
+
+def cash_symbol_exposure(rows, broker: str, symbol: str, reference_price: object) -> float | None:
+    """Value existing holdings in order quote units, never as a strategy sell allowance."""
+    price = _number(reference_price)
+    if not isinstance(rows, list) or price is None or price <= 0:
+        return None
+    ticker = str(symbol or "").strip().upper()
+    if broker == "binance":
+        # Balance rows contain the base asset, not the trading pair.
+        base = ticker.removesuffix("USDT").removesuffix("-")
+    elif broker == "upbit":
+        base = ticker.removeprefix("KRW-")
+    else:
+        # KIS may report a KOSDAQ code with the default .KS display suffix.
+        base = ticker.removesuffix(".KS").removesuffix(".KQ")
+    if not base:
+        return None
+    total = 0.0
+    for row in rows:
+        if not isinstance(row, dict) or str(row.get("broker_id") or "").strip().lower() != broker:
+            continue
+        held = str(row.get("symbol") or "").strip().upper()
+        if not held:
+            return None
+        if broker == "kis":
+            held = held.removesuffix(".KS").removesuffix(".KQ")
+        elif broker == "upbit":
+            # unit_currency describes the acquisition pair, not a separate wallet.
+            held = held.split("-", 1)[-1]
+        if held != base and held != ticker:
+            continue
+        quantity = _number(row.get("broker_qty", row.get("quantity", row.get("qty"))))
+        if quantity is None or quantity < 0:
+            return None
+        # Spot reports either no market value or a historical cost basis.
+        # Keep a higher same-currency broker valuation as a conservative floor.
+        currency = str(row.get("currency") or "").strip().upper()
+        if broker == "kis" and currency and currency != ("KRW" if base[0].isdigit() else "USD"):
+            return None
+        value = row.get("broker_value")
+        if value is None or (broker == "upbit" and currency != "KRW"):
+            value = 0.0
+        value = _number(value)
+        if value is None:
+            return None
+        total += max(quantity * price, abs(value))
+    return total if math.isfinite(total) else None
 
 
 def _read(path: Path) -> dict[str, Any]:

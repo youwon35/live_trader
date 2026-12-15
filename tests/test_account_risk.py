@@ -162,6 +162,87 @@ class LiveRiskStateIntegrationTest(unittest.TestCase):
         state.STATE.clear()
         state.STATE.update(self.original_state)
 
+    def test_kis_balance_and_ceiling_must_use_same_market_even_without_quote(self):
+        now = datetime.now().timestamp()
+        state.STATE["account_risk"] = {"budgets": {
+            currency: dict(broker_id="kis", currency=currency, available_cash=value, observed_epoch=now)
+            for currency, value in (("KRW", 70000), ("USD", 9))
+        }}
+        for symbol, asset, venue, expected in [
+            ("005930.KS", "kr-stock", "KRX", "KRW"), ("123456.KQ", "한국주식", "KRX", "KRW"),
+            ("AAPL", "미국주식", "NASD", "USD"), ("BRK.B", "us-stock", "NYSE", "USD"),
+        ]:
+            intent = OrderIntent("unit", asset, symbol, "BUY", 1, 10, "SMALL_LIVE", "unit",
+                                 {"broker_id": "kis", "exchange": venue})
+            with self.subTest(symbol=symbol):
+                risk = state.account_risk_for_intent(intent)
+                self.assertEqual(expected, risk["currency"])
+                self.assertEqual(expected, state.absolute_currency_limits_for_intent(intent)["nativeCurrency"])
+                self.assertEqual(9 if expected == "USD" else 70000, risk["available_cash"])
+        del state.STATE["account_risk"]["budgets"]["USD"]
+        self.assertFalse(state.account_risk_for_intent(intent)["known"])
+
+    def test_kis_conflicting_or_unknown_market_cannot_borrow_a_cash_budget(self):
+        state.STATE["account_risk"] = {"budgets": {
+            k: dict(broker_id="kis", currency=k, available_cash=100, observed_epoch=datetime.now().timestamp())
+            for k in ("KRW", "USD")
+        }}
+        for symbol, extra in [("AAPL", {"currency":"KRW"}), ("AAPL", {"exchange":"KRX"}),
+                              ("005930.KS", {"marketGroup":"US_STOCK"}), ("???", {}),
+                              ("AAPL", {"quote_currency":"USD", "currency":"KRW"})]:
+            intent = OrderIntent("unit", "stock", symbol, "BUY", 1, 10, "SMALL_LIVE", "unit",
+                                 {"broker_id":"kis", **extra})
+            with self.subTest(symbol=symbol, extra=extra):
+                self.assertFalse(state.account_risk_for_intent(intent)["fresh"])
+                limits = state.absolute_currency_limits_for_intent(intent)
+                self.assertEqual(("BLOCKED", "0"), (limits["status"], limits["strategyCapitalLimit"]))
+
+    def test_cash_symbol_exposure_includes_existing_holdings_at_order_price(self):
+        from live_trader.brokers import parse_binance_positions, parse_upbit_positions, parse_kis_positions
+        rows = parse_binance_positions({"balances":[{"asset":"BTC","free":"1","locked":"2"}]})
+        rows += parse_upbit_positions([{"currency":"BTC","balance":"2","locked":"2","avg_buy_price":"1"}])
+        rows += parse_kis_positions({"output1":[{"pdno":"123456","hldg_qty":"5"}]})
+        state.STATE["broker_reconciliation"] = {"positions":rows}
+        for broker, symbol, expected in [("binance","BTCUSDT",300), ("upbit","KRW-BTC",400),
+                                         ("kis","123456.KQ",500), ("kis","123456",500), ("binance","ETHUSDT",0)]:
+            intent = OrderIntent("unit", "stock", symbol, "BUY", 1, 100, "SMALL_LIVE", "unit", {"broker_id":broker})
+            with self.subTest(broker=broker,symbol=symbol):
+                self.assertEqual(expected, state.broker_symbol_exposure(intent))
+
+    def test_cash_exposure_does_not_mix_quote_units_or_discard_higher_market_value(self):
+        intent = OrderIntent("unit", "코인", "KRW-BTC", "BUY", 1, 100, "SMALL_LIVE", "unit", {"broker_id":"upbit"})
+        row = dict(broker_id="upbit",symbol="USDT-BTC",currency="USDT",broker_qty=1,broker_value=500)
+        state.STATE["broker_reconciliation"] = {"positions":[row]}
+        self.assertEqual(100, state.broker_symbol_exposure(intent))
+        row.update(symbol="KRW-BTC", currency="KRW")
+        self.assertEqual(500, state.broker_symbol_exposure(intent))
+        row.update(symbol="AAPL", broker_id="kis")
+        self.assertIsNone(state.broker_symbol_exposure(replace(intent, symbol="AAPL", metadata={"broker_id":"kis"})))
+
+    def test_pretrade_blocks_additional_buy_over_cash_cap_without_blocking_verified_sale(self):
+        row = dict(broker_id="binance",symbol="BTC",currency="BTC",broker_qty=3,broker_value=0)
+        state.STATE["broker_reconciliation"] = {"positions":[row]}
+        intent = OrderIntent("unit", "코인", "BTCUSDT", "BUY", 1, 100, "SMALL_LIVE", "unit", {"broker_id":"binance"})
+        with patch.object(state, "absolute_currency_limits_for_intent",
+                          return_value={"maxOrderValue":"350","strategyCapitalLimit":"350"}):
+            context = state.pre_trade_context({}, intent, dry_run=False)
+            self.assertEqual(300,context.symbol_exposure)
+            checks = {check.label: check.status for check in state.PreTradeRiskGate().evaluate(intent,context).checks}
+            self.assertEqual("fail",checks["전략별 자본 한도"])
+            for bad in (None, float("nan"), float("inf"), -5):
+                with self.subTest(bad=bad):
+                    row["broker_qty"]=bad
+                    context = state.pre_trade_context({}, intent, dry_run=False)
+                    self.assertEqual(0,context.max_order_value)
+                    row["broker_qty"]=3
+                    invalid = state.pre_trade_context({}, replace(intent, reference_price=bad), dry_run=False)
+                    self.assertEqual(0,invalid.max_order_value)
+            sell = replace(intent,side="SELL")
+            with patch.object(state,"futures_risk_reducing_verified",return_value=True):
+                context=state.pre_trade_context({},sell,dry_run=False)
+                checks={check.label:check.status for check in state.PreTradeRiskGate().evaluate(sell,context).checks}
+                self.assertEqual("pass",checks["전략별 자본 한도"])
+
     def test_live_portfolio_weight_uses_observed_equity(self) -> None:
         intent = OrderIntent("sleeve", "kr-stock", "005930", "BUY", 1, 100, "SMALL_LIVE", "test")
         gate = {

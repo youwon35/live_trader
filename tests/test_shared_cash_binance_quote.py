@@ -66,13 +66,28 @@ class SharedCashBinanceQuoteTests(TestCase):
                            float(model["fillPrice"]), "SMALL_LIVE", "fixture", metadata)
 
     @staticmethod
-    def payload(intent):
+    def payload(intent, key="native-quote-fixture"):
         function = next(node for node in ast.parse((base.APP / "live_trader/state.py").read_text(encoding="utf-8")).body
                         if isinstance(node, ast.FunctionDef) and node.name == "live_broker_payload")
         namespace = {"__name__": P + ".state", "__package__": P, "OrderIntent": OrderIntent, "Any": object,
                      "safe_float": lambda value, default=0: float(value) if value is not None else default}
         exec(compile(ast.Module(body=[function], type_ignores=[]), "<live-broker-payload>", "exec"), namespace)
-        return namespace[function.name](intent, idempotency_key="native-quote-fixture")
+        return namespace[function.name](intent, idempotency_key=key)
+
+    def test_ordinary_oms_key_fits_binance_and_stays_unique_across_revisions(self):
+        from trading_runtime.oms import build_idempotency_key
+        intent=self.intent(position_percent=100, cash="700")
+        intent.metadata.pop("shared_cash_rebalance")
+        def key(revision):
+            return build_idempotency_key(portfolio_id="strategy-portfolio-1", strategy_instance_id="member-one",
+                instrument_id=intent.symbol, target_revision=revision, purpose="REBALANCE")
+        payload=self.payload(intent,key(1))
+        self.assertRegex(payload["identifier"],r"^lt-[a-f0-9]{32}$")
+        self.assertEqual(payload,self.payload(intent,key(1)))
+        self.assertNotEqual(payload["identifier"],self.payload(intent,key(2))["identifier"])
+        router, requests, _ = self.fake_order_route(Decimal("700"))
+        self.assertTrue(router.place_order(payload)["ok"])
+        self.assertEqual(requests[-1][2]["newClientOrderId"],payload["identifier"])
 
     def test_market_buy_uses_exact_rounded_quote_and_round_key(self):
         intent = self.intent()

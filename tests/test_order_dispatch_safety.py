@@ -719,6 +719,71 @@ class OrderDispatchSafetyTest(unittest.TestCase):
             self.assertTrue(unresolved["recovery"]["safeMode"])
             self.assertFalse(unresolved["recovery"]["assurance"]["checks"]["brokerReconciled"])
 
+    def test_drill_requires_a_terminal_dispatch_even_when_balances_match(self):
+        # A broker receipt is not a fill. Neither an old row nor a completed
+        # local queue proves that the broker stopped working the order.
+        with (patch.object(state, "snapshot", return_value={}),
+              patch.object(state, "reconciliation_snapshot", return_value={"summary": {"status": "pass"}})):
+            for index, (status, queue) in enumerate((
+                ("acknowledged", "submitted"), ("partially_filled", "submitted"),
+                ("cancel_pending", "submitted"), (" UNKNOWN ", "completed"),
+                ("filled", " RECONCILE_REQUIRED "),
+            )):
+                row = {
+                    "order_id": f"order-{index}", "idempotency_key": f"key-{index}",
+                    "broker_id": "kis", "broker_order_id": f"receipt-{index}", "dry_run": False,
+                    "state": status, "queue_state": queue, "created_at": "2026-07-30 01:00:00",
+                    "cancel_acknowledged_at": "2026-07-30T01:01:00+09:00" if status == "cancel_pending" else "",
+                }
+                with self.subTest(status=status), patch.object(
+                    state, "PROGRAM_LEDGER", ProgramLedger(self.ledger_path.with_name(f"scenario-{index}.sqlite3"))
+                ):
+                    self.assertTrue(state.PROGRAM_LEDGER.checkpoint_order_dispatch(row)["created"])
+                    result = state.run_recovery_drill()
+                    self.assertFalse(result["ok"])
+                    self.assertFalse(result["recovery"]["assurance"]["newEntriesAllowed"])
+                    self.assertFalse(result["recovery"]["assurance"]["checks"]["brokerReconciled"])
+                    self.assertTrue(state.STATE["new_entries_blocked"])
+                    self.assertEqual("MONITOR", state.STATE["mode"])
+
+    def test_drill_accepts_restored_settlement_and_ignores_simulated_orders(self):
+        pending = {
+            "order_id": "working", "idempotency_key": "pending", "broker_id": "kis",
+            "broker_order_id": "receipt", "state": "acknowledged", "queue_state": "submitted",
+            "dry_run": False, "created_at": "2026-07-30 01:00:00",
+        }
+        self.assertTrue(self.ledger.checkpoint_order_dispatch(pending)["created"])
+        state.STATE["orders"] = [pending]
+        state.RECOVERY_JOURNAL.save(state.recovery_state_payload(), reason="before-fill", idempotency_keys=["pending"])
+        self.assertTrue(self.ledger.update_order_dispatch({
+            **pending, "state": "filled", "queue_state": "completed", "updated_at": "2026-07-31 02:00:00",
+        }))
+        with (patch.object(state, "snapshot", return_value={}),
+              patch.object(state, "reconciliation_snapshot", return_value={"summary": {"status": "pass"}})):
+            state.restore_runtime_from_checkpoint()
+            self.assertEqual("filled", state.STATE["orders"][0]["state"])
+            simulated = dict(pending, order_id="simulated", idempotency_key="test", dry_run=True)
+            state.STATE["orders"].append(simulated)
+            self.assertTrue(state.run_recovery_drill()["ok"])
+            simulated["dry_run"] = False
+            self.assertFalse(state.run_recovery_drill()["ok"])
+
+    def test_restart_plan_does_not_hide_unsettled_or_unidentified_orders(self):
+        state.STATE["recovery_status"] = {"verified": True}
+        state.STATE["orders"] = [
+            {"order_id": "old", "state": "filled", "queue_state": "completed"},
+            {"order_id": "partial", "state": "partially_filled", "queue_state": "partially_filled"},
+            {"order_id": "working", "state": "accepted", "queue_state": "sent"},
+            {"order_id": "settlement", "state": "filled", "queue_state": "reconcile_required"},
+            {"state": "unknown"},
+        ]
+        plan = state.restart_recovery_plan_snapshot({}, {}, {})
+        self.assertEqual("MONITOR", plan["requiredMode"])
+        self.assertFalse(plan["canResume"])
+        self.assertCountEqual(["partial", "working", "settlement", "missing-order-id"], plan["unknownOrderIds"])
+        state.STATE["orders"] = state.STATE["orders"][:1]
+        self.assertTrue(state.restart_recovery_plan_snapshot({}, {}, {})["canResume"])
+
     def test_recovery_drill_file_write_failure_returns_a_blocked_result(self):
         with (patch.object(state, "snapshot", return_value={}),
               patch.object(state.RECOVERY_JOURNAL, "save", side_effect=OSError("disk full"))):

@@ -402,7 +402,10 @@ class NativePreflightTests(unittest.TestCase):
         runtime.initialize_at_reviewed_manual_start()
         row={"side":"BUY","broker_order_id":"42","metadata":{"deployment_id":"deployment","strategy_instance_id":"member","source_artifact_hash":SHA,"portfolio_hash":PH,"native_account_fingerprint":a["accountFingerprint"]}}
         runtime.dispatch_reader=lambda:[row]
-        reader.order={"symbol":s.symbol,"orderId":42,"side":"BUY","status":"FILLED","executedQty":"1"}
+        row.update(symbol=s.symbol,idempotency_key='test-buy',
+                   broker_request={'symbol':s.symbol,'side':'BUY','quantity':'1','identifier':'test-buy','order_type':'LIMIT'})
+        reader.order={"symbol":s.symbol,"orderId":42,"side":"BUY","status":"FILLED","executedQty":"1",
+                      "clientOrderId":"test-buy","type":"LIMIT","origQty":"1"}
         reader.trades=[{"symbol":s.symbol,"orderId":42,"id":1,"isBuyer":True,"qty":"1","price":"100","commission":"0.01","commissionAsset":"ETH","time":int(NOW.timestamp()*1000)}]
         runtime.sync_owned_fills(scope)
         result=runtime.store.project(scope,{"member":"110"});self.assertEqual("0.99",result["ownedPositions"]["member"]);self.assertEqual("1008.90",result["deploymentEquity"])
@@ -413,9 +416,10 @@ class NativePreflightTests(unittest.TestCase):
         self.assertEqual("0.99", runtime.store.project(scope,{"member":"110"})["ownedPositions"]["member"])
         # A different order has no cached authority: unrelated remote trade data
         # must still fail its first complete terminal receipt verification.
-        uncached = {**row, "broker_order_id":"43"}
+        uncached = {**row, "broker_order_id":"43","idempotency_key":"next-buy",
+                    "broker_request":{**row["broker_request"],"identifier":"next-buy"}}
         runtime.dispatch_reader=lambda:[row, uncached]
-        reader.order={**reader.order, "orderId":43}
+        reader.order={**reader.order, "orderId":43,"clientOrderId":"next-buy"}
         reader.trades[0]["orderId"]=44
         with self.assertRaises(ValueError):runtime.sync_owned_fills(scope)
 

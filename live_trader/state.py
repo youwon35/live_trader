@@ -8092,16 +8092,26 @@ def broker_position_truth_snapshot(reconciliation: dict[str, Any] | None = None)
     return report
 
 
+def _order_requires_recovery(order: dict[str, Any]) -> bool:
+    # A matching balance cannot settle an acknowledged or partially filled
+    # order. A local queue finishing is not proof of broker finality either.
+    return order.get("dry_run") is not True and (
+        str(order.get("state") or "").strip().lower() not in _TERMINAL_ORDER_STATES
+        or str(order.get("queue_state") or "").strip().lower() in {
+            "submitted", "sent", "partially_filled", "reconcile_required",
+        }
+    )
+
+
 def restart_recovery_plan_snapshot(
     reconciliation: dict[str, Any],
     continuous_runtime: dict[str, Any],
     broker_truth: dict[str, Any],
 ) -> dict[str, Any]:
     unknown_orders = [
-        str(item.get("order_id") or item.get("oms_order_id") or "")
+        str(item.get("order_id") or item.get("oms_order_id") or "").strip() or "missing-order-id"
         for item in STATE.get("orders", [])
-        if str(item.get("state") or "").lower() in {"unknown", "acknowledged", "submitted"}
-        or str(item.get("queue_state") or "").lower() in {"reconcile_required", "submitted"}
+        if _order_requires_recovery(item)
     ]
     gap_count = int(continuous_runtime.get("gapCount") or continuous_runtime.get("gap_count") or 0)
     return build_restart_recovery_plan(
@@ -15018,6 +15028,12 @@ def execution_event_matches_local_order(
         requested_side = str(order.get("side") or request.get("side") or "").strip().upper()
         if reported_side and requested_side and reported_side != requested_side:
             return False
+        # A filled stream event carries the client ID, unlike some cancel events.
+        # An exchange order number alone must not attach a manual fill to the app.
+        if (request.get("identifier") and event.get("raw_type") in {"binance_execution_report","upbit_my_order"}
+                and event.get("state") in {"filled","partially_filled"}
+                and event.get("order_id") != request["identifier"]):
+            return False
     broker_order = str(order.get("broker_order_id") or "").strip()
     reported_order = str(event.get("broker_order_id") or "").strip()
     if broker_order not in {"", "-"} and reported_order not in {"", "-"} and broker_order != reported_order:
@@ -15038,6 +15054,7 @@ def execution_event_matches_local_order(
                 str(order.get("oms_order_id") or "").strip(),
                 str(order.get("broker_order_id") or "").strip(),
                 str(order.get("idempotency_key") or "").strip(),
+                str(request.get("identifier") or "").strip() if broker_id == "binance" else "",
             }
             - {"", "-"}
         )
@@ -21227,10 +21244,15 @@ def account_risk_for_intent(
             if broker_id in {"binance", "binance-futures"}
             and str(intent.symbol).upper().replace("-", "").endswith("USDT")
             else "KRW"
-            if broker_id in {"kis", "upbit"}
+            if broker_id == "upbit"
             else ""
         )
     ).strip().upper()
+    if broker_id == "kis":
+        from .account_risk import kis_risk_currency
+        requested_currency = kis_risk_currency(intent.symbol, intent.asset, metadata)
+        if not requested_currency:
+            return {"known": False, "fresh": False, "reason": "account-risk-market-currency-unverified"}
     snapshot_value = (
         STATE.get("account_risk")
         if isinstance(STATE.get("account_risk"), dict)
@@ -21644,12 +21666,16 @@ def futures_capital_rollout_snapshot(
     }
 
 
-def broker_symbol_exposure(intent: OrderIntent) -> float:
+def broker_symbol_exposure(intent: OrderIntent) -> float | None:
     metadata = intent.metadata if isinstance(intent.metadata, dict) else {}
     broker_id = str(
         metadata.get("broker_id")
         or broker_id_from_symbol(intent.symbol, intent.asset)
     ).strip().lower()
+    rows = STATE.get("broker_reconciliation", {}).get("positions", [])
+    if broker_id in {"kis", "binance", "upbit"}:
+        from .account_risk import cash_symbol_exposure
+        return cash_symbol_exposure(rows, broker_id, intent.symbol, intent.reference_price)
     normalized_symbol = (
         str(intent.symbol or "")
         .strip()
@@ -21658,7 +21684,6 @@ def broker_symbol_exposure(intent: OrderIntent) -> float:
         .replace("-", "")
     )
     total = 0.0
-    rows = STATE.get("broker_reconciliation", {}).get("positions", [])
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict):
             continue
@@ -21711,18 +21736,18 @@ def intent_market_data_age_seconds(
 def absolute_currency_limits_for_intent(intent: OrderIntent) -> dict[str, Any]:
     """Use current internal conversion proof; never compare KRW with USD/USDT."""
     from .account_currency_limits import native_absolute_limits, latest_conversion_observation
+    from .account_risk import kis_risk_currency
     metadata = intent.metadata if isinstance(intent.metadata, dict) else {}
     broker = str(metadata.get("broker_id") or broker_id_from_symbol(intent.symbol, intent.asset)).lower()
     symbol = str(intent.symbol).upper()
     currency = (
-        "KRW" if broker == "kis" and re.fullmatch(r"[0-9]{6}(?:\.K[QS])?", symbol)
-        else "USD" if broker == "kis"
+        kis_risk_currency(symbol, intent.asset, metadata) if broker == "kis"
         else "KRW" if broker == "upbit" and symbol.startswith("KRW-")
         else "USDT" if broker == "binance" and symbol.endswith("USDT")
         else ""
     )
     declared = str(metadata.get("quote_currency") or metadata.get("currency") or "").upper()
-    if declared and declared != currency:
+    if (broker == "kis" and not currency) or (declared and declared != currency):
         return {"status": "BLOCKED", "nativeCurrency": currency, "maxOrderValue": "0",
                 "strategyCapitalLimit": "0", "reasons": ["NATIVE_RISK_DECLARED_CURRENCY_MISMATCH"], "orderAuthorityGranted": False}
     settings = STATE["risk_settings"]
@@ -21809,6 +21834,11 @@ def pre_trade_context(checks: dict[str, Any], intent: OrderIntent, dry_run: bool
         maximum_order_value = float(settings["strategy_capital_limit_krw"])
         strategy_capital_limit = float(settings["strategy_capital_limit_krw"])
     symbol_exposure = broker_symbol_exposure(intent)
+    if symbol_exposure is None:
+        # Unknown holdings must not create spare entry capacity.
+        symbol_exposure = 0.0
+        if live_account_required and not verified_risk_reducing:
+            maximum_order_value = strategy_capital_limit = 0.0
     broker_open_orders = metadata.get("broker_open_order_count")
     effective_open_order_count = (
         int(safe_float(broker_open_orders, 0.0))
@@ -23575,6 +23605,10 @@ def live_broker_payload(
     session_fields = {}
     shared_cash_fields = {}
     broker_exchange = str(metadata.get("exchange") or "")
+    if (broker_id == "binance" and "native_open_boundary" in metadata
+            and "shared_cash_rebalance" not in metadata):
+        from .verified_terminal_cache import spot_client_identifier
+        shared_cash_fields["identifier"] = spot_client_identifier(broker_id, idempotency_key)
     if broker_id == "binance" and "shared_cash_rebalance" in metadata:
         from .native_order_ticket import validate_native_ticket
         ticket = validate_native_ticket(intent)
@@ -25787,12 +25821,16 @@ def submit_order_intent(
         for key in ("trace_id", "strategy_id", "broker_id", "symbol", "side", "broker_order_id",
                     "order_id", "oms_order_id", "idempotency_key", "dry_run")
     }
+    client_id = str((order.get("broker_request") or {}).get("identifier") or "")
+    if broker_id in {"binance","upbit"} and client_id:
+        trace_context["broker_request"] = {"identifier":client_id}
     for identifier in {
         str(order.get("order_id") or ""),
         str(order.get("oms_order_id") or ""),
         str(order.get("broker_order_id") or ""),
         str(order.get("idempotency_key") or ""),
-    } - {""}:
+        client_id if broker_id == "binance" else "",
+    } - {"", "-"}:
         trace_index[identifier] = trace_context
     while len(trace_index) > 5000:
         trace_index.pop(next(iter(trace_index)))
@@ -29338,12 +29376,8 @@ def run_recovery_drill() -> dict[str, Any]:
     verified = loaded.get("contentHash") == checkpoint.get("contentHash") and loaded.get("state") == checkpoint.get("state")
     idempotency_keys = [str(item.get("idempotency_key") or "") for item in STATE.get("orders", []) if item.get("idempotency_key")]
     reconciliation_status = reconciliation_snapshot().get("summary", {}).get("status")
-    # Balances alone cannot confirm a submission whose reply was lost.
     unresolved = any(
-        item.get("dry_run") is not True and (
-            item.get("state") in {"dispatch_pending", "unknown", "unknown_cancel_result"}
-            or item.get("queue_state") == "reconcile_required"
-        )
+        _order_requires_recovery(item)
         for item in [*durable_orders, *STATE.get("orders", [])]
     )
     broker_reconciled = reconciliation_status == "pass" and not unresolved

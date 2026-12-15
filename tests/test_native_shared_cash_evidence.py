@@ -72,10 +72,13 @@ class NativeSharedCashEvidenceTests(unittest.TestCase):
         }
         self.rows.append({
             "idempotency_key": "seed-buy", "broker_order_id": "10", "broker_id": "binance",
+            "broker_request": {"identifier":"seed-buy", "symbol":self.source.symbol, "side":"BUY",
+                               "order_type":"LIMIT","quantity":"1"},
             "metadata": dict(self.metadata), "symbol": self.source.symbol, "side": "BUY",
         })
         self.reader.orders[10] = {
             "symbol": self.source.symbol, "orderId": 10, "side": "BUY", "status": "FILLED", "executedQty": "1",
+            "clientOrderId":"seed-buy", "type":"LIMIT", "origQty":"1",
         }
         self.reader.history[10] = [self.trade(10, "BUY", "1", "100", "0", self.stamp)]
         self.reader.cash, self.reader.base = "900", "1"

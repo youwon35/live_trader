@@ -23,6 +23,16 @@ UNPRICED_TABLE = """CREATE TABLE IF NOT EXISTS unpriced_shared_cash_receipts (
 )"""
 
 
+def spot_client_identifier(provider, key):
+    """Keep the original OMS key for retries, and bind the exact exchange ID."""
+    if not isinstance(key, str) or not key.strip() or key != key.strip():
+        raise ValueError('OWNED_CLIENT_ORDER_ID_REQUIRED')
+    if provider == 'binance' and not re.fullmatch(r'[A-Za-z0-9_-]{1,36}', key):
+        # The OMS joins several fields with colons. Never truncate their prefix.
+        return 'lt-' + stable_sha256({'binanceSpotOrderKey': key})[:32]
+    return key
+
+
 def terminal_identity(scope,spec,dispatch):
     metadata=dispatch.get('metadata') or {};number=str(dispatch.get('broker_order_id') or '')
     if (spec.broker_id not in {'binance','upbit','kis'} or dispatch.get('broker_id',spec.broker_id)!=spec.broker_id
@@ -35,6 +45,17 @@ def terminal_identity(scope,spec,dispatch):
     immutable={key:dispatch[key] for key in ('order_id','idempotency_key','broker_id','broker_order_id','symbol','side',
         'quantity','reference_price','price','order_type','time_in_force','order_date','organization_no','broker_order_key') if key in dispatch}
     immutable['metadata']=metadata
+    if spec.broker_id in {'upbit', 'binance'} and 'broker_request' in dispatch:
+        request = dispatch['broker_request']
+        if (not isinstance(request, dict) or dispatch.get('symbol') != spec.symbol
+                or request.get('symbol') != spec.symbol or request.get('side') != dispatch['side']
+                or request.get('broker_id', spec.broker_id) != spec.broker_id):
+            raise ValueError('TERMINAL_CACHE_EXACT_OWNED_DISPATCH_REQUIRED')
+        if not ('shared_cash_round_id' in metadata or 'shared_cash_intent_key' in metadata):
+            if request.get('identifier') != spot_client_identifier(spec.broker_id, dispatch.get('idempotency_key')):
+                raise ValueError('OWNED_CLIENT_ORDER_ID_MISMATCH')
+            # Shared-cash receipts already bind their complete request separately.
+            immutable['broker_request'] = request
     identity={'version':SCHEMA,'brokerId':spec.broker_id,'deploymentId':scope['deploymentId'],
         'accountProfileId':scope['accountProfileId'],'accountFingerprint':scope['accountFingerprint'],
         'credentialConfigurationHash':scope['credentialConfigurationHash'],'deploymentScopeHash':scope['scopeHash'],
