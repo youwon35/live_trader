@@ -246,7 +246,8 @@ def exact_owned_order(payload, proof):
         raise TossAdapterError("TOSS_DURABLE_ORDER_ACK_REQUIRED")
     row = order_status(payload)
     if (row["broker_order_id"] != order_id or row.get("symbol") != proof.get("symbol")
-            or row.get("side") != proof.get("side")
+            or ("clientOrderId" in row and row["clientOrderId"] != proof.get("clientOrderId"))
+            or row.get("side") not in {"BUY", "SELL"} or row.get("side") != proof.get("side")
             or number(row.get("quantity"), positive=True) != number(proof.get("quantity"), positive=True)):
         raise TossAdapterError("TOSS_OWNED_ORDER_IDENTITY_MISMATCH")
     if row.get("currency") not in {"KRW", "USD"}:
@@ -257,7 +258,10 @@ def exact_owned_order(payload, proof):
         raise TossAdapterError("TOSS_OWNED_ORDER_STYLE_MISMATCH")
     if proof.get("price") is not None and number(row.get("price"), positive=True) != number(proof["price"], positive=True):
         raise TossAdapterError("TOSS_OWNED_ORDER_PRICE_MISMATCH")
-    if number(row["filled_quantity"]) > number(row["quantity"]):
+    filled, total = number(row["filled_quantity"]), number(row["quantity"])
+    if (filled > total or filled != filled.to_integral_value()
+            or (row["state"] == "filled" and filled != total)
+            or (row["state"] == "rejected" and filled != 0)):
         raise TossAdapterError("TOSS_OWNED_FILL_QUANTITY_INVALID")
     return row
 
@@ -292,31 +296,52 @@ def retirement_snapshot(symbols, api=None):
             "positions": [dict(row, quantity=str(row["broker_qty"])) for row in holdings if row["symbol"] in requested]}
 
 
-def owned_sell_quantity(helper, owner, symbol, api=None, *, verified_identity=None):
+def owned_sell_quantity(helper, owner, symbol, api=None, *, verified_identity=None, checked_intents=None):
     """Only original observed fills belong to this runtime, never old holdings."""
     api = api or client()
     scope = helper._owned_scope(owner, "toss", symbol, verified_identity=verified_identity)
     quantity = Decimal(0)
-    for intent in helper.coordinator.list_owned(owner_id=owner)["intents"]:
-        if intent["scopeKey"] != scope["scopeKey"]:
-            continue
+    seen = set()
+    intents = [row for row in helper.coordinator.list_owned(owner_id=owner)["intents"]
+               if row["scopeKey"] == scope["scopeKey"]]
+    for intent in intents:
         if intent["state"] == "CANCELLED_BEFORE_SUBMIT" and intent["reconciled"]:
             continue
+        if intent["state"] not in {"ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "CANCELED", "REJECTED", "EXPIRED"}:
+            raise TossAdapterError("TOSS_OWNED_EXECUTION_UNKNOWN")
         proof = helper.retirement_journal.proof(owner, intent["intentId"])
         if proof.get("symbol") != symbol or proof.get("clientOrderId") != intent["clientOrderId"]:
             raise TossAdapterError("TOSS_OWNED_ORDER_IDENTITY_MISMATCH")
-        if intent["state"] == "RESERVED":
-            continue
         order_id = str((proof.get("response") or {}).get("brokerOrderId") or "")
         if not order_id:
             raise TossAdapterError("TOSS_OWNED_EXECUTION_UNKNOWN")
+        if order_id in seen:
+            raise TossAdapterError("TOSS_DUPLICATE_OWNED_ORDER")
+        seen.add(order_id)
         row = exact_owned_order(api.get_order(order_id), proof)
         if row["state"] not in {"filled", "canceled", "rejected"}:
             raise TossAdapterError("TOSS_OWNED_ORDER_STILL_OPEN")
         quantity += number(row["filled_quantity"]) * (1 if row["side"] == "BUY" else -1)
     if quantity < 0:
         raise TossAdapterError("TOSS_OWNED_POSITION_INVALID")
+    if checked_intents is not None:
+        checked_intents.extend(intents)
     return quantity
+
+
+def check_sell_reservation(helper, owner, client_id, checked_intents):
+    """Only the current sell may have joined the verified order history."""
+    from trading_runtime.order_coordination import SubmissionBlocked
+
+    if checked_intents:
+        scope = checked_intents[0]["scopeKey"]
+        rows = [row for row in helper.coordinator.list_owned(owner_id=owner)["intents"]
+                if row["scopeKey"] == scope]
+        new = [row for row in rows if row["clientOrderId"] == client_id]
+        if (len(new) == 1 and new[0]["state"] == "RESERVED"
+                and [row for row in rows if row["clientOrderId"] != client_id] == checked_intents):
+            return
+    raise SubmissionBlocked("TOSS_SELL_OWNERSHIP_CHANGED")
 
 
 def dispatch_funds(intent, api=None):

@@ -23918,7 +23918,7 @@ def _entry_expiry_only_strategy_eligibility(strategy: dict[str, Any], permission
     )
 
 
-def _operational_owned_reduction_after_expiry(
+def _operational_owned_cash_sale_verified(
     intent: OrderIntent, *, runtime_key: str, broker_id: str, deployment_id: str, pending_dispatch_key: str,
 ) -> bool:
     """Verify the reviewed cash deployment's remaining position without submitting or refreshing authority."""
@@ -23927,7 +23927,8 @@ def _operational_owned_reduction_after_expiry(
 
     metadata = intent.metadata
     if (broker_id not in {"binance", "upbit", "kis"} or intent.side != "SELL"
-            or not isinstance(metadata, dict) or not futures_risk_reducing_verified({}, intent)):
+            or not isinstance(metadata, dict) or metadata.get("deployment_id") != deployment_id
+            or not futures_risk_reducing_verified({}, intent)):
         return False
     manager = LIVE_CONTINUOUS_CONTROLLER
     controller = manager.runtimes.get(runtime_key)
@@ -24290,11 +24291,24 @@ def operational_runtime_dispatch_allowed(
         strategy_expired = eligible_before_expiry or (
             not direct_execution_ready(strategy) and revalidation["expired"] is True
         )
-        if preflight_expired or strategy_expired:
-            if not _operational_owned_reduction_after_expiry(
+        # Fresh entry permission does not attribute account holdings to a strategy.
+        # KIS net orders use multiple sleeves and must pass the separate sealed
+        # plan and sleeve-ledger reconciliation before dispatch.
+        kis_net_plan = (
+            broker_id == "kis" and manifest.portfolio_artifact_hash
+            and metadata.get("multi_strategy") is True
+            and metadata.get("order_purpose") == "PORTFOLIO_NET"
+            and isinstance(metadata.get("portfolio_execution"), dict)
+        )
+        cash_sale = (broker_id in {"binance", "upbit", "kis"}
+                     and str(intent.side).strip().upper() == "SELL" and not kis_net_plan)
+        if preflight_expired or strategy_expired or cash_sale:
+            if not _operational_owned_cash_sale_verified(
                 intent, runtime_key=runtime_key, broker_id=broker_id, deployment_id=str(manifest.deployment_id),
                 pending_dispatch_key=pending_dispatch_key,
             ):
+                if not preflight_expired and not strategy_expired:
+                    return False, "operational-owned-sale-quantity-unverified", authorization
                 reason = ("operational-runtime-authorization-blocked:preflight-expired"
                           if preflight_expired else "operational-strategy-revalidation-expired")
                 return False, reason, authorization
@@ -30597,10 +30611,15 @@ def reconciliation_review_context(reconciliation=None, ledger=None):
     # server and never synthesize renderer connectivity or broker success.
     import copy
     cache = STATE.get("broker_reconciliation", {})
+    observations = copy.deepcopy({key: cache.get(key) for key in
+        ("position_observations", "successful_position_brokers", "positions", "account_review_scopes")})
+    if isinstance(observations["successful_position_brokers"], list) and "toss" in observations["successful_position_brokers"]:
+        from .toss_account_display import toss_allocation_accounts
+        observations["toss_verified_accounts"] = toss_allocation_accounts(
+            cache, os.environ, maximum_age_seconds=PREFLIGHT_RECONCILIATION_MAX_AGE_SECONDS)
     return {"reconciliation": reconciliation if reconciliation is not None else reconciliation_snapshot(),
             "program_ledger": ledger if ledger is not None else program_ledger_snapshot(),
-            "broker_observations": copy.deepcopy({key: cache.get(key) for key in
-                ("position_observations", "successful_position_brokers", "positions", "account_review_scopes")})}
+            "broker_observations": observations}
 
 
 def review_reconciliation_difference(payload):

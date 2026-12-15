@@ -64,7 +64,7 @@ class OwnedLifecycleTests(unittest.TestCase):
         })
 
     def _eligible(self, intent=None, *, pending_dispatch_key=""):
-        return state._operational_owned_reduction_after_expiry(
+        return state._operational_owned_cash_sale_verified(
             intent or self.intent, runtime_key=self.runtime.runtime_id, broker_id="binance",
             deployment_id="deployment", pending_dispatch_key=pending_dispatch_key,
         )
@@ -80,6 +80,8 @@ class OwnedLifecycleTests(unittest.TestCase):
 
     def test_no_entry_or_inactive_writer_can_use_owned_exit(self):
         self.assertFalse(self._eligible(replace(self.intent, side="BUY")))
+        self.assertFalse(self._eligible(replace(self.intent, metadata=dict(self.meta, deployment_id="other"))))
+        self.assertFalse(self._eligible(replace(self.intent, metadata=dict(self.meta, risk_reducing=False))))
         self.lease.held = False
         self.assertFalse(self._eligible())
 

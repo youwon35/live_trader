@@ -1380,6 +1380,15 @@ class LiveSafetyCompletionTests(unittest.TestCase):
                 allowed, reason, authorization = (
                     state.operational_runtime_dispatch_allowed(intent)
                 )
+                cash_sale = replace(intent, side="SELL")
+                self.assertEqual(state.operational_runtime_dispatch_allowed(cash_sale)[:2],
+                                 (False, "operational-owned-sale-quantity-unverified"))
+                with patch.object(state, "_operational_owned_cash_sale_verified", return_value=True) as verify:
+                    close_allowed, _, close_auth = state.operational_runtime_dispatch_allowed(
+                        cash_sale, pending_dispatch_key="current")
+                self.assertTrue(close_allowed)
+                self.assertNotIn("entryBlockedReasons", close_auth)
+                self.assertEqual(verify.call_args.kwargs["pending_dispatch_key"], "current")
                 with patch.dict(strategy, {
                     "live_small_eligible": False,
                     "revalidation": {
@@ -1392,7 +1401,7 @@ class LiveSafetyCompletionTests(unittest.TestCase):
                         state.operational_runtime_dispatch_allowed(intent)[0:2],
                         (False, "operational-strategy-revalidation-expired"),
                     )
-                    with patch.object(state, "_operational_owned_reduction_after_expiry", return_value=True):
+                    with patch.object(state, "_operational_owned_cash_sale_verified", return_value=True):
                         closed_allowed, _, closed_auth = state.operational_runtime_dispatch_allowed(
                             replace(intent, side="SELL"),
                         )
@@ -1440,7 +1449,7 @@ class LiveSafetyCompletionTests(unittest.TestCase):
                         (False, "operational-runtime-authorization-blocked:preflight-expired"),
                     )
                     sell = replace(intent, side="SELL")
-                    with patch.object(state, "_operational_owned_reduction_after_expiry", return_value=True):
+                    with patch.object(state, "_operational_owned_cash_sale_verified", return_value=True):
                         closed_allowed, _, closed_auth = state.operational_runtime_dispatch_allowed(sell)
                     self.assertTrue(closed_allowed)
                     self.assertEqual(closed_auth["operation"], "REDUCE_OWNED_POSITION")

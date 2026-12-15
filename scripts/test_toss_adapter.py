@@ -141,11 +141,30 @@ class TossBoundaryTests(unittest.TestCase):
 
     def test_retirement_requires_original_ack_and_exact_order_identity(self):
         self.assertEqual(exact_owned_order(order(), proof())["filled_quantity"], "2")
-        for changed in ({"orderId": "other"}, {"symbol": "000660"}, {"side": "SELL"}, {"quantity": "3"}, {"currency": "USD"}, {"timeInForce": "OPG"}):
+        for changed in ({"orderId": "other"}, {"symbol": "000660"}, {"side": "SELL"}, {"quantity": "3"},
+                        {"currency": "USD"}, {"timeInForce": "OPG"}, {"clientOrderId": "manual"},
+                        {"status": "REJECTED"}, {"execution": {"filledQuantity": "1"}},
+                        {"status": "CANCELED", "execution": {"filledQuantity": "0.5"}}):
             with self.subTest(changed=changed), self.assertRaises(TossAdapterError):
                 exact_owned_order(order(**changed), proof())
         with self.assertRaisesRegex(TossAdapterError, "ACK_REQUIRED"):
             exact_owned_order(order(), proof(response={}))
+        self.assertEqual(exact_owned_order(order(status="CANCELED", execution={"filledQuantity": "1"}),
+                                           proof())["filled_quantity"], "1")
+
+    def test_duplicate_execution_and_unresolved_reservations_cannot_inflate_inventory(self):
+        helper, api = Mock(), Mock()
+        helper._owned_scope.return_value = {"scopeKey": "scope"}
+        helper.retirement_journal.proof.side_effect = lambda owner, key: proof(clientOrderId=key)
+        api.get_order.return_value = order()
+        second = {"scopeKey": "scope", "intentId": "b", "clientOrderId": "b", "state": "ACKNOWLEDGED"}
+        helper.coordinator.list_owned.return_value = {"intents": [dict(second, intentId="a", clientOrderId="a"), second]}
+        with self.assertRaisesRegex(TossAdapterError, "DUPLICATE_OWNED_ORDER"):
+            owned_sell_quantity(helper, "owner", "005930", api)
+        for state in ("RESERVED", "SUBMITTING", "UNKNOWN"):
+            second["state"] = state
+            with self.subTest(state=state), self.assertRaisesRegex(TossAdapterError, "EXECUTION_UNKNOWN"):
+                owned_sell_quantity(helper, "owner", "005930", api)
 
     @patch.dict(os.environ, {"TOSS_ACCOUNT_SEQ": "1"})
     def test_retirement_counts_armed_conditional_orders_as_pending(self):

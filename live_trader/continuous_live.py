@@ -2133,6 +2133,18 @@ class LiveContinuousController:
                 )
                 continue
             position_direction = self._position_direction(spec)
+            # A legacy account-wide balance includes discretionary positions.
+            # Only a native boundary supplies the strategy's own exit quantity.
+            if (self.mode in {"SMALL_LIVE", "FULL_LIVE"} and state.STATE.get("dry_run") is not True
+                    and self.execution_purpose != state.FUNCTIONAL_TEST_EXECUTION_PURPOSE
+                    and self._native_boundary_receipt is None
+                    and spec.broker_id in {"binance", "upbit", "kis"}
+                    and decision.signal == "SELL" and position_direction == "long"):
+                reason = "operational-owned-sale-quantity-unverified"
+                state.append_audit("warn", "Continuous Runtime", reason)
+                results.append({"strategyId": decision.strategy_id, "signal": decision.signal,
+                                "action": "BLOCKED", "ok": False, "reason": reason})
+                continue
             current_position_quantity = (self._native_owned_position(spec) if self._native_boundary_receipt is not None else state.broker_position_quantity(
                 spec.symbol, spec.broker_id, "SHORT" if position_direction == "short" else "LONG"
             ))

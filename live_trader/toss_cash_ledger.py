@@ -62,6 +62,10 @@ class TossCashLedger:
                     if prior != (owner, kind, digest):
                         raise ValueError("TOSS_LEDGER_IDENTITY_CONFLICT")
                     return False
+                if kind == "INTENT" and value["request"]["side"] == "SELL":
+                    # The signal and manual-close workers share this ledger.
+                    # Verify the owned remainder under the same lock as the claim.
+                    self._verify_sell(self._read_facts(db, owner), value)
                 db.execute("INSERT INTO facts VALUES (?,?,?,?,?)", (key, owner, kind, raw, digest))
         finally:
             db.close()
@@ -72,9 +76,13 @@ class TossCashLedger:
         if db is None:
             return []
         try:
-            rows = db.execute("SELECT owner,kind,payload,digest FROM facts" + (" WHERE owner=?" if owner else "") + " ORDER BY rowid", (owner,) if owner else ()).fetchall()
+            return self._read_facts(db, owner)
         finally:
             db.close()
+
+    @staticmethod
+    def _read_facts(db, owner):
+        rows = db.execute("SELECT owner,kind,payload,digest FROM facts" + (" WHERE owner=?" if owner else "") + " ORDER BY rowid", (owner,) if owner else ()).fetchall()
         result = []
         for who, kind, raw, digest in rows:
             payload = json.loads(raw)
@@ -96,8 +104,28 @@ class TossCashLedger:
         return self.append(owner, "START", owner + ":start", {"scope": scope, "budgets": amounts})
 
     def register(self, owner, client_id, request, spec_id):
-        return self.append(owner, "INTENT", owner + ":intent:" + client_id,
-                           {"clientOrderId": client_id, "request": request, "strategyInstanceId": spec_id})
+        if not self.append(owner, "INTENT", owner + ":intent:" + client_id,
+                           {"clientOrderId": client_id, "request": request, "strategyInstanceId": spec_id}):
+            raise ValueError("TOSS_ORDER_ALREADY_REGISTERED")
+        return True
+
+    def _verify_sell(self, rows, value):
+        request, member = value["request"], value["strategyInstanceId"]
+        if any(row["kind"] == "RELEASED_FLAT" for row in rows):
+            raise ValueError("TOSS_OWNED_POSITION_RELEASED")
+        owned = Decimal(0)
+        for order in self._orders_from_facts(rows):
+            fill = order["terminal"]
+            if not fill:
+                raise ValueError("TOSS_OWNED_EXECUTION_UNKNOWN")
+            if order["strategyInstanceId"] != member:
+                continue
+            if (fill["strategyInstanceId"] != member or fill["symbol"] != request["symbol"]
+                    or fill["currency"] != request["currency"] or fill["side"] != order["request"]["side"]):
+                raise ValueError("TOSS_OWNED_ORDER_IDENTITY_MISMATCH")
+            owned += number(fill["quantity"]) * (1 if fill["side"] == "BUY" else -1)
+        if number(request["quantity"], positive=True) > owned:
+            raise ValueError("TOSS_SELL_EXCEEDS_OWNED_QUANTITY")
 
     def acknowledge(self, owner, client_id, response):
         if not response.get("orderId") or response.get("clientOrderId") != client_id:
@@ -111,6 +139,8 @@ class TossCashLedger:
     @staticmethod
     def _orders_from_facts(rows):
         acks = {r["payload"]["clientOrderId"]: r["payload"] for r in rows if r["kind"] == "ACK"}
+        if len({str(ack["orderId"]) for ack in acks.values()}) != len(acks):
+            raise ValueError("TOSS_DUPLICATE_OWNED_ORDER")
         fills = {r["payload"]["orderId"]: r["payload"] for r in rows if r["kind"] == "TERMINAL"}
         result = []
         for fact in rows:

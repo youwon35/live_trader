@@ -3032,6 +3032,47 @@ button {
   min-width: 0;
 }
 
+.three-way-reconciliation-panel .reconciliation-entry {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  align-items: start;
+  gap: 8px 16px;
+}
+
+.three-way-reconciliation-panel .reconciliation-entry :is(strong, span) {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.reconciliation-review-action {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.reconciliation-review-action :is(label, select, button) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.reconciliation-review-action label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.reconciliation-review-action select {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px;
+}
+
 .mini-button,
 .mini-icon-button {
   display: inline-flex;

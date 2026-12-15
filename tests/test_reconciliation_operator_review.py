@@ -136,6 +136,89 @@ class ReconciliationReviewTests(unittest.TestCase):
         self.data['broker_observations']['successful_position_brokers']=[]
         self.assertEqual(review_candidates(self.data,SCOPES),[])
 
+    def toss_context(self):
+        from live_trader.account_profiles import account_observation_scopes
+        settings={'TOSS_CLIENT_ID':'client-test','TOSS_CLIENT_SECRET':'secret-test','TOSS_ACCOUNT_SEQ':'123'}
+        stamp=datetime.now(timezone.utc).isoformat()
+        scopes=configured_review_scopes(settings)
+        account='토스증권 ••••1234'
+        rows=[{'broker_id':'toss','account':account,'currency':currency,'accountFingerprint':'d'*64,
+               '_account_observation_scope':account_observation_scopes(settings)['toss']}
+              for currency in ('KRW','USD')]
+        holdings=[{'broker_id':'toss','account':account,'currency':'USD','symbol':s,'broker_qty':n}
+                  for s,n in [('TEST-A',5.0),('TEST-B',2.0)]]
+        cache={'account_review_scopes':scopes,'successful_account_brokers':['toss'],
+               'successful_position_brokers':['toss'],'accounts':rows,'positions':holdings,
+               'position_observations':{'toss':{'observedAt':stamp}},
+               'account_observations':{'toss':{'observedAt':stamp}}}
+        data=self.data['reconciliation']
+        data['accounts']=[]
+        data['summary'].update(last_run=stamp,account_count=0,position_count=2,mismatch_count=2)
+        data['positions']=[{'broker_id':'toss','currency':r['currency'],'symbol':r['symbol'],'position_side':'',
+             'program_source':'missing','program_qty_value':0.,'broker_qty_value':r['broker_qty'],'status':'mismatch'}
+             for r in holdings]
+        fn=state_fn('reconciliation_review_context',{'STATE':{'broker_reconciliation':cache},
+                    'PREFLIGHT_RECONCILIATION_MAX_AGE_SECONDS':120})
+        with patch.dict(os.environ,settings,clear=True):
+            return fn(data,self.data['program_ledger']),scopes
+
+    def test_toss_two_positions_accept_only_individual_external_reviews(self):
+        data,scopes=self.toss_context()
+        original=copy.deepcopy(data)
+        candidates=review_candidates(data,scopes)
+        self.assertEqual([r['classification'] for r in candidates],['UNMANAGED_EQUITY_INVENTORY']*2)
+        self.assertNotIn('••••1234',str(candidates))
+        with self.assertRaises(ValueError):
+            acknowledge_review(request_for(data,scopes),data,scopes,self.store)
+        request=request_for(data,scopes,reason='EXISTING_HOLDING')
+        acknowledge_review(request,data,scopes,self.store)
+        result=review_document(data,scopes,self.store)
+        self.assertFalse(result['executionAuthorityGranted'])
+        self.assertEqual([r['acknowledged'] for r in result['items']],[True,False])
+        acknowledge_review({**request,'action':'REOPEN'},data,scopes,self.store)
+        self.assertEqual(review_document(data,scopes,self.store)['acknowledgedCount'],0)
+        self.assertEqual(data,original)
+
+    def test_toss_cannot_ack_changed_or_unbound_observation(self):
+        data,scopes=self.toss_context()
+        request=request_for(data,scopes,reason='EXTERNAL_TRADE')
+        for target,key,value in [('positions','account','other'),('positions','currency','KRW'),
+             ('positions','broker_qty',6),('toss_verified_accounts','account_identity_verified',False),
+             ('toss_verified_accounts','toss_holdings_observed',False),
+             ('toss_verified_accounts','observed_at','2025-12-01T00:00:00Z')]:
+            changed=copy.deepcopy(data)
+            for row in changed['broker_observations'][target]:
+                row[key]=value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                acknowledge_review(request,changed,scopes,self.store)
+        for altered in [{}, {'toss':'f'*64}]:
+            self.assertEqual(review_candidates(data,altered),[])
+        data['program_ledger']['fill_event_count']=1
+        self.assertEqual(review_candidates(data,scopes),[])
+
+    def test_kis_equity_needs_one_matching_fresh_account_and_stock_observation(self):
+        data=self.data
+        scopes={'kis':'c'*64}
+        cash=data['reconciliation']['accounts'][0]
+        cash.update(broker_id='kis',lookup_status='success',status='pass',broker_cash_value=100)
+        stock={'broker_id':'kis','currency':'KRW','symbol':'TEST','program_source':'missing',
+               'program_qty_value':0.,'broker_qty_value':3.,'status':'mismatch'}
+        data['reconciliation']['positions']=[stock]
+        data['reconciliation']['summary']['position_count']=1
+        data['broker_observations'].update(account_review_scopes=scopes,successful_position_brokers=['kis'],
+            position_observations={'kis':{'observedAt':cash['observed_at']}},
+            positions=[{'broker_id':'kis','currency':'KRW','symbol':'TEST','broker_qty':3.}])
+        self.assertEqual(review_candidates(data,scopes)[0]['classification'],'UNMANAGED_EQUITY_INVENTORY')
+        cash['lookup_status']='stale'
+        self.assertEqual(review_candidates(data,scopes),[])
+        cash['lookup_status']='success'
+        stock['currency']='USD'
+        self.assertEqual(review_candidates(data,scopes),[])
+
+    def test_cash_is_not_existing_holding(self):
+        with self.assertRaises(ValueError):
+            acknowledge_review(request_for(self.data,reason='EXISTING_HOLDING'),self.data,SCOPES,self.store)
+
     def test_duplicate_identity_and_nan_reject(self):
         self.data['reconciliation']['accounts'].append(copy.deepcopy(self.data['reconciliation']['accounts'][0]))
         self.data['reconciliation']['summary'].update(account_count=2,mismatch_count=2)

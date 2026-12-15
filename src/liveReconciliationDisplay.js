@@ -174,15 +174,26 @@ export function liveReconciliationIssues(snapshot = {}) {
   }
   const reviews = snapshot.api_connected === true ? rows(snapshot.reconciliation_review?.items) : [];
   return issues.map(issue => {
+    const classification = issue.kind === 'cash' && issue.source === 'event_poll' ? 'HISTORICAL_BALANCE_REFERENCE'
+      : issue.kind === 'position' && !issue.side && issue.before === 0 && Number.isFinite(issue.after)
+        && issue.after > 0 && issue.source === 'missing'
+        ? ['kis','toss'].includes(issue.brokerId) ? 'UNMANAGED_EQUITY_INVENTORY'
+          : ['upbit','binance'].includes(issue.brokerId) ? 'UNMANAGED_SPOT_INVENTORY' : null
+        : null;
+    if (!classification) return issue;
     const matches=reviews.filter(review=>review?.kind===issue.kind && review?.brokerId===issue.brokerId
       && review?.currency===issue.currency && review?.symbol===issue.symbol && review?.side===issue.side
       && review?.programSource===issue.source && review?.baselineAt===(issue.baselineAt || "")
       && review?.before===issue.before && review?.after===issue.after
-      && ['HISTORICAL_BALANCE_REFERENCE','UNMANAGED_SPOT_INVENTORY'].includes(review?.classification)
+      && review?.classification===classification
       && issue.status==='mismatch' && typeof review.fingerprint==='string' && /^[0-9a-f]{64}$/.test(review.fingerprint));
     if (matches.length!==1) return issue;
     const review=matches[0];
-    return {...issue,reviewFingerprint:review.fingerprint,reviewed:review.acknowledged===true,
+    const holding = issue.kind === 'position' ? {
+      reason: '앱 원장에 없는 보유분',
+      detail: '거래 내역에서 매수 또는 입고 경로를 확인하세요. 기존 보유로 표시해도 전략에 배정되거나 매도 권한이 생기지 않습니다.',
+    } : {};
+    return {...issue,...holding,reviewFingerprint:review.fingerprint,reviewed:review.acknowledged===true,
       reviewedAt:review.reviewedAt,reviewReason:review.reviewReason,reviewReasonLabel:review.reviewReasonLabel,
       displayTone:review.acknowledged===true ? 'info' : issue.displayTone};
   });

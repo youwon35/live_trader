@@ -452,6 +452,46 @@ class OperationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'EXTERNAL_POSITION_CHANGE'): self.dispatch()
         self.assertEqual(self.api.calls,[])
 
+    def test_sale_claim_rechecks_ownership_and_pending_orders_before_post(self):
+        self.start()
+        self.seed_owned_fill()
+        owner, ledger = self.op.owner, self.op.ledger
+        member = self.specs[0].strategy_instance_id
+        request = dict(ledger.orders(owner)[0]['request'], side='SELL', clientOrderId='reserved-sell')
+        with self.assertRaisesRegex(ValueError, 'EXCEEDS_OWNED'):
+            ledger.register(owner, 'reserved-sell', dict(request, quantity='2'), member)
+        with self.assertRaisesRegex(ValueError, 'EXCEEDS_OWNED'):
+            ledger.register(owner, 'reserved-sell', request, 'other-member')
+        with self.assertRaisesRegex(ValueError, 'IDENTITY_MISMATCH'):
+            ledger.register(owner, 'reserved-sell', dict(request, symbol='000660'), member)
+        original = self.op._assert_account_dispatch
+
+        def reserve_during_preflight(symbol):
+            original(symbol)
+            ledger.register(owner, 'reserved-sell', request, member)
+
+        self.op._assert_account_dispatch = reserve_during_preflight
+        calls = list(self.api.calls)
+        with self.assertRaisesRegex(ValueError, 'EXECUTION_UNKNOWN'):
+            self.dispatch('SELL')
+        self.assertEqual(self.api.calls, calls)
+        self.assertEqual(ledger.project(owner)['unresolvedOrders'], 1)
+        with self.assertRaisesRegex(ValueError, 'ALREADY_REGISTERED'):
+            ledger.register(owner, 'reserved-sell', request, member)
+
+    def test_reused_order_id_cannot_hide_an_unresolved_sale(self):
+        self.start()
+        self.seed_owned_fill()
+        owner, ledger = self.op.owner, self.op.ledger
+        buy, = ledger.orders(owner)
+        request = dict(buy['request'], side='SELL', clientOrderId='ambiguous-sell')
+        ledger.register(owner, 'ambiguous-sell', request, buy['strategyInstanceId'])
+        ledger.acknowledge(owner, 'ambiguous-sell', {'orderId': buy['ack']['orderId'], 'clientOrderId': 'ambiguous-sell'})
+        with self.assertRaisesRegex(ValueError, 'DUPLICATE_OWNED_ORDER'):
+            ledger.project(owner)
+        with self.assertRaisesRegex(ValueError, 'DUPLICATE_OWNED_ORDER'):
+            self.op.reconcile()
+
     def test_stale_original_quote_receipt_never_orders(self):
         self.start(); self.api.receipt_offset=-31
         with self.assertRaisesRegex(ValueError,'QUOTE_STALE'): self.dispatch()

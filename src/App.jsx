@@ -12,6 +12,7 @@ import TossAccountSelection from "./TossAccountSelection.jsx";
 import { StockSessionGuide } from "./components/StockSessionGuide.jsx";
 import TossCashOperationPanel from "./TossCashOperationPanel.jsx";
 import ReconciliationChanges from "./ReconciliationChanges.jsx";
+import HoldingOrigins from "./HoldingOrigins.jsx";
 import { submitReconciliationReview } from "./reconciliationReviewApi.js";
 import RuntimeSharedCashExecution from "./RuntimeSharedCashExecution.jsx";
 import PortfolioManagementReads from "./PortfolioManagementReads.jsx";
@@ -3524,6 +3525,7 @@ function ThreeWayReconciliationPanel({ snapshot = {}, accountRefreshState = init
       <div className="ts-panel-grid ts-panel-grid--two">
         {rows.map(row => <AccountObservationLine key={row.label} label={row.label} value={row.value} detail={row.detail} tone={row.status === "info" ? "info" : statusTone(row.status)} />)}
       </div>
+      <HoldingOrigins snapshot={snapshot} issues={issues} fresh={observation.fresh} />
       <ReconciliationChanges issues={issues} onReview={onReview} />
       <ReconciliationEvidence snapshot={snapshot} />
     </section>

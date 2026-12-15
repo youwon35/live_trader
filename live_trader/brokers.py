@@ -3132,7 +3132,8 @@ class LiveBrokerRouter:
 
     def _coordinated_send(self, intent, submit, *, protection=False, capital_wire_credential_hash=None,
                           instrument_check=None, portfolio_risk_reader=None, portfolio_check=None,
-                          cash_wire=None, cash_evidence=None, cash_settings_check=None, verified_identity=None):
+                          cash_wire=None, cash_evidence=None, cash_settings_check=None, verified_identity=None,
+                          ownership_check=None):
         from .order_coordination import current_coordination_context
         from trading_runtime.order_coordination import CoordinationError, SubmissionBlocked
         context = current_coordination_context()
@@ -3149,6 +3150,12 @@ class LiveBrokerRouter:
             cash_options["verified_identity"] = verified_identity
         authority_check = self._order_authority_check
         authority_options = {"authority_check": authority_check} if authority_check is not None else {}
+        if ownership_check is not None:
+            def check_before_submission():
+                if authority_check is not None:
+                    authority_check()
+                ownership_check()
+            authority_options["authority_check"] = check_before_submission
         try:
             return self._order_coordination.dispatch(owner_id=owner_id,
                 route=route,
@@ -3348,7 +3355,7 @@ class LiveBrokerRouter:
         if needs_eligibility and broker_id not in {"toss", "kis", "binance", "binance-futures"}:
             raise BrokerNotReadyError("INSTRUMENT_ROUTE_UNVERIFIED")
         if broker_id == "toss":
-            from .toss_adapter import client, normalized_order, dispatch_funds, number, owned_sell_quantity
+            from .toss_adapter import client, normalized_order, dispatch_funds, number, owned_sell_quantity, check_sell_reservation
             from .order_coordination import current_coordination_context
             from .read_only_account import runtime_settings
             normalized, body = normalized_order(intent)
@@ -3384,12 +3391,16 @@ class LiveBrokerRouter:
                 reader = client(**client_options)
                 exit_binding = self._toss_exit_binding(owner, normalized["symbol"], reader, checked_settings)
                 options.update(exit_binding)
-                available_owned = owned_sell_quantity(self._order_coordination, owner, normalized["symbol"], reader, **exit_binding)
+                checked_intents = []
+                available_owned = owned_sell_quantity(self._order_coordination, owner, normalized["symbol"], reader,
+                                                     checked_intents=checked_intents, **exit_binding)
                 if number(normalized["quantity"]) > available_owned:
                     raise BrokerNotReadyError("TOSS_SELL_EXCEEDS_OWNED_QUANTITY")
                 funds = dispatch_funds(normalized, reader)
                 if number(funds["required"]) > number(funds["available"]):
                     raise BrokerNotReadyError("TOSS_SELLABLE_QUANTITY_INSUFFICIENT")
+                options["ownership_check"] = lambda: check_sell_reservation(
+                    self._order_coordination, owner, body["clientOrderId"], checked_intents)
             def submit_toss(before_send=None):
                 writer = client(read_only=False, **client_options)
                 result = writer.place_order(body, before_send=before_send) if before_send is not None else writer.place_order(body)

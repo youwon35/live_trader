@@ -95,6 +95,37 @@ class TossRouterTests(unittest.TestCase):
             self.router.place_order(intent(broker_id="toss", side="SELL", risk_reducing=True))
         self.assertEqual(self.api.writes, [])
 
+    @patch("live_trader.brokers.real_orders_enabled", return_value=True)
+    def test_only_confirmed_automated_amount_can_be_sold_in_mixed_holdings(self, _):
+        self.router.place_order(intent(broker_id="toss"))
+        self.api.get_order = lambda oid: order(quantity="1", execution={"filledQuantity": "1"})
+        sell = intent(broker_id="toss", side="SELL", risk_reducing=True, identifier="sell-owned")
+        with self.assertRaisesRegex(BrokerNotReadyError, "EXCEEDS_OWNED"):
+            self.router.place_order(dict(sell, quantity="2"))
+        self.assertTrue(self.router.place_order(sell)["ok"])
+        self.assertEqual([row[1]["side"] for row in self.api.writes], ["BUY", "SELL"])
+
+    @patch("live_trader.brokers.real_orders_enabled", return_value=True)
+    def test_concurrent_sell_reservation_blocks_before_writer(self, _):
+        self.router.place_order(intent(broker_id="toss"))
+        self.api.get_order = lambda oid: order(quantity="1", execution={"filledQuantity": "1"})
+        owner = "live-runtime:fixture"
+        scope = self.coordinator.list_owned(owner_id=owner)["intents"][0]["scopeKey"]
+
+        def competing_sell(symbol):
+            self.coordinator.reserve_intent(scope_key=scope, owner_id=owner, intent_key="paused",
+                request_hash="b" * 64, unit_scale=8, external_client_order_id="paused",
+                reducing_only=True, currency="KRW", amount_units=0, available_units=0, observed_at=0)
+            return {"sellableQuantity": "2"}
+
+        self.api.sellable_quantity = competing_sell
+        with self.assertRaisesRegex(BrokerNotReadyError, "TOSS_SELL_OWNERSHIP_CHANGED"):
+            self.router.place_order(intent(broker_id="toss", side="SELL", risk_reducing=True, identifier="sell-now"))
+        states = {item["clientOrderId"]: item["state"] for item in self.coordinator.list_owned(owner_id=owner)["intents"]}
+        self.assertEqual(states["paused"], "RESERVED")
+        self.assertEqual(states["sell-now"], "CANCELLED_BEFORE_SUBMIT")
+        self.assertEqual(len(self.api.writes), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

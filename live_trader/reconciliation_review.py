@@ -19,7 +19,8 @@ REASONS = {
     "EXISTING_HOLDING": "기존 보유 자산임을 확인함",
     "OTHER_REVIEWED": "외부 변동을 확인했고 이 차이에 문제가 없음",
 }
-BROKERS = {"kis", "binance", "binance-futures", "upbit"}
+BROKERS = {"kis", "toss", "binance", "binance-futures", "upbit"}
+POSITION_REASONS = {"EXISTING_HOLDING", "EXTERNAL_TRADE", "TRANSFER"}
 
 
 def _rows(value):
@@ -59,6 +60,8 @@ def configured_review_scopes(environ):
     for broker in BROKERS:
         if broker == "kis":
             fields = [environ.get("KIS_ACCOUNT_NO"), environ.get("KIS_ACCOUNT_PRODUCT_CODE")]
+        elif broker == "toss":
+            fields = [environ.get("TOSS_CLIENT_ID"), environ.get("TOSS_ACCOUNT_SEQ")]
         elif broker in {"binance", "binance-futures"}:
             fields = [environ.get("BINANCE_API_KEY")]
         else:
@@ -121,6 +124,14 @@ def review_candidates(snapshot, scopes, *, now=None):
             if len(matching) != 1:
                 continue
             account_rows = [r for r in accounts if r.get("broker_id") == broker]
+            if broker == "toss":
+                # Toss supplies buying power, not settled cash. Its verified
+                # KRW/USD observations are separate from cash reconciliation.
+                if kind != "position" or currency not in {"KRW", "USD"}:
+                    continue
+                account_rows = [r for r in _rows(cache.get("toss_verified_accounts"))
+                                if isinstance(r, dict) and r.get("broker_id") == broker
+                                and r.get("currency") == currency and r.get("account_identity_verified") is True]
             if len(account_rows) != 1:
                 continue
             account_row = account_rows[0]
@@ -153,18 +164,31 @@ def review_candidates(snapshot, scopes, *, now=None):
                         or not isinstance(cached_rows, list)):
                     continue
                 cached_matches = [r for r in cached_rows if isinstance(r, dict) and r.get("broker_id") == broker and r.get("symbol") == symbol]
-                if len(cached_matches) != 1 or cached_matches[0].get("broker_qty") != after:
+                if (len(cached_matches) != 1 or not _number(cached_matches[0].get("broker_qty"))
+                        or cached_matches[0]["broker_qty"] != after):
                     continue
                 positions = ledger.get("positions")
                 if not isinstance(positions, list):
                     continue
-                if (broker in {"binance", "upbit"} and row.get("program_source") == "missing"
+                if broker in {"kis", "toss"}:
+                    holding = cached_matches[0]
+                    if (currency not in {"KRW", "USD"} or holding.get("currency") != currency
+                            or account_row.get("lookup_status") != "success"
+                            or account_observed != position_observed or side or holding.get("position_side")
+                            or (row.get("account") and row["account"] != account)
+                            or (broker == "toss" and (holding.get("account") != account
+                                or account_row.get("toss_holdings_observed") is not True))):
+                        continue
+                if (broker in {"binance", "upbit", "kis", "toss"} and row.get("program_source") == "missing"
                         and _number(before) and before == 0 and _number(after) and after > 0 and symbol
+                        and not side and "last_baseline" in baseline and "last_baseline_source" in baseline
+                        and not baseline["last_baseline"] and not baseline["last_baseline_source"]
                         and ledger.get("fill_event_count") == 0 and ledger.get("other_event_count") == 0
                         and type(ledger.get("snapshot_event_count")) is int and ledger["snapshot_event_count"] > 0
                         and all(isinstance(r, dict) and r.get("source") == "event_poll" for r in positions)
                         and not any(r.get("broker_id") == broker and r.get("symbol") == symbol for r in positions)):
-                    classification = "UNMANAGED_SPOT_INVENTORY"
+                    classification = ("UNMANAGED_EQUITY_INVENTORY" if broker in {"kis", "toss"}
+                                      else "UNMANAGED_SPOT_INVENTORY")
             if not classification:
                 continue
             binding = {"schema": SCHEMA, "kind": kind, "brokerId": broker, "accountScope": scope,
@@ -212,5 +236,10 @@ def acknowledge_review(payload, snapshot, scopes, store):
     matches = [row for row in candidates if row["fingerprint"] == fingerprint]
     if len(matches) != 1:
         raise ValueError("계좌·금액·기준이 바뀌었거나 확인 가능한 과거 차이가 아닙니다. 현재 항목을 다시 확인하세요.")
+    if payload["action"] == "ACKNOWLEDGE":
+        position = matches[0]["kind"] == "position"
+        if (position and payload["reason"] not in POSITION_REASONS) or (
+                not position and payload["reason"] == "EXISTING_HOLDING"):
+            raise ValueError("보유 수량과 현금 차이의 사유를 구분해 선택하세요.")
     return store.save_balance_review(matches[0], payload["reason"], payload["action"])
 

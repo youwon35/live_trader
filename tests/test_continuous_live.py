@@ -914,6 +914,32 @@ class LiveContinuousControllerTest(unittest.TestCase):
             state.STATE.clear()
             state.STATE.update(original_state)
 
+    def test_legacy_live_sell_never_uses_the_entire_account_balance(self) -> None:
+        for broker, symbol in (("upbit", "KRW-BTC"), ("binance", "BTCUSDT"), ("kis", "069500.KS")):
+            controller = LiveContinuousController(Path("."))
+            controller.mode = "SMALL_LIVE"
+            controller.profile_id = "stock" if broker == "kis" else "crypto"
+            spec = controller._standalone_spec({
+                "strategy_id": "legacy", "instance_id": "legacy-instance", "symbol": symbol,
+                "broker_id": broker, "timeframe": "1h", "plugin": "ma-cross", "parameters": {},
+            })
+            controller.supervisor = MagicMock()
+            controller.supervisor.engine.specs = (spec,)
+            decision = SimpleNamespace(strategy_id=spec.strategy_id, strategy_instance_id=spec.strategy_instance_id,
+                                       signal="SELL", reason="exit", evaluation_key="legacy-exit",
+                                       bar=SimpleNamespace(close=100.0, end_time="2026-07-26T00:00:00Z"))
+            with (
+                self.subTest(broker=broker),
+                patch.dict(state.STATE, {"dry_run": False, "strategy_runner": {}}),
+                patch.object(state, "broker_position_quantity", return_value=100) as account,
+                patch.object(state, "append_audit"),
+                patch.object(state, "submit_order_intent") as submit,
+            ):
+                result = controller._handle_cycle(SimpleNamespace(decisions=(decision,)))
+                self.assertEqual(result["results"][0]["reason"], "operational-owned-sale-quantity-unverified")
+                account.assert_not_called()
+                submit.assert_not_called()
+
     def test_runtime_start_syncs_global_profile_only_after_success(self) -> None:
         original_state = copy.deepcopy(state.STATE)
         state.STATE["mode"] = "MONITOR"

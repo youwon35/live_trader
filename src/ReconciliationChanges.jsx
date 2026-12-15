@@ -1,6 +1,6 @@
 import * as React from 'react';
 
-const brokerLabel = id => ({kis:'한국투자증권',binance:'Binance 현물','binance-futures':'Binance 선물',upbit:'Upbit'})[id] || id;
+export const brokerLabel = id => ({kis:'한국투자증권',toss:'토스증권',binance:'Binance 현물','binance-futures':'Binance 선물',upbit:'Upbit'})[id] || id;
 const reasons = [
   ['DEPOSIT','입금 내역을 직접 확인함'], ['WITHDRAWAL','출금 내역을 직접 확인함'],
   ['TRANSFER','계좌·지갑 간 이체를 직접 확인함'], ['EXTERNAL_TRADE','직접 거래·수수료 내역을 확인함'],
@@ -29,7 +29,10 @@ function ReviewAction({issue,onReview}) {
     {issue.reviewed ? <span className="workflow-copy">사용자 확인 · {issue.reviewReasonLabel} · {issue.reviewedAt}</span> :
       <label>확인 사유 <select aria-label={label+' 확인 사유'} value={reason} disabled={pending} onChange={event=>setReason(event.target.value)}>
         <option value="">직접 확인한 사유 선택</option>
-        {reasons.map(([value,text])=><option key={value} value={value}>{text}</option>)}
+        {reasons.filter(([value])=>issue.kind === 'position'
+          ? ['EXISTING_HOLDING','EXTERNAL_TRADE','TRANSFER'].includes(value)
+          : value !== 'EXISTING_HOLDING'
+        ).map(([value,text])=><option key={value} value={value}>{text}</option>)}
       </select></label>}
     <button type="button" className="secondary-button" disabled={pending || (!issue.reviewed && !reason)} onClick={submit}>
       {pending ? '기록 중…' : issue.reviewed ? '다시 표시' : '이 차이 확인 완료'}
@@ -39,7 +42,7 @@ function ReviewAction({issue,onReview}) {
 }
 
 function ChangeRows({values,onReview}) {
-  return <div className="ts-disclosure-body">{values.map((issue,index)=><div className="compact-row" key={issue.reviewFingerprint || issue.brokerId+':'+issue.kind+':'+issue.symbol+':'+index}>
+  return <div className="ts-disclosure-body">{values.map((issue,index)=><div className="compact-row reconciliation-entry" key={issue.reviewFingerprint || issue.brokerId+':'+issue.kind+':'+issue.symbol+':'+index}>
     <strong>{brokerLabel(issue.brokerId)} · {issue.symbol || issue.currency} · {issue.reason}</strong>
     <span>{issue.comparison}</span><span>{issue.detail}</span>
     <ReviewAction issue={issue} onReview={onReview}/>
