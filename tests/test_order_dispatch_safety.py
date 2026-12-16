@@ -768,6 +768,37 @@ class OrderDispatchSafetyTest(unittest.TestCase):
             simulated["dry_run"] = False
             self.assertFalse(state.run_recovery_drill()["ok"])
 
+    def test_restart_plan_considers_supervisor_and_legacy_gap_counters_only_once(self):
+        state.STATE.update(recovery_status={"verified": True}, orders=[], persisted_idempotency_keys=[])
+        for runtime, count in [
+            ({"engine": {"gapCount": 14}}, 14),
+            ({"engine": {"gap_count": "2"}, "gapCount": 0}, 2),
+            ({"engine": {"gapCount": 14}, "gap_count": 14}, 14),
+            ({"engine": {"gapCount": 1}, "gap_count": 8}, 8),
+            ({"gapCount": 700}, 100),
+            ({"gapCount": "000000037"}, 37),
+            ({"engine": {"gapCount": "9" * 5000}}, 100),
+        ]:
+            with self.subTest(runtime=runtime):
+                plan = state.restart_recovery_plan_snapshot({}, runtime, {})
+                self.assertFalse(plan["canResume"])
+                self.assertTrue(plan["newEntriesBlocked"])
+                self.assertEqual("MONITOR", plan["requiredMode"])
+                self.assertEqual(["missing-bars"], plan["blockers"])
+                self.assertEqual(count, len(plan["missingBarIds"]))
+        for runtime in ({}, {"engine": {}}, {"engine": {"gapCount": 0}}, {"gap_count": "0"}):
+            self.assertTrue(state.restart_recovery_plan_snapshot({}, runtime, {})["canResume"])
+
+    def test_restart_plan_bad_gap_counter_requires_review(self):
+        state.STATE.update(recovery_status={"verified": True}, orders=[], persisted_idempotency_keys=[])
+        for value in (False, None, -1, "?", 0.5, {}, []):
+            with self.subTest(value=value):
+                runtime = {"gapCount": 0, "engine": {"gapCount": value}}
+                plan = state.restart_recovery_plan_snapshot({}, runtime, {})
+                self.assertFalse(plan["canResume"])
+                self.assertEqual("MONITOR", plan["requiredMode"])
+                self.assertEqual(["continuous-gap-count-unknown"], plan["missingBarIds"])
+
     def test_restart_plan_does_not_hide_unsettled_or_unidentified_orders(self):
         state.STATE["recovery_status"] = {"verified": True}
         state.STATE["orders"] = [

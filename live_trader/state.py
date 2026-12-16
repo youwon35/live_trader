@@ -8113,12 +8113,36 @@ def restart_recovery_plan_snapshot(
         for item in STATE.get("orders", [])
         if _order_requires_recovery(item)
     ]
-    gap_count = int(continuous_runtime.get("gapCount") or continuous_runtime.get("gap_count") or 0)
+    # The supervisor nests the engine snapshot. Older snapshots can mirror
+    # the same cumulative count at the top level, so do not add them up.
+    gap_count = 0
+    gap_unknown = False
+    for source in (continuous_runtime, continuous_runtime.get("engine", {})):
+        if not isinstance(source, dict):
+            gap_unknown = True
+            continue
+        for key in ("gapCount", "gap_count"):
+            if key not in source:
+                continue
+            value = source[key]
+            if isinstance(value, str):
+                digits = value.strip()
+                if digits.isascii() and digits.isdecimal():
+                    # Only the first 100 gap IDs can appear in this plan.
+                    digits = digits.lstrip("0") or "0"
+                    value = 100 if len(digits) > 2 else int(digits)
+            if type(value) is not int or value < 0:
+                gap_unknown = True
+                continue
+            gap_count = max(gap_count, value)
+    missing = [f"continuous-gap-{index + 1}" for index in range(min(gap_count, 100))]
+    if gap_unknown and not missing:
+        missing.append("continuous-gap-count-unknown")
     return build_restart_recovery_plan(
         checkpoint_valid=bool(STATE.get("recovery_status", {}).get("verified")),
         unknown_order_ids=unknown_orders,
         reconciliation={"mismatchCount": int(broker_truth.get("mismatchCount") or 0)},
-        missing_bar_ids=[f"continuous-gap-{index + 1}" for index in range(min(gap_count, 100))],
+        missing_bar_ids=missing,
         duplicate_keys_loaded=isinstance(STATE.get("persisted_idempotency_keys"), list),
     )
 
