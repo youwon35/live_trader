@@ -131,6 +131,9 @@ class ShortLiveTestService:
     def _next_open_current(self, window: tuple[float, float, float, float] | None) -> bool:
         if window is None:  # Signal-close entries have no next-open attestation.
             return True
+        if not isinstance(window, tuple) or len(window) != 4 or not all(
+                type(value) in (int, float) and math.isfinite(value) for value in window):
+            return False
         checked_at, expires_at, checked_mono, expires_mono = window
         return (checked_at <= self._now().timestamp() <= expires_at
                 and checked_mono <= self.monotonic() <= expires_mono)
@@ -138,11 +141,18 @@ class ShortLiveTestService:
     def _entry_authority_failure(self, session, reservation) -> str:
         if self._duration_expired(session):
             return "DURATION_EXPIRED"
-        observed_at = self._now()
-        if any(self._entry_plan_expired(instance, observed_at)
-               for instance, share in reservation["allocationWeights"].items() if share > 0):
-            return "ENTRY_PLAN_EXPIRED"
+        # A missing receipt must never turn a next-open entry into signal-close.
+        allocated = [key for key, share in reservation["allocationWeights"].items() if share > 0]
+        if not allocated or any(not isinstance(self._specs.get(key), Mapping)
+                                or self._specs[key].get("executionTiming") not in ("signal-close", "next-open")
+                                for key in allocated):
+            return "ENTRY_TIMING_UNVERIFIED"
         window = reservation.get("nextOpenClock")
+        if window is None and any(self._specs[key]["executionTiming"] != "signal-close" for key in allocated):
+            return "NEXT_OPEN_NOT_CURRENT"
+        observed_at = self._now()
+        if any(self._entry_plan_expired(instance, observed_at) for instance in allocated):
+            return "ENTRY_PLAN_EXPIRED"
         if window is not None and not self._next_open_current(window):
             return "NEXT_OPEN_NOT_CURRENT"
         return ""
@@ -732,16 +742,21 @@ class ShortLiveTestService:
                 self._observe_pending_orders()
                 if self._session["status"] in {"STOPPING", "BLOCKED", "TERMINATED", "DRAINED"}:
                     return self.snapshot(include_catalog=False)
-                events = [(route, event) for route, feed in tuple(self._feeds.items())
-                          for event in tuple(feed.poll(0))]
+                events = []
+                for route, feed in tuple(self._feeds.items()):
+                    batch = tuple(feed.poll(0))
+                    # Later feeds and earlier events may block before this open
+                    # is processed. Keep the original delivery across sorting.
+                    delivered = (self.monotonic(), self._now())
+                    events.extend((route, event, delivered) for event in batch)
                 # All same-boundary closed bars update their independent
                 # targets before any next-open proposal is netted.
                 events.sort(key=lambda pair: (
                     pair[1].end_time if isinstance(pair[1], ClosedBar) else pair[1].start_time,
                     0 if isinstance(pair[1], ClosedBar) else 1,
                     pair[0], pair[1].instrument_id, pair[1].timeframe))
-                for route, event in events:
-                    self._step_locked(route, event)
+                for route, event, delivered in events:
+                    self._step_locked(route, event, delivered)
                     if self._session["status"] in {"STOPPING", "BLOCKED", "TERMINATED", "DRAINED"}:
                         break
             except Exception as exc:
@@ -752,6 +767,7 @@ class ShortLiveTestService:
 
     def step(self, route: str, bar: ClosedBar | OpenBoundary) -> dict[str, Any]:
         """Deterministic helper; same authority checks as the background loop."""
+        delivered = (self.monotonic(), self._now())
         with self._lock:
             if not self._session or self._session["status"] not in {"RUNNING", "PENDING_FILL"}:
                 raise ShortLiveContractError("RUNNING_EXPLICIT_SCOPE_REQUIRED")
@@ -765,7 +781,7 @@ class ShortLiveTestService:
                 if self._duration_expired(self._session):
                     self._stop_once("DURATION_EXPIRED")
                 elif self._reconcile():
-                    self._step_locked(route, bar)
+                    self._step_locked(route, bar, delivered)
                 else:
                     self._stop_once("ACCOUNT_RECONCILIATION_BLOCKED")
             except Exception as exc:
@@ -774,9 +790,9 @@ class ShortLiveTestService:
                 self._stop_once("STEP_BLOCKED")
             return self.snapshot(include_catalog=False)
 
-    def _step_locked(self, route: str, bar: ClosedBar | OpenBoundary) -> None:
+    def _step_locked(self, route: str, bar: ClosedBar | OpenBoundary, delivered: tuple[float, datetime]) -> None:
         if isinstance(bar, OpenBoundary):
-            self._open_locked(route, bar)
+            self._open_locked(route, bar, delivered)
             return
         if not isinstance(bar, ClosedBar):
             raise ShortLiveContractError("GENUINE_CLOSED_BAR_DTO_REQUIRED")
@@ -825,7 +841,7 @@ class ShortLiveTestService:
                     "bar": bar, "changed": changed,
                     "decisionKeys": [d.evaluation_key for d in decisions]}
 
-    def _open_locked(self, route: str, boundary: OpenBoundary) -> None:
+    def _open_locked(self, route: str, boundary: OpenBoundary, delivered: tuple[float, datetime]) -> None:
         session = self._session
         key = (route, boundary.instrument_id, boundary.timeframe)
         pending = session["pendingNextOpen"].get(key)
@@ -843,10 +859,9 @@ class ShortLiveTestService:
         previous = datetime.fromisoformat(pending["bar"].end_time.replace("Z", "+00:00"))
         if opened != previous:
             raise ShortLiveContractError("NEXT_OPEN_EXACT_PREDECESSOR_REQUIRED")
-        checked_mono = self.monotonic()
-        checked_at = self._now()
+        checked_mono, checked_at = delivered
         expires_at = observed + timedelta(seconds=2)
-        if not observed <= checked_at <= expires_at or not math.isfinite(checked_mono):
+        if not observed <= checked_at <= self._now() <= expires_at or not math.isfinite(checked_mono):
             raise ShortLiveContractError("NEXT_OPEN_NOT_CURRENT")
         # Reconciliation, sizing, durable writes and broker preflight share the
         # remaining observation window. Never restart its clock at submission.

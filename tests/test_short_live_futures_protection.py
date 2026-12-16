@@ -45,6 +45,7 @@ def authority_fixture():
     service._now = lambda: datetime.fromtimestamp(NOW, timezone.utc)
     service.monotonic = lambda: 1
     service._entry_plan_expired = lambda _instance, _now: False
+    service._specs = {"owned-sleeve": {"executionTiming": "signal-close"}}
     service._brokers = {"BINANCE_USDM_FUTURES": object(), "BINANCE_SPOT": object()}
     service.events = []
     service._event = lambda name, **values: service.events.append((name, values))

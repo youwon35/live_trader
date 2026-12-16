@@ -535,6 +535,89 @@ class ShortLiveSessionTests(unittest.TestCase):
         self.assertEqual("REJECTED", next(iter(service._session["orders"].values()))["status"])
         self.assertTrue(runtime["terminalVerified"])
 
+    def test_tick_includes_closed_bar_journal_time_in_queued_open_age(self):
+        for wall, mono, valid in ((1.9, 1.9, True), (0, 35, False), (-.01, .1, False), (.1, -.01, False)):
+            with self.subTest(wall=wall, monotonic=mono):
+                self.now, self.mono = NOW, 10.0
+                spec = runtime_spec()
+                service, brokers, feeds = self.service([spec])
+                self.start(service)
+                self.now += timedelta(milliseconds=200)
+                feed = feeds[spec["route"]]
+                feed.rows = [candle(spec, NOW, 6), opening(spec, NOW, 7)]
+                original = service._event
+
+                def slow_journal(kind, **values):
+                    original(kind, **values)
+                    if kind == "BAR_EVALUATED":
+                        self.now += timedelta(seconds=wall)
+                        self.mono += mono
+
+                service._event = slow_journal
+                runtime = service.tick()["runtime"]
+                service.close()
+                self.assertEqual(int(valid), len(brokers[spec["route"]].submits))
+                if not valid:
+                    self.assertIn("NEXT_OPEN_NOT_CURRENT", runtime["firstFailure"] or "")
+                    self.assertEqual(0, runtime["orderCount"])
+
+    def test_step_includes_reconciliation_time_before_observing_next_open(self):
+        spec = runtime_spec()
+        service, brokers, _ = self.service([spec])
+        self.start(service)
+        self.now += timedelta(milliseconds=200)
+        service.step(spec["route"], candle(spec, NOW, 6))
+        original = service._reconcile
+
+        def slow_once():
+            service._reconcile = original
+            self.mono += 35
+            return original()
+
+        service._reconcile = slow_once
+        runtime = service.step(spec["route"], opening(spec, NOW, 7))["runtime"]
+        self.assertEqual([], brokers[spec["route"]].submits)
+        self.assertIn("NEXT_OPEN_NOT_CURRENT", runtime["firstFailure"] or "")
+        self.assertEqual(0, runtime["orderCount"])
+
+    def test_final_authority_denies_missing_window_or_unknown_strategy(self):
+        for timing in ("next-open", "signal-close"):
+            with self.subTest(timing=timing):
+                self.now, self.mono = NOW, 10.0
+                spec = runtime_spec(timing=timing)
+                service, brokers, _ = self.service([spec])
+                self.start(service)
+                checks = []
+
+                def inspect(order):
+                    record = service._session["orders"][order["clientOrderId"]]
+                    checks.append(service.dispatch_authorized(order))
+                    window = record.pop("nextOpenClock")
+                    checks.append(service.dispatch_authorized(order))
+                    record["nextOpenClock"] = None
+                    checks.append(service.dispatch_authorized(order))
+                    record["nextOpenClock"] = ()
+                    checks.append(service.dispatch_authorized(order))
+                    record["nextOpenClock"] = window
+                    key = spec["strategyInstanceId"]
+                    saved = service._specs.pop(key)
+                    try:
+                        checks.append(service.dispatch_authorized(order))
+                        service._specs[key] = {}
+                        checks.append(service.dispatch_authorized(order))
+                    finally:
+                        service._specs[key] = saved
+                    return {"status": "REJECTED", "knownNotSent": True, "clientOrderId": order["clientOrderId"]}
+
+                brokers[spec["route"]].submit = inspect
+                self.now += timedelta(milliseconds=200)
+                service.step(spec["route"], candle(spec, NOW, 6))
+                if timing == "next-open":
+                    service.step(spec["route"], opening(spec, NOW, 7))
+                service.close()
+                signal_close = timing == "signal-close"
+                self.assertEqual([True, signal_close, signal_close, False, False, False], checks)
+
     def test_final_next_open_guard_is_inclusive_and_uses_the_original_observation(self):
         spec = runtime_spec()
         service, brokers, _ = self.service([spec])
