@@ -128,6 +128,13 @@ class ShortLiveTestService:
         artifact = self._specs[instance_id].get("artifact") or {}
         return strategy_revalidation_status(artifact, now=now)["expired"]
 
+    def _next_open_current(self, window: tuple[float, float, float, float] | None) -> bool:
+        if window is None:  # Signal-close entries have no next-open attestation.
+            return True
+        checked_at, expires_at, checked_mono, expires_mono = window
+        return (checked_at <= self._now().timestamp() <= expires_at
+                and checked_mono <= self.monotonic() <= expires_mono)
+
     def _entry_authority_failure(self, session, reservation) -> str:
         if self._duration_expired(session):
             return "DURATION_EXPIRED"
@@ -135,6 +142,9 @@ class ShortLiveTestService:
         if any(self._entry_plan_expired(instance, observed_at)
                for instance, share in reservation["allocationWeights"].items() if share > 0):
             return "ENTRY_PLAN_EXPIRED"
+        window = reservation.get("nextOpenClock")
+        if window is not None and not self._next_open_current(window):
+            return "NEXT_OPEN_NOT_CURRENT"
         return ""
 
     def _previous_sessions(self) -> list[str]:
@@ -833,8 +843,15 @@ class ShortLiveTestService:
         previous = datetime.fromisoformat(pending["bar"].end_time.replace("Z", "+00:00"))
         if opened != previous:
             raise ShortLiveContractError("NEXT_OPEN_EXACT_PREDECESSOR_REQUIRED")
-        if observed > self._now() or (self._now() - observed).total_seconds() > 2:
+        checked_mono = self.monotonic()
+        checked_at = self._now()
+        expires_at = observed + timedelta(seconds=2)
+        if not observed <= checked_at <= expires_at or not math.isfinite(checked_mono):
             raise ShortLiveContractError("NEXT_OPEN_NOT_CURRENT")
+        # Reconciliation, sizing, durable writes and broker preflight share the
+        # remaining observation window. Never restart its clock at submission.
+        next_open_clock = (checked_at.timestamp(), expires_at.timestamp(), checked_mono,
+                           checked_mono + (expires_at - checked_at).total_seconds())
         if boundary.symbol != pending["bar"].symbol:
             raise ShortLiveContractError("NEXT_OPEN_SYMBOL_BINDING_MISMATCH")
         identity = (route, boundary.identity_key)
@@ -845,10 +862,11 @@ class ShortLiveTestService:
         self._event("NEXT_OPEN_OBSERVED", route=route,
                     rawHash=boundary.raw_hash, identityKey=boundary.identity_key)
         self._dispatch_symbol(route, boundary.symbol, boundary.open,
-                              boundary.identity_key, pending["changed"])
+                              boundary.identity_key, pending["changed"], next_open_clock=next_open_clock)
 
     def _dispatch_symbol(self, route: str, symbol: str, reference_price: float,
-                         boundary_key: str, changed: list[str]) -> None:
+                         boundary_key: str, changed: list[str], *,
+                         next_open_clock: tuple[float, float, float, float] | None = None) -> None:
         session = self._session
         if self._has_pending_orders():
             self._event("ORDER_DEFERRED_PENDING_FILL", route=route, symbol=symbol)
@@ -897,6 +915,8 @@ class ShortLiveTestService:
                     entry_weights[key] = sleeve["targetWeight"] / all_weight
         if session["newEntriesBlocked"]:
             entry_weights = {}
+        if entry_weights and not self._next_open_current(next_open_clock):
+            raise ShortLiveContractError("NEXT_OPEN_NOT_CURRENT")
         if entry_weights and exit_units:
             transferred = self._transfer_internal_units(route, symbol, reference_price, boundary_key, changed,
                 entry_weights, exit_units, current_krw/native_quantity, native_signed_quantity)
@@ -970,8 +990,11 @@ class ShortLiveTestService:
         denominator = sum(differences.values())
         if denominator <= 0:
             raise ShortLiveContractError("FILL_ATTRIBUTION_UNRESOLVED")
+        if not reducing and not self._next_open_current(next_open_clock):
+            raise ShortLiveContractError("NEXT_OPEN_NOT_CURRENT")
         session["orders"][client_id] = {
             "status": "SUBMITTING", "order": deepcopy(order),
+            "nextOpenClock": next_open_clock,
             "appliedBaseCommissionQuantity": 0.0,
             "allocationWeights": {key: value / denominator for key, value in differences.items()},
             "appliedFilledQuantity": 0.0, "appliedFilledNotional": 0.0,
@@ -986,6 +1009,10 @@ class ShortLiveTestService:
                     route=route, symbol=symbol, side=side, quantity=quantity,
                     riskReducing=reducing, allocationWeights=session["orders"][client_id]["allocationWeights"],
                     instanceIds=[s["strategyInstanceId"] for s in members])
+        if not reducing and not self._next_open_current(next_open_clock):
+            self._handle_order_observation(client_id, {"status": "REJECTED", "knownNotSent": True,
+                                                       "clientOrderId": client_id})
+            return
         try:
             reply = self._brokers[route].submit(deepcopy(order))
         except Exception as exc:

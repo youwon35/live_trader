@@ -491,6 +491,109 @@ class ShortLiveSessionTests(unittest.TestCase):
         self.assertEqual(0, runtime["orderCount"])
         self.assertEqual([], broker.submits)
 
+    def test_next_open_entry_rechecks_both_clocks_after_sizing(self):
+        for wall, mono in ((1.900001, 0), (0, 1.900001), (35, 35), (-.01, .1), (.1, -.01)):
+            with self.subTest(wall=wall, monotonic=mono):
+                spec = runtime_spec()
+                self.now, self.mono = NOW, 10.0
+                service, brokers, _ = self.service([spec])
+                self.start(service)
+                broker = brokers[spec["route"]]
+                size_order = broker.size_order
+
+                def slow_size(order):
+                    sized = size_order(order)
+                    self.now += timedelta(seconds=wall)
+                    self.mono += mono
+                    return sized
+
+                broker.size_order = slow_size
+                self.first_buy(service, spec)
+                runtime = service.snapshot()["runtime"]
+                service.close()
+                self.assertIn("NEXT_OPEN_NOT_CURRENT", runtime["firstFailure"] or "")
+                self.assertEqual(0, runtime["orderCount"])
+                self.assertEqual([], broker.submits)
+                self.assertTrue(runtime["terminalVerified"])
+
+    def test_next_open_expires_between_reservation_and_adapter_call(self):
+        spec = runtime_spec()
+        service, brokers, _ = self.service([spec])
+        self.start(service)
+        original = service._event
+
+        def slow_write(kind, **values):
+            original(kind, **values)
+            if kind == "ORDER_INTENT_BEFORE_SUBMIT":
+                self.mono += 31
+
+        service._event = slow_write
+        self.first_buy(service, spec)
+        runtime = service.snapshot()["runtime"]
+        self.assertEqual([], brokers[spec["route"]].submits)
+        self.assertEqual(0, runtime["unknownOrderCount"])
+        self.assertEqual("REJECTED", next(iter(service._session["orders"].values()))["status"])
+        self.assertTrue(runtime["terminalVerified"])
+
+    def test_final_next_open_guard_is_inclusive_and_uses_the_original_observation(self):
+        spec = runtime_spec()
+        service, brokers, _ = self.service([spec])
+        self.start(service)
+        broker = brokers[spec["route"]]
+        checks = []
+
+        def slow_preflight(order):
+            checks.append(service.dispatch_authorized(order))
+            self.now += timedelta(seconds=1.9)
+            self.mono += 1.9
+            checks.append(service.dispatch_authorized(order))
+            self.mono += .000001
+            checks.append(service.dispatch_authorized(order))
+            self.mono -= .000001
+            self.now += timedelta(microseconds=1)
+            checks.append(service.dispatch_authorized(order))
+            self.now = NOW + timedelta(milliseconds=199)
+            checks.append(service.dispatch_authorized(order))
+            return {"status": "REJECTED", "knownNotSent": True, "clientOrderId": order["clientOrderId"]}
+
+        broker.submit = slow_preflight
+        self.first_buy(service, spec)
+        self.assertEqual([True, True, False, False, False], checks)
+        self.assertEqual([], broker.submits)
+        self.assertTrue(service.snapshot()["runtime"]["terminalVerified"])
+
+    def test_next_open_delay_does_not_prevent_a_verified_owned_exit(self):
+        spec = runtime_spec()
+        service, brokers, _ = self.service([spec])
+        self.start(service)
+        self.first_buy(service, spec)
+        broker = brokers[spec["route"]]
+        owned = broker.quantity
+        self.assertGreater(owned, 0)
+        size_order, submit = broker.size_order, broker.submit
+        checks = []
+
+        def slow_size(order):
+            self.mono += 3
+            return size_order(order)
+
+        def checked_submit(order):
+            checks.append(service.dispatch_authorized(order))
+            return submit(order)
+
+        broker.size_order, broker.submit = slow_size, checked_submit
+        instance = spec["strategyInstanceId"]
+        service._session["sleeves"][instance]["targetWeight"] = 0
+        window = (self.now.timestamp(), self.now.timestamp() + 2, self.mono, self.mono + 2)
+        with service._lock:
+            service._dispatch_symbol(spec["route"], spec["symbol"], 7, "delayed-exit", [instance],
+                                     next_open_clock=window)
+        self.assertEqual([True], checks)
+        self.assertEqual(["BUY", "SELL"], [o["side"] for o in broker.submits])
+        self.assertTrue(broker.submits[-1]["riskReducing"])
+        self.assertAlmostEqual(owned, broker.submits[-1]["quantity"])
+        self.assertEqual(0, broker.quantity)
+
     def test_final_expiry_denial_is_terminal_before_wire_and_still_cleans_up(self):
         spec = runtime_spec()
         service, brokers, _ = self.service([spec])
