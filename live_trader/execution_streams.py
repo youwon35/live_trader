@@ -20,6 +20,7 @@ import uuid
 
 from .live_adapters import binance_timestamp_ms, refresh_binance_time_offset
 from trading_runtime.kis_rate_limiter import GLOBAL_KIS_REST_LIMITERS
+from trading_runtime.request_opener import open_once
 from trading_runtime.kis_websocket_owner import GLOBAL_KIS_WEBSOCKET_OWNERS
 
 
@@ -53,7 +54,7 @@ def _open_authenticated_broker_request(
     expected_url = str(request.full_url)
     opener = urllib.request.build_opener(_AuthenticatedBrokerNoRedirectHandler())
     try:
-        response = opener.open(request, timeout=timeout)
+        response = open_once(opener, request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         if int(exc.code or 0) in _AUTHENTICATED_HTTP_REDIRECT_STATUSES:
             exc.close()

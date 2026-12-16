@@ -29,6 +29,7 @@ for parent in Path(__file__).resolve().parents:
             sys.path.insert(0, str(shared_runtime))
         break
 
+from trading_runtime.request_opener import owned_opener
 from trading_runtime.kis_rate_limiter import (
     GLOBAL_KIS_REST_LIMITERS,
     KisRestRateLimitError,
@@ -2965,100 +2966,117 @@ def http_json(
     request = urllib.request.Request(
         url, data=data, headers=frozen_headers, method=method
     )
-    opener = urllib.request.build_opener(
-        _KisTradingNoRedirectHandler()
-    ).open
-    if kis_kind != "NON_KIS":
-        _consume_kis_http_dispatch(
-            kind=kis_kind,
-            method=method,
-            url=url,
-            body=frozen_body,
-            headers=frozen_headers,
-        )
-    if kis_trading:
-        _consume_kis_trading_wire_authority(
-            method=method,
-            url=url,
-            body=frozen_body,
-            headers=frozen_headers,
-        )
-    elif kis_kind == "READ":
-        _consume_kis_read_wire_authority(
-            method=method,
-            url=url,
-            body=frozen_body,
-            headers=frozen_headers,
-        )
-    try:
-        from trading_runtime.public_request_manager import critical_request_scope
-        # Publish priority only; never cache, retry, sign or modify this request.
-        priority_provider = "kis" if kis_request else {
-            "api.binance.com": "binance",
-            "fapi.binance.com": "binance-futures",
-            "api.upbit.com": "upbit",
-        }.get(urllib.parse.urlsplit(url).hostname or "", "")
-        with critical_request_scope(priority_provider, purpose="ORDER", timeout_seconds=timeout_seconds), opener(request, timeout=timeout_seconds) as response:  # noqa: S310 - exact broker URL checked above.
-            status_code = int(response.status)
-            effective_url = str(response.geturl())
-            if effective_url != url or 300 <= status_code <= 399:
-                if kis_request:
-                    raise KisOrderAuthorityError(
-                        "KIS response effective URL changed"
-                    )
-                return {
-                    "ok": False,
-                    "statusCode": status_code,
-                    "text": "HTTP redirect/effective URL change blocked",
-                    "json": {},
-                    "redirectBlocked": True,
-                    "outcomeAmbiguous": method.strip().upper()
-                    in {"POST", "PUT", "PATCH", "DELETE"},
-                    "physicalAttemptCount": 1,
-                    "retryAllowed": False,
-                }
-            text = response.read().decode("utf-8", errors="replace")
-            return {
-                "ok": 200 <= status_code < 300,
-                "statusCode": status_code,
-                "text": text,
-                "json": parse_json(text),
-                "trCont": str(response.headers.get("tr_cont") or ""),
-            }
-    except urllib.error.HTTPError as exc:
+    with owned_opener(urllib.request.build_opener(_KisTradingNoRedirectHandler())) as opener:
+        if kis_kind != "NON_KIS":
+            _consume_kis_http_dispatch(
+                kind=kis_kind,
+                method=method,
+                url=url,
+                body=frozen_body,
+                headers=frozen_headers,
+            )
+        if kis_trading:
+            _consume_kis_trading_wire_authority(
+                method=method,
+                url=url,
+                body=frozen_body,
+                headers=frozen_headers,
+            )
+        elif kis_kind == "READ":
+            _consume_kis_read_wire_authority(
+                method=method,
+                url=url,
+                body=frozen_body,
+                headers=frozen_headers,
+            )
         try:
-            if 300 <= int(exc.code) <= 399:
+            from trading_runtime.public_request_manager import critical_request_scope
+            # Publish priority only; never cache, retry, sign or modify this request.
+            priority_provider = "kis" if kis_request else {
+                "api.binance.com": "binance",
+                "fapi.binance.com": "binance-futures",
+                "api.upbit.com": "upbit",
+            }.get(urllib.parse.urlsplit(url).hostname or "", "")
+            with critical_request_scope(priority_provider, purpose="ORDER", timeout_seconds=timeout_seconds), opener.open(request, timeout=timeout_seconds) as response:
+                status_code = int(response.status)
+                effective_url = str(response.geturl())
+                if effective_url != url or 300 <= status_code <= 399:
+                    if kis_request:
+                        raise KisOrderAuthorityError(
+                            "KIS response effective URL changed"
+                        )
+                    return {
+                        "ok": False,
+                        "statusCode": status_code,
+                        "text": "HTTP redirect/effective URL change blocked",
+                        "json": {},
+                        "redirectBlocked": True,
+                        "outcomeAmbiguous": method.strip().upper()
+                        in {"POST", "PUT", "PATCH", "DELETE"},
+                        "physicalAttemptCount": 1,
+                        "retryAllowed": False,
+                    }
+                text = response.read().decode("utf-8", errors="replace")
                 return {
+                    "ok": 200 <= status_code < 300,
+                    "statusCode": status_code,
+                    "text": text,
+                    "json": parse_json(text),
+                    "trCont": str(response.headers.get("tr_cont") or ""),
+                }
+        except urllib.error.HTTPError as exc:
+            try:
+                if 300 <= int(exc.code) <= 399:
+                    return {
+                        "ok": False,
+                        "statusCode": int(exc.code),
+                        "text": (
+                            "KIS redirect blocked before follow"
+                            if kis_request
+                            else "HTTP redirect blocked before follow"
+                        ),
+                        "json": {},
+                        "trCont": "",
+                        "redirectBlocked": True,
+                        "outcomeAmbiguous": (
+                            True
+                            if kis_request
+                            else method.strip().upper()
+                            in {"POST", "PUT", "PATCH", "DELETE"}
+                        ),
+                        "physicalAttemptCount": 1,
+                        "retryAllowed": False,
+                    }
+                text = exc.read().decode("utf-8", errors="replace")
+                result = {
                     "ok": False,
                     "statusCode": int(exc.code),
-                    "text": (
-                        "KIS redirect blocked before follow"
-                        if kis_request
-                        else "HTTP redirect blocked before follow"
+                    "text": text,
+                    "json": parse_json(text),
+                    "trCont": (
+                        str(exc.headers.get("tr_cont") or "")
+                        if exc.headers
+                        else ""
                     ),
-                    "json": {},
-                    "trCont": "",
-                    "redirectBlocked": True,
-                    "outcomeAmbiguous": (
-                        True
-                        if kis_request
-                        else method.strip().upper()
-                        in {"POST", "PUT", "PATCH", "DELETE"}
-                    ),
-                    "physicalAttemptCount": 1,
-                    "retryAllowed": False,
                 }
-            text = exc.read().decode("utf-8", errors="replace")
+                if kis_kind in {"TRADING", "READ"}:
+                    result.update(
+                        {
+                            "physicalAttemptCount": 1,
+                            "retryAllowed": False,
+                        }
+                    )
+                    if kis_trading:
+                        result["outcomeAmbiguous"] = True
+                return result
+            finally:
+                exc.close()
+        except urllib.error.URLError as exc:
             result = {
                 "ok": False,
-                "statusCode": int(exc.code),
-                "text": text,
-                "json": parse_json(text),
-                "trCont": (
-                    str(exc.headers.get("tr_cont") or "")
-                    if exc.headers
-                    else ""
-                ),
+                "statusCode": 0,
+                "text": str(exc.reason),
+                "json": {},
             }
             if kis_kind in {"TRADING", "READ"}:
                 result.update(
@@ -3070,44 +3088,25 @@ def http_json(
                 if kis_trading:
                     result["outcomeAmbiguous"] = True
             return result
-        finally:
-            exc.close()
-    except urllib.error.URLError as exc:
-        result = {
-            "ok": False,
-            "statusCode": 0,
-            "text": str(exc.reason),
-            "json": {},
-        }
-        if kis_kind in {"TRADING", "READ"}:
-            result.update(
-                {
-                    "physicalAttemptCount": 1,
-                    "retryAllowed": False,
-                }
-            )
-            if kis_trading:
-                result["outcomeAmbiguous"] = True
-        return result
-    except TimeoutError as exc:
-        # urlopen() may succeed and then time out while response.read() waits.
-        # That read timeout is a bare TimeoutError, not urllib.error.URLError.
-        result = {
-            "ok": False,
-            "statusCode": 0,
-            "text": str(exc),
-            "json": {},
-        }
-        if kis_kind in {"TRADING", "READ"}:
-            result.update(
-                {
-                    "physicalAttemptCount": 1,
-                    "retryAllowed": False,
-                }
-            )
-            if kis_trading:
-                result["outcomeAmbiguous"] = True
-        return result
+        except TimeoutError as exc:
+            # urlopen() may succeed and then time out while response.read() waits.
+            # That read timeout is a bare TimeoutError, not urllib.error.URLError.
+            result = {
+                "ok": False,
+                "statusCode": 0,
+                "text": str(exc),
+                "json": {},
+            }
+            if kis_kind in {"TRADING", "READ"}:
+                result.update(
+                    {
+                        "physicalAttemptCount": 1,
+                        "retryAllowed": False,
+                    }
+                )
+                if kis_trading:
+                    result["outcomeAmbiguous"] = True
+            return result
 
 
 def parse_json(text: str) -> object:
