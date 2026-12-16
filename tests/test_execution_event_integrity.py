@@ -1,6 +1,7 @@
 """Synthetic broker reports exercise the normal local reconciliation path."""
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -216,6 +217,62 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
         self.assertEqual(("unknown", "reconcile_required", 1),
                          (row["state"], row["queue_state"], row["filled_quantity"]))
         self.assertEqual("unknown", final["state"])
+
+    def test_full_stream_preserves_fills_and_invalidates_pending_release(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger = ProgramLedger(directory / "live.sqlite")
+        ledger.checkpoint_order_dispatch(order())
+        manager = state.ExecutionStreamManager(directory, on_queue_gap=state._block_entries_on_stream_gap)
+        self.enterContext(patch.object(state, "_ENTRY_GAP_REVISION", 0))
+        self.enterContext(patch.object(state, "LIVE_EXECUTION_STREAMS", manager))
+        self.enterContext(patch.object(state, "PROGRAM_LEDGER", ledger))
+        self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value.poll_execution_events.return_value = {
+            "broker_id": "binance", "accounts": [], "positions": [], "events": []}
+        for name in ("record_new_execution_traces", "notify_new_live_fills", "automatic_live_promotion_sweep",
+                     "snapshot", "append_audit", "_upbit_functional_durable_authority_open",
+                     "_binance_functional_durable_authority_open"):
+            self.enterContext(patch.object(state, name, return_value=False))
+        self.enterContext(patch.object(state, "_safety_confirmation_identity", return_value={
+            "provider": "GLOBAL", "suffix": "TEST", "fingerprint": "offline",
+        }))
+        state.STATE.update(orders=[order()], new_entries_blocked=True, manual_new_entries_blocked=False,
+                           selected_deployment_id="", selected_strategy_id="", mode="MONITOR", dry_run=True)
+
+        def challenge():
+            issued = state.issue_safety_confirmation("NEW_ENTRIES_BLOCKED_OFF")
+            return {"challengeId": issued["challengeId"], "token": issued["token"],
+                    "typedPhrase": issued["expectedPhrase"]}
+
+        def release(proof):
+            return state.set_flag("new_entries_blocked", False, confirmed=True, safety_confirmation=proof)["ok"]
+
+        old = challenge()
+        manager._events["binance"] = deque([report("PARTIALLY_FILLED", units=1)], maxlen=1)
+        with patch.object(manager._queue_space, "wait_for", return_value=False), self.assertRaises(RuntimeError):
+            manager._record("binance", report("FILLED", units=1, trade=4))
+        self.assertTrue(state.STATE["manual_new_entries_blocked"])
+        self.assertFalse(release(challenge()))
+        result = state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+        self.assertFalse(result["ok"])
+        self.assertEqual("UNVERIFIED", state.STATE["execution_events"]["read_coverage"]["binance"]["coverage"])
+        row, = ledger.order_dispatch_rows()
+        self.assertEqual(("filled", 2, .02), (row["state"], row["filled_quantity"], row["fee"]))
+        self.assertFalse(release(old))
+        current = challenge()
+        consume = state.consume_safety_confirmation
+
+        def gap_after_approval(*args, **kwargs):
+            response = consume(*args, **kwargs)
+            self.assertTrue(response["ok"])
+            state._block_entries_on_stream_gap()
+            return response
+
+        with patch.object(state, "consume_safety_confirmation", gap_after_approval):
+            self.assertFalse(release(current))
+        state._clear_automatic_entry_block()
+        self.assertTrue(state.STATE["new_entries_blocked"])
+        self.assertTrue(release(challenge()))
+        self.assertFalse(state.STATE["new_entries_blocked"])
 
     def test_stale_poller_adds_to_committed_quantity_and_replay_refreshes_memory(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "live.sqlite"

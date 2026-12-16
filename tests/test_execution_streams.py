@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import inspect
@@ -22,6 +24,81 @@ from trading_runtime.realtime_feeds import FeedSubscription, KisWebSocketClosedB
 
 
 class ExecutionStreamTest(unittest.TestCase):
+    def test_full_queue_keeps_the_first_fill_and_accepts_exact_retransmission(self) -> None:
+        manager = ExecutionStreamManager(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        rows = [{"event_id": str(i)} for i in range(1000)]
+        manager._events["upbit"].extend(rows)
+        manager._record("upbit", dict(rows[-1]))
+        self.assertEqual(rows, manager.drain("upbit"))
+        self.assertFalse(manager.has_queue_gap())
+
+    def test_full_queue_hands_changed_report_to_consumer_in_order(self) -> None:
+        manager = ExecutionStreamManager(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        first = {"event_id": "trade", "quantity": 1}
+        changed = dict(first, quantity=2)
+        manager._events["upbit"] = deque([first], maxlen=1)
+        waiting = threading.Event()
+        original = manager._queue_space.wait_for
+
+        def wait(predicate, timeout):
+            waiting.set()
+            return original(predicate, timeout)
+
+        with patch.object(manager._queue_space, "wait_for", side_effect=wait), ThreadPoolExecutor(1) as pool:
+            producer = pool.submit(manager._record, "upbit", changed)
+            self.assertTrue(waiting.wait(3))
+            self.assertEqual(2, manager.snapshot()["brokers"]["upbit"]["queuedEvents"])
+            self.assertEqual([first, changed], manager.drain("upbit"))
+            producer.result(timeout=3)
+        self.assertFalse(manager.has_queue_gap())
+        self.assertEqual([], manager.drain("upbit"))
+
+    def test_stop_wakes_full_queue_and_preserves_both_reports_for_review(self) -> None:
+        manager = ExecutionStreamManager(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        first, last = {"event_id": "first"}, {"event_id": "last"}
+        manager._events["upbit"] = deque([first], maxlen=1)
+        waiting = threading.Event()
+        original = manager._queue_space.wait_for
+
+        def wait(predicate, timeout):
+            waiting.set()
+            return original(predicate, timeout)
+
+        with (
+            patch.object(manager, "_run_upbit", side_effect=lambda stop: manager._record("upbit", last)),
+            patch.object(manager._queue_space, "wait_for", side_effect=wait),
+        ):
+            manager.start(["upbit"])
+            try:
+                self.assertTrue(waiting.wait(3))
+            finally:
+                status = manager.stop(timeout=1)
+        self.assertFalse(status["running"])
+        self.assertTrue(manager.has_queue_gap())
+        with self.assertRaises(execution_stream_module.ExecutionStreamGap) as failure:
+            manager.drain("upbit")
+        self.assertEqual([first, last], failure.exception.rows)
+        self.assertFalse(manager.has_queue_gap())
+
+    def test_full_queue_does_not_lose_handoff_if_audit_write_fails(self) -> None:
+        manager = ExecutionStreamManager(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        first, last = {"event_id": "first"}, {"event_id": "last"}
+        manager._events["kis"] = deque([first], maxlen=1)
+        with patch.object(manager, "_write_audit", side_effect=OSError("busy")), self.assertRaises(OSError):
+            manager._record("kis", last)
+        with self.assertRaises(execution_stream_module.ExecutionStreamGap) as failure:
+            manager.drain("kis")
+        self.assertEqual([first, last], failure.exception.rows)
+
+    def test_journaled_binance_observer_does_not_wait_for_an_unused_consumer(self) -> None:
+        manager = ExecutionStreamManager(
+            Path(self.enterContext(tempfile.TemporaryDirectory())), binance_functional_stream_bridge=Mock()
+        )
+        manager._events["binance"] = deque([{"event_id": "earlier"}], maxlen=1)
+        manager._record("binance", {"event_id": "later"})
+        self.assertEqual([{"event_id": "later"}], manager.drain("binance"))
+        self.assertFalse(manager.has_queue_gap())
+
     def test_failed_subscription_closes_socket_before_reconnect(self) -> None:
         with (
             patch.dict("os.environ", {

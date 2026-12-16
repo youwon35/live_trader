@@ -155,7 +155,7 @@ from .kis_order_authority import (
     register_kis_order_authority_reader,
 )
 from .safety_confirmation import SAFETY_CONFIRMATIONS
-from .execution_streams import ExecutionStreamManager
+from .execution_streams import ExecutionStreamGap, ExecutionStreamManager
 from .execution_availability import ordinary_execution_availability
 from .live_adapters import (
     BINANCE_BASE_URL,
@@ -6015,7 +6015,27 @@ LIVE_MULTI_COORDINATOR = MultiStrategySleeveCoordinator(conflict_policy="net")
 from .continuous_live import LiveContinuousRuntimeManager  # noqa: E402
 
 LIVE_CONTINUOUS_CONTROLLER = LiveContinuousRuntimeManager(APP_DATA_ROOT)
-LIVE_EXECUTION_STREAMS = ExecutionStreamManager(APP_DATA_ROOT)
+_ENTRY_GAP_LOCK = threading.Lock()
+_ENTRY_GAP_REVISION = 0
+
+
+def _block_entries_on_stream_gap() -> None:
+    # The receiver can call this while holding its own lock. Never invoke
+    # the stream, take another lock or perform I/O inside _ENTRY_GAP_LOCK.
+    global _ENTRY_GAP_REVISION
+    with _ENTRY_GAP_LOCK:
+        _ENTRY_GAP_REVISION += 1
+        STATE.update(new_entries_blocked=True, manual_new_entries_blocked=True)
+
+
+def _clear_automatic_entry_block() -> None:
+    # A new stream gap could have arrived during another gate's recovery.
+    with _ENTRY_GAP_LOCK:
+        if not STATE.get("manual_new_entries_blocked"):
+            STATE["new_entries_blocked"] = False
+
+
+LIVE_EXECUTION_STREAMS = ExecutionStreamManager(APP_DATA_ROOT, on_queue_gap=_block_entries_on_stream_gap)
 FUNCTIONAL_TEST_RUNTIME_GUARD_LOCK = threading.RLock()
 FUNCTIONAL_TEST_RUNTIME_GUARD_STOP = threading.Event()
 FUNCTIONAL_TEST_RUNTIME_GUARD_THREAD: threading.Thread | None = None
@@ -12952,9 +12972,11 @@ def safety_confirmation_authoritative_context(
     elif normalized_action == "DRY_RUN_OFF":
         context["currentControl"] = {"dryRun": bool(STATE.get("dry_run"))}
     elif normalized_action == "NEW_ENTRIES_BLOCKED_OFF":
-        context["currentControl"] = {
-            "newEntriesBlocked": bool(STATE.get("new_entries_blocked"))
-        }
+        with _ENTRY_GAP_LOCK:
+            context["currentControl"] = {
+                "newEntriesBlocked": bool(STATE.get("new_entries_blocked")),
+                "streamGapRevision": _ENTRY_GAP_REVISION,
+            }
     elif normalized_action == "RUNTIME_START":
         if (request["profile_id"] != "crypto" or request["mode"] not in {"SMALL_LIVE", "FULL_LIVE"}
                 or not request["deployment_id"] or not request["strategy_id"]):
@@ -13633,6 +13655,11 @@ def set_flag(
 ) -> dict[str, Any]:
     if name not in {"kill_switch", "new_entries_blocked", "operator_confirmed", "dry_run"}:
         return {"ok": False, "reason": "unknown flag", "snapshot": snapshot()}
+    if name == "new_entries_blocked":
+        with _ENTRY_GAP_LOCK:
+            release_revision = _ENTRY_GAP_REVISION
+        if not value and LIVE_EXECUTION_STREAMS.has_queue_gap():
+            return {"ok": False, "reason": "체결 대기열을 먼저 동기화하세요.", "snapshot": snapshot()}
     if (
         name == "new_entries_blocked"
         and not bool(value)
@@ -13739,7 +13766,15 @@ def set_flag(
         and STATE.get(name) is not True
         and bool(value)
     )
-    STATE[name] = bool(value)
+    if name == "new_entries_blocked":
+        with _ENTRY_GAP_LOCK:
+            stale = not value and release_revision != _ENTRY_GAP_REVISION
+            if not stale:
+                STATE.update(new_entries_blocked=bool(value), manual_new_entries_blocked=bool(value))
+        if stale:
+            return {"ok": False, "reason": "체결 상태가 변경되었습니다. 다시 확인하세요.", "snapshot": snapshot()}
+    else:
+        STATE[name] = bool(value)
     # Only a risk-opening transition supersedes a sealed live configuration.
     # Tightening a transient control remains immediately effective without
     # invalidating the active immutable Session (notably Reduce-only under an
@@ -13747,8 +13782,6 @@ def set_flag(
     if changed and opens_live_risk:
         STATE["config_revision"] = int(STATE.get("config_revision") or 1) + 1
         STATE["latest_preflight_snapshot_id"] = ""
-    if name == "new_entries_blocked":
-        STATE["manual_new_entries_blocked"] = bool(value)
     label = {
         "kill_switch": "Kill Switch",
         "new_entries_blocked": "신규 진입 차단",
@@ -14984,7 +15017,7 @@ def refresh_account_risk_budget(
             and not STATE.get("manual_new_entries_blocked")
             and not STATE.get("broker_truth_blocked")
         ):
-            STATE["new_entries_blocked"] = False
+            _clear_automatic_entry_block()
     return budget
 
 
@@ -16768,7 +16801,14 @@ def _poll_execution_events_unlocked(
     observe_execution_stream_connectivity(broker_ids)
     for selected_broker in broker_ids:
         try:
-            for row in LIVE_EXECUTION_STREAMS.drain(selected_broker):
+            try:
+                stream_rows = LIVE_EXECUTION_STREAMS.drain(selected_broker)
+            except ExecutionStreamGap as gap:
+                # Preserve actual fills, but do not certify the interrupted interval.
+                stream_rows = gap.rows
+                errors.append({"broker_id": selected_broker, "detail": str(gap)})
+                _block_entries_on_stream_gap()
+            for row in stream_rows:
                 normalized = normalize_broker_execution(selected_broker, row)
                 events.append({
                     "broker_id": selected_broker,
@@ -19645,7 +19685,7 @@ def _run_reconciliation_without_public_fence(
         and not STATE.get("kill_switch_rearm_required")
         and not STATE.get("manual_new_entries_blocked")
     ):
-        STATE["new_entries_blocked"] = False
+        _clear_automatic_entry_block()
     append_audit(
         "danger" if int(summary["mismatch_count"]) or broker_data["errors"] else "warn" if int(summary["api_required_count"]) or int(summary.get("capability_gap_count") or 0) else "info",
         "포지션/계좌 대조",
@@ -27725,7 +27765,7 @@ def _recover_orphaned_functional_test_runtime_session(
         and not STATE.get("kill_switch_rearm_required")
         and durable_control_snapshot().get("halted") is not True
     ):
-        STATE["new_entries_blocked"] = False
+        _clear_automatic_entry_block()
     append_audit(
         "warn",
         "FUNCTIONAL_TEST Orphan Recovery",

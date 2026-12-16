@@ -455,6 +455,17 @@ def _float(value: Any) -> float:
         return 0.0
 
 
+_BACKLOG_ERROR = "체결 수신 대기열이 가득 찼습니다. 주문·체결 내역을 다시 확인하세요."
+
+
+class ExecutionStreamGap(RuntimeError):
+    """Drain the reports already received without claiming stream continuity."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        super().__init__(_BACKLOG_ERROR)
+        self.rows = rows
+
+
 class ExecutionStreamManager:
     """Reconnectable private order/execution streams with a durable audit log."""
 
@@ -465,11 +476,16 @@ class ExecutionStreamManager:
         log_max_bytes: int = 5 * 1024 * 1024,
         log_backup_count: int = 3,
         binance_functional_stream_bridge: Any | None = None,
+        on_queue_gap: Callable[[], None] | None = None,
     ) -> None:
         self.data_root = Path(data_root)
         self.log_max_bytes = max(1024, int(log_max_bytes))
         self.log_backup_count = max(1, int(log_backup_count))
         self._lock = threading.RLock()
+        self._queue_space = threading.Condition(self._lock)
+        self._in_flight: dict[str, dict[str, Any]] = {}
+        self._queue_gaps: set[str] = set()
+        self._on_queue_gap = on_queue_gap
         self._stop_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._events: dict[str, deque[dict[str, Any]]] = {
@@ -603,6 +619,7 @@ class ExecutionStreamManager:
                 event = self._stop_events.get(name)
                 if event is not None:
                     event.set()
+            self._queue_space.notify_all()
             threads = [
                 thread
                 for name, thread in self._threads.items()
@@ -630,11 +647,22 @@ class ExecutionStreamManager:
 
         return self.stop(timeout, brokers=brokers)
 
-    def drain(self, broker_id: str) -> list[dict[str, Any]]:
+    def has_queue_gap(self) -> bool:
         with self._lock:
-            queue = self._events.setdefault(str(broker_id).lower(), deque(maxlen=1000))
+            return bool(self._queue_gaps)
+
+    def drain(self, broker_id: str) -> list[dict[str, Any]]:
+        name = str(broker_id).lower()
+        with self._lock:
+            queue = self._events.setdefault(name, deque(maxlen=1000))
             rows = list(queue)
             queue.clear()
+            if name in self._in_flight:
+                rows.append(self._in_flight.pop(name))
+                self._queue_space.notify_all()
+            if name in self._queue_gaps:
+                self._queue_gaps.remove(name)
+                raise ExecutionStreamGap(rows)
             return rows
 
     def ingest_kis_domestic_fields(
@@ -660,11 +688,23 @@ class ExecutionStreamManager:
             return {
                 "schemaVersion": "broker-execution-streams-v1",
                 "running": any(thread.is_alive() for thread in self._threads.values()),
-                "brokers": {key: {**value, "queuedEvents": len(self._events.get(key, ()))} for key, value in self._status.items()},
+                "brokers": {
+                    key: {
+                        **value,
+                        "queuedEvents": len(self._events.get(key, ())) + int(key in self._in_flight),
+                        **({"lastError": _BACKLOG_ERROR, "connected": False} if key in self._queue_gaps else {}),
+                    }
+                    for key, value in self._status.items()
+                },
             }
 
     def _run(self, broker_id: str, stop_event: threading.Event) -> None:
         while not stop_event.is_set():
+            # Don't read a new socket over a report still awaiting handoff.
+            with self._queue_space:
+                if broker_id in self._in_flight:
+                    self._queue_space.wait(timeout=1.0)
+                    continue
             try:
                 if broker_id == "upbit":
                     self._run_upbit(stop_event)
@@ -1165,9 +1205,28 @@ class ExecutionStreamManager:
         decoded = AES.new(key.encode(), AES.MODE_CBC, iv.encode()).decrypt(base64.b64decode(ciphertext))
         return unpad(decoded, AES.block_size).decode("utf-8")
 
+    def _mark_queue_gap(self, broker_id: str) -> None:
+        self._queue_gaps.add(broker_id)
+        if self._on_queue_gap is not None:
+            self._on_queue_gap()
+
     def _record(self, broker_id: str, event: dict[str, Any]) -> None:
         with self._lock:
-            self._events[broker_id].append(dict(event))
+            queue = self._events[broker_id]
+            # The isolated Binance bridge journals before this observer. It
+            # has no queue consumer, only a rolling window for diagnostics.
+            rolling = broker_id == "binance" and self._binance_functional_stream_bridge is not None
+            pending = None
+            if len(queue) < queue.maxlen or rolling:
+                queue.append(dict(event))
+            elif broker_id in self._in_flight:
+                # A second producer must never overwrite the first handoff.
+                self._mark_queue_gap(broker_id)
+                raise RuntimeError(_BACKLOG_ERROR)
+            elif not (event.get("event_id") and event == queue[-1]):
+                # Only exact adjacent retransmissions can share a queued row.
+                # Preserve the report before audit I/O, even if the disk fails.
+                pending = self._in_flight[broker_id] = dict(event)
             status = self._status.setdefault(
                 broker_id,
                 {
@@ -1180,13 +1239,34 @@ class ExecutionStreamManager:
                 },
             )
             status["lastEventAt"] = str(event.get("occurred_at") or "")
-            log_dir = self.data_root / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
-            path = log_dir / "broker_execution_stream.jsonl"
-            line = json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
-            self._rotate_log_if_needed(path, len(line.encode("utf-8")))
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
+            try:
+                self._write_audit(event)
+            except (OSError, TypeError, ValueError):
+                if pending is not None:
+                    self._mark_queue_gap(broker_id)
+                raise
+            if pending is None:
+                return
+            # Waiting releases the lock for drain/stop. A timed-out report
+            # remains available to the consumer before another socket opens.
+            stop = self._stop_events.get(broker_id)
+            self._queue_space.wait_for(
+                lambda: self._in_flight.get(broker_id) is not pending or (stop is not None and stop.is_set()),
+                timeout=2.0,
+            )
+            if self._in_flight.get(broker_id) is pending:
+                self._mark_queue_gap(broker_id)
+                if stop is None or not stop.is_set():
+                    raise RuntimeError(_BACKLOG_ERROR)
+
+    def _write_audit(self, event: dict[str, Any]) -> None:
+        log_dir = self.data_root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / "broker_execution_stream.jsonl"
+        line = json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
+        self._rotate_log_if_needed(path, len(line.encode("utf-8")))
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
 
     def _rotate_log_if_needed(self, path: Path, incoming_bytes: int) -> None:
         try:
