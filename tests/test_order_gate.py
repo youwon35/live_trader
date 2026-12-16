@@ -2837,6 +2837,7 @@ class OrderGateTest(unittest.TestCase):
 
     def test_watchdog_accepts_fresh_continuous_runtime_and_private_stream(self) -> None:
         now = datetime.now()
+        market_time = now.astimezone().isoformat()
         state.STATE["mode"] = "SMALL_LIVE"
         state.STATE["automation"]["crypto"].update(
             {"enabled": True, "provider": "binance", "mode": "SMALL_LIVE"}
@@ -2858,12 +2859,12 @@ class OrderGateTest(unittest.TestCase):
                     "running": True,
                     "phase": "RUNNING",
                     "lastHeartbeat": now.isoformat(),
-                    "lastDataAt": now.isoformat(),
+                    "lastDataAt": market_time,
                     "engine": {
                         "latestBars": {
                             "strategy-1": {
-                                "endTime": now.isoformat(),
-                                "receivedTime": now.isoformat(),
+                                "endTime": market_time,
+                                "receivedTime": market_time,
                                 "timeframe": "1h",
                             }
                         }
@@ -2916,8 +2917,8 @@ class OrderGateTest(unittest.TestCase):
                             "daily-strategy": {
                                 "endTime": (
                                     base - timedelta(days=1)
-                                ).isoformat(),
-                                "receivedTime": base.isoformat(),
+                                ).astimezone().isoformat(),
+                                "receivedTime": base.astimezone().isoformat(),
                                 "timeframe": "1d",
                             }
                         }

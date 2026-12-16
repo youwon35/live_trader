@@ -98,6 +98,10 @@ class KisSharedRouteIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        # Fixed synthetic cancel IDs must never persist across test runs or
+        # be written to a developer's configured ledger.
+        ledger = state.ProgramLedger(Path(self.temp.name) / "program-ledger.sqlite3")
+        self.enterContext(patch.object(state, "PROGRAM_LEDGER", ledger))
         self.old_env = dict(os.environ)
         self.original_state = copy.deepcopy(state.STATE)
         self.original_kis_authority_reader = (

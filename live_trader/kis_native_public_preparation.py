@@ -17,6 +17,7 @@ from trading_runtime.provider_backfill_kis_kr import ENDPOINT,TR_ID,PARAMS,valid
 from trading_runtime.realtime_feeds import feeds_for_specs
 from .account_profiles import saved_account_profiles
 from .read_only_account import ReadOnlyBrokerReader,ReadOnlyTransport,ReadBoundaryError,ReadFailure,ORIGINS
+from trading_runtime.kis_token_lifetime import token_http_error, token_rejected
 from .live_adapters import split_kis_account
 from .kis_prepared_native_feed import prepare_live_kis_feed
 
@@ -82,7 +83,8 @@ class PublicKisInitializationTransport(ReadOnlyTransport):
             raise ReadBoundaryError('LIVE_NATIVE_PUBLIC_ONLY_ENDPOINT_BLOCKED')
         url=ORIGINS['kis']+ENDPOINT+'?'+urllib.parse.urlencode(query)
         request=urllib.request.Request(url,headers=headers or {},method='GET')
-        self.events.append({'provider':'kis','method':'GET','path':ENDPOINT,'status':'STARTED'})
+        event={'provider':'kis','method':'GET','path':ENDPOINT,'status':'STARTED'}
+        self._record_event(event)
         try:
             with self.opener.open(request,timeout=self.timeout) as response:
                 if response.status!=200 or response.geturl()!=url:
@@ -91,10 +93,23 @@ class PublicKisInitializationTransport(ReadOnlyTransport):
                 if len(raw)>4*1024*1024:
                     raise ReadFailure('LIVE_NATIVE_PUBLIC_RESPONSE_LIMIT')
                 payload=json.loads(raw)
-                self.events[-1]['status']='AVAILABLE'
+                if token_rejected(response.status,payload):
+                    raise ReadFailure('AUTH_REFRESH_REQUIRED')
+                event['status']='AVAILABLE'
                 return payload,{}  # Authentication and arbitrary headers are not source evidence.
+        except urllib.error.HTTPError as error:
+            event['status']='UNAVAILABLE'
+            try:
+                if token_http_error(error):
+                    raise ReadFailure('AUTH_REFRESH_REQUIRED') from None
+            finally:
+                error.close()
+            raise ReadFailure('LIVE_NATIVE_PUBLIC_HISTORY_READ_FAILED') from None
+        except ReadFailure:
+            event['status']='UNAVAILABLE'
+            raise
         except (OSError,ValueError,urllib.error.URLError):
-            self.events[-1]['status']='UNAVAILABLE'
+            event['status']='UNAVAILABLE'
             raise ReadFailure('LIVE_NATIVE_PUBLIC_HISTORY_READ_FAILED') from None
 
 

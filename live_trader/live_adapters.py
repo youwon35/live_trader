@@ -30,6 +30,7 @@ for parent in Path(__file__).resolve().parents:
         break
 
 from trading_runtime.request_opener import owned_opener
+from trading_runtime.kis_token_lifetime import token_deadline, token_rejected
 from trading_runtime.kis_rate_limiter import (
     GLOBAL_KIS_REST_LIMITERS,
     KisRestRateLimitError,
@@ -223,7 +224,7 @@ def _guard_ordinary_upbit_mutation_edge(prepared: "PreparedRequest") -> None:
             "ordinary Upbit mutation URL must match the exact official endpoint"
         )
 
-_KIS_TOKEN_CACHE: dict[str, object] = {"key": "", "token": "", "expires_at": 0.0}
+_KIS_TOKEN_CACHE: dict[str, object] = {"key": "", "token": "", "deadline": None}
 _KIS_TOKEN_LOCK = threading.Lock()
 _KIS_REQUEST_LOCK = threading.Lock()
 _KIS_HTTP_DISPATCH_LOCK = threading.Lock()
@@ -1864,10 +1865,13 @@ def issue_kis_access_token(*, timeout_seconds: float = 10.0) -> str:
     cache_key = hashlib.sha256(f"{base_url}\0{app_key}\0{app_secret}".encode("utf-8")).hexdigest()
     with _KIS_TOKEN_LOCK:
         now = time.monotonic()
+        wall = time.time()
+        deadline = _KIS_TOKEN_CACHE.get("deadline")
         if (
             _KIS_TOKEN_CACHE.get("key") == cache_key
             and str(_KIS_TOKEN_CACHE.get("token") or "")
-            and float(_KIS_TOKEN_CACHE.get("expires_at") or 0.0) > now
+            and deadline is not None
+            and deadline.valid(wall, now)
         ):
             return str(_KIS_TOKEN_CACHE["token"])
 
@@ -1883,24 +1887,28 @@ def issue_kis_access_token(*, timeout_seconds: float = 10.0) -> str:
             timeout_seconds=timeout_seconds,
         )
         payload = response.get("json") if isinstance(response.get("json"), dict) else {}
-        token = str(payload.get("access_token") or "").strip()
-        if not token:
-            raise RuntimeError(
-                str(payload.get("msg1") or response.get("text") or "KIS token response did not include access_token.")
-            )
+        token = payload.get("access_token")
+        if (response.get("ok") is False or response.get("statusCode", 200) != 200
+                or token_rejected(200, payload) or not isinstance(token, str) or not token.strip()):
+            raise RuntimeError("KIS token response did not include a valid access_token.")
+        token = token.strip()
         try:
-            expires_in = max(1.0, float(payload.get("expires_in") or 86400.0))
-        except (TypeError, ValueError):
-            expires_in = 86400.0
+            deadline = token_deadline(payload, wall, now)
+        except ValueError:
+            raise RuntimeError("KIS_TOKEN_EXPIRY_INVALID") from None
+        if not deadline.valid(time.time(), time.monotonic()):
+            raise RuntimeError("KIS_TOKEN_EXPIRY_INVALID")
         _KIS_TOKEN_CACHE.update(
-            {"key": cache_key, "token": token, "expires_at": now + max(1.0, expires_in - 60.0)}
+            {"key": cache_key, "token": token, "deadline": deadline}
         )
         return token
 
 
-def _clear_kis_access_token_cache() -> None:
+def _clear_kis_access_token_cache(*, rejected_authorization: str | None = None) -> None:
     with _KIS_TOKEN_LOCK:
-        _KIS_TOKEN_CACHE.update({"key": "", "token": "", "expires_at": 0.0})
+        if rejected_authorization is not None and rejected_authorization != "Bearer " + str(_KIS_TOKEN_CACHE.get("token")):
+            return
+        _KIS_TOKEN_CACHE.update({"key": "", "token": "", "deadline": None})
 
 
 def kis_request_min_interval_seconds() -> float:
@@ -2915,13 +2923,20 @@ def send_prepared_request(prepared: PreparedRequest, *, timeout_seconds: float =
             headers=frozen.headers,
             kis_specific=True,
         )
-        return _send_kis_http_json(
+        response = _send_kis_http_json(
             frozen.method,
             frozen.url,
             body=frozen.body,
             headers=frozen.headers,
             timeout_seconds=timeout_seconds,
         )
+        # Invalidate only the bearer actually rejected, outside the HTTP lock.
+        # The existing one-use authorization must never dispatch a second request.
+        if token_rejected(response.get("statusCode", 200), response.get("json")):
+            sent = next((v for k, v in frozen.headers.items() if k.lower() == "authorization"), "")
+            if sent:
+                _clear_kis_access_token_cache(rejected_authorization=sent)
+        return response
     return http_json(
         frozen.method,
         frozen.url,

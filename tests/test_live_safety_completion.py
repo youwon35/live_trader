@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -723,7 +723,7 @@ class LiveSafetyCompletionTests(unittest.TestCase):
         self.assertEqual("kill-switch-broker-dispatch-forbidden", kill_reason)
 
     def test_market_freshness_uses_actual_closed_bar_not_heartbeat(self) -> None:
-        now = datetime(2026, 8, 1, 12, 0, 0)
+        now = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
         stale_end = (now - timedelta(days=10)).isoformat()
         continuous = {
             "profiles": {
@@ -752,6 +752,64 @@ class LiveSafetyCompletionTests(unittest.TestCase):
         self.assertFalse(result["fresh"])
         self.assertEqual("closed-bar-end-time", result["source"])
         self.assertGreater(result["age_seconds"], result["allowed_age_seconds"])
+
+    def test_market_freshness_does_not_replace_a_bad_bar_with_a_new_receipt(self) -> None:
+        now = datetime(2026, 12, 16, 9, 5, tzinfo=timezone.utc)
+        stamp = now.isoformat()
+        future = (now + timedelta(microseconds=1)).isoformat()
+        profile = {"running": True, "phase": "RUNNING", "lastDataAt": stamp}
+        for bars in (
+            {"a": {"endTime": future}},
+            {"a": {"endTime": now.replace(tzinfo=None).isoformat()}},
+            {"a": {"endTime": "invalid"}},
+            {"a": {"endTime": "", "eventTime": stamp}},
+            {"a": None},
+            {"a": {"endTime": stamp}, "b": {}, "c": {"endTime": future}},
+            ["damaged"],
+        ):
+            with self.subTest(bars=bars):
+                profile["engine"] = {"latestBars": bars}
+                result = state.market_data_freshness_snapshot({"profiles": {"test": profile}}, now=now)
+                self.assertFalse(result["fresh"])
+                self.assertFalse(result["available"])
+                self.assertEqual(["test"], result["missing_profiles"])
+                self.assertNotEqual("feed-received-time", result["source"])
+
+    def test_market_freshness_accepts_first_receipt_and_legacy_bar_only_when_due(self) -> None:
+        now = datetime(2026, 12, 16, 9, 5, tzinfo=timezone(timedelta(hours=9)))
+        profile = {"running": True, "phase": "DEGRADED", "engine": {"latestBars": {}}}
+        runtime = {"profiles": {"test": profile}}
+        profile["lastDataAt"] = (now + timedelta(minutes=10)).isoformat()
+        self.assertFalse(state.market_data_freshness_snapshot(runtime, now=now)["fresh"])
+        profile["lastDataAt"] = "2026-12-16T00:05:00Z"
+        result = state.market_data_freshness_snapshot(runtime, now=now)
+        self.assertTrue(result["fresh"])
+        self.assertEqual("feed-received-time", result["source"])
+        profile["engine"]["latestBars"]["a"] = {"eventTime": now.isoformat()}
+        self.assertTrue(state.market_data_freshness_snapshot(runtime, now=now)["fresh"])
+
+    def test_market_freshness_rejects_a_future_verified_runner_event(self) -> None:
+        now = datetime(2026, 12, 16, 9, 5, tzinfo=timezone.utc)
+        runner = {"last_market_verified": True, "last_market_event_at": (now + timedelta(minutes=10)).isoformat()}
+        with patch.dict(state.STATE, {"strategy_runner": runner}):
+            self.assertFalse(state.market_data_freshness_snapshot({}, now=now)["fresh"])
+            runner["last_market_event_at"] = now.isoformat()
+            self.assertTrue(state.market_data_freshness_snapshot({}, now=now)["fresh"])
+
+    def test_live_intent_requires_a_valid_confirmed_market_clock(self) -> None:
+        now = datetime.now(timezone.utc)
+        future = (now + timedelta(minutes=10)).isoformat()
+        for metadata in (
+            {"confirmed_bar_end": future},
+            {"confirmed_bar_end": now.replace(tzinfo=None).isoformat()},
+            {"market_event_time": future, "market_data_verified": True},
+            {"price_time": future, "fresh_quote_verified": True},
+        ):
+            with self.subTest(metadata=metadata):
+                self.assertEqual(16, state.intent_market_data_age_seconds(metadata, required=True, maximum_age_seconds=15))
+        self.assertEqual(90, state.intent_market_data_age_seconds(
+            {"confirmed_bar_end": now.isoformat(), "market_data_latency_seconds": 90}, required=True
+        ))
 
     def test_live_intent_without_confirmed_market_time_fails_closed(self) -> None:
         self.assertEqual(

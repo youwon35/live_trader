@@ -707,7 +707,8 @@ class LiveAdapterRequestBuilderTest(EnvRestoreMixin, unittest.TestCase):
 
         with patch("live_trader.live_adapters.require_kis_token_authority", return_value={}), patch("live_trader.live_adapters._acquire_shared_kis_rest_slot", return_value=0.0), patch("live_trader.live_adapters.http_json", return_value=response) as request, patch(
             "live_trader.live_adapters.time.monotonic",
-            side_effect=[100.0, 100.0, 100.0, 101.0],
+            # The token is also checked on receipt before entering the cache.
+            side_effect=[100.0, 100.0, 100.0, 100.0, 101.0],
         ):
             first = issue_kis_access_token()
             second = issue_kis_access_token()

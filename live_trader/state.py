@@ -9541,6 +9541,21 @@ def market_timeframe_seconds(value: object) -> int:
     return amount * multiplier
 
 
+def _market_evidence_age_seconds(value: str, now: datetime | None = None) -> int | None:
+    """Reject ambiguous timestamps and clock rollback before rounding to seconds."""
+    try:
+        observed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if observed.tzinfo is None:
+        return None
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.astimezone()
+    age = (current - observed).total_seconds()
+    return int(age) if age >= 0 else None
+
+
 def market_data_freshness_snapshot(
     continuous: dict[str, Any] | None = None,
     *,
@@ -9583,14 +9598,17 @@ def market_data_freshness_snapshot(
     observations: list[dict[str, Any]] = []
     missing_profiles: list[str] = []
     for profile_id, profile in live_profiles:
-        engine = profile.get("engine") if isinstance(profile.get("engine"), dict) else {}
-        latest_bars = engine.get("latestBars") if isinstance(engine.get("latestBars"), dict) else {}
+        engine = profile.get("engine", {})
+        latest_bars = engine.get("latestBars", {}) if isinstance(engine, dict) else None
+        if not isinstance(latest_bars, dict):
+            missing_profiles.append(profile_id)
+            continue
         valid_bar_count = 0
         for instance_id, raw_bar in latest_bars.items():
             if not isinstance(raw_bar, dict):
                 continue
-            event_time = str(raw_bar.get("endTime") or raw_bar.get("eventTime") or "")
-            age = seconds_since(event_time, current)
+            event_time = str(raw_bar.get("endTime", raw_bar.get("eventTime")) or "")
+            age = _market_evidence_age_seconds(event_time, current)
             if age is None:
                 continue
             timeframe = str(raw_bar.get("timeframe") or "")
@@ -9609,10 +9627,13 @@ def market_data_freshness_snapshot(
                 }
             )
             valid_bar_count += 1
-        if valid_bar_count:
+        if latest_bars:
+            # A recent receipt cannot establish the age of a malformed symbol's bar.
+            if valid_bar_count != len(latest_bars):
+                missing_profiles.append(profile_id)
             continue
         received_at = str(profile.get("lastDataAt") or "")
-        received_age = seconds_since(received_at, current)
+        received_age = _market_evidence_age_seconds(received_at, current)
         if received_age is None:
             missing_profiles.append(profile_id)
             continue
@@ -9633,7 +9654,7 @@ def market_data_freshness_snapshot(
     if not live_profiles:
         runner = STATE.get("strategy_runner") if isinstance(STATE.get("strategy_runner"), dict) else {}
         event_time = str(runner.get("last_market_event_at") or "")
-        age = seconds_since(event_time, current)
+        age = _market_evidence_age_seconds(event_time, current)
         if age is not None and runner.get("last_market_verified") is True:
             timeframe = str(runner.get("last_market_timeframe") or "")
             allowed_age = limit + market_timeframe_seconds(timeframe)
@@ -21759,9 +21780,9 @@ def intent_market_data_age_seconds(
         or metadata.get("market_data_verified") is True
         or metadata.get("fresh_quote_verified") is True
     )
-    age = seconds_since(event_time)
     if not required:
-        return max(0, int(age or 0))
+        return seconds_since(event_time) or 0
+    age = _market_evidence_age_seconds(event_time)
     if not verified or age is None:
         return maximum_age_seconds + 1
     declared_latency = max(

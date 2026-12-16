@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode, urlsplit
 
+from trading_runtime.kis_token_lifetime import token_deadline, token_rejected
+
 from .functional_test_workspace import kis_account_binding_id
 from .operational_governance import stable_sha256
 
@@ -460,8 +462,14 @@ class _ProductionBoundTokenReader:
         self._credential_configuration_hash = credential_configuration_hash
         self._lock = threading.Lock()
         self._access_token = ""
-        self._expires_at_monotonic = 0.0
+        self._deadline = None
         self._oauth_post_dispatches = 0
+
+    def reject(self, token: str) -> None:
+        with self._lock:
+            if token == self._access_token:
+                self._access_token = ""
+                self._deadline = None
 
     def __repr__(self) -> str:
         return (
@@ -480,7 +488,8 @@ class _ProductionBoundTokenReader:
                 raise KisDomesticFunctionalGetBlocked(
                     "kis-functional-token-clock-invalid"
                 )
-            if self._access_token and self._expires_at_monotonic > now:
+            wall = time.time()
+            if self._access_token and self._deadline is not None and self._deadline.valid(wall, now):
                 return KisDomesticFunctionalBoundAccessToken(
                     access_token=self._access_token,
                     credential_configuration_hash=(
@@ -546,17 +555,17 @@ class _ProductionBoundTokenReader:
                     "kis-functional-token-response-token-missing"
                 )
             try:
-                expires_in = float(payload.get("expires_in") or 86400.0)
+                deadline = token_deadline(payload, wall, now)
             except (TypeError, ValueError, OverflowError):
                 raise KisDomesticFunctionalGetBlocked(
                     "kis-functional-token-response-expiry-invalid"
                 ) from None
-            if not math.isfinite(expires_in) or expires_in <= 60:
+            if not deadline.valid(time.time(), time.monotonic()):
                 raise KisDomesticFunctionalGetBlocked(
                     "kis-functional-token-response-expiry-invalid"
                 )
             self._access_token = access_token.strip()
-            self._expires_at_monotonic = now + expires_in - 60.0
+            self._deadline = deadline
             return KisDomesticFunctionalBoundAccessToken(
                 access_token=self._access_token,
                 credential_configuration_hash=self._credential_configuration_hash,
@@ -1251,6 +1260,10 @@ class KisDomesticFunctionalGetClient:
             outcome="RESPONSE",
             status_code=status_code,
         )
+        if self._production_token_reader is not None and token_rejected(
+            status_code, response.get("json", response.get("body"))
+        ):
+            self._production_token_reader.reject(access_token)
         tr_cont = response.get("trCont")
         if type(tr_cont) is not str or tr_cont not in _RESPONSE_CONTINUATIONS:
             raise KisDomesticFunctionalGetBlocked(

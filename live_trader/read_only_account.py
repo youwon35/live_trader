@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from trading_runtime.kis_token_lifetime import token_deadline, token_http_error, token_rejected
 
 from trading_runtime.public_request_manager import (
     public_request_policy, shared_public_json, critical_request_scope, background_request_slot,
@@ -112,8 +113,15 @@ class ReadOnlyTransport:
         self.timeout = timeout
         self._statements = statements
         self.events = []
+        self._event_lock = threading.Lock()
         self._public_receipts = threading.local()
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def _record_event(self, event):
+        # Diagnostic trace only. Do not retain an unbounded list in a polling session.
+        with self._event_lock:
+            self.events.append(event)
+            del self.events[:-1024]
 
     @property
     def last_public_observation(self):
@@ -141,13 +149,17 @@ class ReadOnlyTransport:
         req = urllib.request.Request(url, data=json.dumps(body).encode() if oauth else None,
                                      headers=headers or {}, method=method)
         event = {"provider": provider, "method": method, "path": path, "status": "UNKNOWN"}
-        self.events.append(event)
+        self._record_event(event)
         def load():
             try:
                 response = self.opener.open(req, timeout=remaining_request_seconds(self.timeout))
             except urllib.error.HTTPError as error:
                 if (provider, path, error.code) != ("binance", "/api/v3/referencePrice", 400):
-                    error.close()
+                    try:
+                        if provider == "kis" and method == "GET" and token_http_error(error):
+                            raise ReadFailure("AUTH_REFRESH_REQUIRED") from None
+                    finally:
+                        error.close()
                     raise
                 response = error
             with response:
@@ -192,6 +204,8 @@ class ReadOnlyTransport:
                     payload = decode_inventory_response(raw)
                 else:
                     payload = json.loads(raw)
+                if provider == "kis" and method == "GET" and token_rejected(response.status, payload):
+                    raise ReadFailure("AUTH_REFRESH_REQUIRED")
                 return payload, {str(k).lower(): str(v) for k, v in response.headers.items()}
         self.last_public_observation = None
         try:
@@ -303,7 +317,20 @@ class ReadOnlyBrokerReader:
         return result
 
     def _get(self, provider, path, **kwargs):
-        value, headers = self.transport.request(provider, "GET", path, **kwargs)
+        try:
+            value, headers = self.transport.request(provider, "GET", path, **kwargs)
+            if provider == "kis" and token_rejected(200, value):
+                raise ReadFailure("AUTH_REFRESH_REQUIRED")
+        except ReadFailure as error:
+            if provider == "kis" and str(error) == "AUTH_REFRESH_REQUIRED":
+                sent = next((v for k, v in (kwargs.get("headers") or {}).items()
+                             if k.lower() == "authorization"), None)
+                key = self._kis_token_key()
+                with _TOKEN_LOCK:
+                    cached = _TOKEN_CACHE.get(key)
+                    if cached and sent == "Bearer " + cached[0]:
+                        del _TOKEN_CACHE[key]
+            raise
         if isinstance(value, dict) and (value.get("error") or ("code" in value and int(value.get("code") or 0) < 0)):
             raise ReadFailure("BROKER_READ_REJECTED")
         return value, headers
@@ -665,21 +692,32 @@ class ReadOnlyBrokerReader:
         facts["_ask_fee"] = chance.get("ask_fee")
         return facts
 
-    def _kis_token(self):
+    def _kis_token_key(self):
         import hashlib
-        key = hashlib.sha256((self.settings["KIS_APP_KEY"] + "\0" + self.settings["KIS_APP_SECRET"]).encode()).hexdigest()
+        return hashlib.sha256((self.settings["KIS_APP_KEY"] + "\0" + self.settings["KIS_APP_SECRET"]).encode()).hexdigest()
+
+    def _kis_token(self):
+        key = self._kis_token_key()
         with _TOKEN_LOCK:
             cached = _TOKEN_CACHE.get(key)
-            if cached and cached[1] > time.monotonic():
+            if cached and cached[1].valid(time.time(), time.monotonic()):
                 return cached[0]
             self._pace_kis()
+            wall, tick = time.time(), time.monotonic()
             payload, _ = self.transport.request("kis", "POST", "/oauth2/tokenP",
                 headers={"content-type": "application/json"}, body={"grant_type": "client_credentials",
                 "appkey": self.settings["KIS_APP_KEY"], "appsecret": self.settings["KIS_APP_SECRET"]})
-            if not isinstance(payload, dict) or not isinstance(payload.get("access_token"), str) or not payload["access_token"]:
+            if (not isinstance(payload, dict) or token_rejected(200, payload)
+                    or not isinstance(payload.get("access_token"), str) or not payload["access_token"].strip()):
+                raise ReadFailure("AUTH_REFRESH_REQUIRED")
+            try:
+                deadline = token_deadline(payload, wall, tick)
+            except ValueError:
+                raise ReadFailure("AUTH_REFRESH_REQUIRED") from None
+            if not deadline.valid(time.time(), time.monotonic()):
                 raise ReadFailure("AUTH_REFRESH_REQUIRED")
             _TOKEN_CACHE.clear()  # Bounded, memory only; never touch operational token caches.
-            _TOKEN_CACHE[key] = (payload["access_token"], time.monotonic() + max(1, min(86400, int(payload.get("expires_in") or 60)) - 60))
+            _TOKEN_CACHE[key] = (payload["access_token"], deadline)
             return payload["access_token"]
 
     @staticmethod
