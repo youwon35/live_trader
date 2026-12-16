@@ -28,6 +28,7 @@ from .runtime_action_receipts import (
     exact_runtime_request_id, runtime_action_scope,
 )
 from trading_runtime.artifact_metadata import ArtifactMetadataStore
+from trading_runtime.browser_port import bind_browser_server
 from trading_runtime.http_mutation import MutationRequestError, read_mutation_object
 from trading_runtime.order_coordination import CoordinationError, OrderCoordinator
 from trading_runtime.shared_fx import read_shared_fx
@@ -1713,14 +1714,17 @@ def bind_server(host: str, port: int) -> ThreadingHTTPServer:
             address_family = socket.AF_INET6
 
         server_type = _IPv6LoopbackThreadingHTTPServer
-    server = server_type((normalized_host, port), LiveTraderHandler)
-    bound_host, bound_port = server.server_address[:2]
-    server.functional_http_session_authority = (  # type: ignore[attr-defined]
-        FunctionalHttpSessionAuthority.mint(
-            host=bound_host,
-            port=bound_port,
-        )
+    server = bind_browser_server(
+        lambda candidate: server_type((normalized_host, candidate), LiveTraderHandler), port
     )
+    try:
+        bound_host, bound_port = server.server_address[:2]
+        server.functional_http_session_authority = (  # type: ignore[attr-defined]
+            FunctionalHttpSessionAuthority.mint(host=bound_host, port=bound_port)
+        )
+    except BaseException:
+        server.server_close()
+        raise
     return server
 
 

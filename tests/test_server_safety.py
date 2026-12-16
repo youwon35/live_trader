@@ -22,6 +22,31 @@ from trading_runtime import DeploymentStore, EvidenceStore, build_live_execution
 
 
 class ServerSafetyTests(unittest.TestCase):
+    def test_browser_blocked_fallback_is_closed_before_session_setup(self) -> None:
+        blocked = Mock(server_address=("127.0.0.1", 4190))
+        selected = Mock(server_address=("127.0.0.1", 52345))
+        with patch("live_trader.server.prepare_server_state") as prepare, patch(
+            "live_trader.server._assert_application_instance_lease_held"
+        ) as lease, patch("live_trader.server.ThreadingHTTPServer", side_effect=[
+            PermissionError(13, "unavailable"), blocked, selected,
+        ]) as factory, patch.object(FunctionalHttpSessionAuthority, "mint") as mint:
+            self.assertIs(create_desktop_server("127.0.0.1", 18795), selected)
+        prepare.assert_called_once_with()
+        self.assertEqual(2, lease.call_count)
+        self.assertEqual([18795, 0, 0], [c.args[0][1] for c in factory.call_args_list])
+        blocked.server_close.assert_called_once_with()
+        selected.server_close.assert_not_called()
+        mint.assert_called_once_with(host="127.0.0.1", port=52345)
+        self.assertIs(selected.functional_http_session_authority, mint.return_value)
+
+    def test_session_setup_failure_does_not_leak_listening_server(self) -> None:
+        server = Mock(server_address=("127.0.0.1", 54021))
+        with patch("live_trader.server._assert_application_instance_lease_held"), patch(
+            "live_trader.server.ThreadingHTTPServer", return_value=server
+        ), patch.object(FunctionalHttpSessionAuthority, "mint", side_effect=ValueError("invalid")), self.assertRaises(ValueError):
+            bind_server("127.0.0.1", 0)
+        server.server_close.assert_called_once_with()
+
     def test_retired_approval_cannot_write_either_deployment_or_historical_evidence(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
