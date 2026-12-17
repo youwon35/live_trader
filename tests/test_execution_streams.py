@@ -20,6 +20,7 @@ from live_trader import state
 from live_trader import execution_streams as execution_stream_module
 from live_trader.execution_streams import ExecutionStreamManager, binance_stream_subscription_params, parse_binance_execution_report, parse_kis_domestic_execution, parse_kis_overseas_execution, parse_upbit_my_order, upbit_websocket_token
 from trading_runtime import realtime_feeds
+from trading_runtime.kis_websocket_owner import KisWebSocketOwnershipRegistry
 from trading_runtime.realtime_feeds import FeedSubscription, KisWebSocketClosedBarFeed
 
 
@@ -144,6 +145,107 @@ class ExecutionStreamTest(unittest.TestCase):
         ):
             manager._run_binance(stop)
         create.return_value.close.assert_called_once_with()
+
+    def test_peer_close_retires_private_transport_before_retry(self) -> None:
+        with (
+            patch.dict("os.environ", {
+                "UPBIT_ACCESS_KEY": "stub", "UPBIT_SECRET_KEY": "stub",
+                "BINANCE_API_KEY": "stub", "BINANCE_API_SECRET": "stub",
+                "KIS_APP_KEY": "stub", "KIS_APP_SECRET": "stub", "KIS_HTS_ID": "stub",
+            }, clear=True),
+            patch.object(execution_stream_module, "GLOBAL_KIS_WEBSOCKET_OWNERS") as owners,
+            patch.object(execution_stream_module, "GLOBAL_KIS_REST_LIMITERS"),
+            patch.object(execution_stream_module, "binance_stream_subscription_params", return_value={}),
+            patch.object(execution_stream_module, "_open_authenticated_broker_request") as rest,
+        ):
+            rest.side_effect = lambda *_a, **_k: io.BytesIO(b'{"approval_key":"test","listenKey":"test"}')
+            for broker in ("upbit", "binance", "binance-futures", "kis"):
+                with self.subTest(broker=broker):
+                    manager = ExecutionStreamManager(Path("."))
+                    manager._status[broker] = {"running": True, "connected": False}
+                    stop = threading.Event()
+                    socket = Mock(connected=False, sock=object())
+                    socket.recv.side_effect = ["", AssertionError("read after CLOSE")]
+
+                    def retry(_timeout):
+                        stop.set()
+                        socket.close.assert_called_once_with()
+                        socket.shutdown.assert_called_once_with()
+                        socket.recv.assert_called_once_with()
+
+                    with (
+                        patch("websocket.create_connection", return_value=socket),
+                        patch.object(stop, "wait", side_effect=retry),
+                    ):
+                        manager._run(broker, stop)
+                    self.assertFalse(manager._status[broker]["connected"])
+                    self.assertEqual(1, manager._status[broker]["reconnectCount"])
+                    self.assertEqual([], manager.drain(broker))
+            owners.release.assert_called_once()
+
+    def test_kis_approval_failure_releases_account_lock_before_next_owner(self) -> None:
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        owners = self.enterContext(KisWebSocketOwnershipRegistry(lock_dir=folder))
+        other = self.enterContext(KisWebSocketOwnershipRegistry(lock_dir=folder))
+        key = {"account_id": "123-01", "app_key_id": "sha256:" + hashlib.sha256(b"stub").hexdigest()}
+        with (
+            patch.dict("os.environ", {
+                "KIS_APP_KEY": "stub", "KIS_APP_SECRET": "stub", "KIS_HTS_ID": "stub",
+                "KIS_ACCOUNT_NO": "123", "KIS_ACCOUNT_PRODUCT_CODE": "01",
+            }),
+            patch.object(execution_stream_module, "GLOBAL_KIS_WEBSOCKET_OWNERS", owners),
+            patch.object(execution_stream_module, "GLOBAL_KIS_REST_LIMITERS") as limits,
+            patch.object(execution_stream_module, "_open_authenticated_broker_request", return_value=io.BytesIO(b"[]")) as rest,
+            patch("websocket.create_connection") as connect,
+        ):
+            limits.get_approval.return_value.acquire.side_effect = [TimeoutError(), None]
+            manager = ExecutionStreamManager(Path(folder))
+            for expected in (TimeoutError, RuntimeError):
+                with self.assertRaises(expected):
+                    manager._run_kis(threading.Event())
+                self.assertIsNone(owners.get(**key))
+                other.claim(**key, owner_id="other", environment="LIVE")
+                other.release(**key, owner_id="other")
+            rest.assert_called_once()
+            connect.assert_not_called()
+
+    def test_close_error_still_releases_kis_owner_and_futures_listen_key(self) -> None:
+        manager = ExecutionStreamManager(Path("."))
+        manager._status = {"kis": {}, "binance-futures": {}}
+        stop = threading.Event()
+        stop.set()
+        socket = Mock(connected=False, sock=None)
+        socket.close.side_effect = OSError("after close")
+        with (
+            patch.dict("os.environ", {
+                "KIS_APP_KEY": "stub", "KIS_APP_SECRET": "stub", "KIS_HTS_ID": "stub",
+                "BINANCE_API_KEY": "stub",
+            }, clear=True),
+            patch.object(execution_stream_module, "GLOBAL_KIS_WEBSOCKET_OWNERS") as owners,
+            patch.object(execution_stream_module, "GLOBAL_KIS_REST_LIMITERS"),
+            patch.object(execution_stream_module, "_open_authenticated_broker_request") as rest,
+            patch("websocket.create_connection", return_value=socket),
+        ):
+            rest.side_effect = lambda *_a, **_k: io.BytesIO(b'{"approval_key":"test","listenKey":"test"}')
+            for runner in (manager._run_kis, manager._run_binance_futures):
+                with self.assertRaisesRegex(OSError, "after close"):
+                    runner(stop)
+            socket.shutdown.assert_not_called()
+            owners.release.assert_called_once()
+            self.assertEqual(["POST", "POST", "DELETE"], [call.args[0].method for call in rest.call_args_list])
+
+    def test_failed_futures_connection_does_not_delete_a_shared_listen_key(self) -> None:
+        with (
+            patch.dict("os.environ", {"BINANCE_API_KEY": "stub"}, clear=True),
+            patch.object(execution_stream_module, "_open_authenticated_broker_request",
+                         return_value=io.BytesIO(b'{"listenKey":"shared"}')) as rest,
+            patch("websocket.create_connection", side_effect=ConnectionRefusedError()) as connect,
+        ):
+            with self.assertRaises(ConnectionRefusedError):
+                ExecutionStreamManager(Path("."))._run_binance_futures(threading.Event())
+            connect.assert_called_once()
+            rest.assert_called_once()
+            self.assertEqual("POST", rest.call_args.args[0].method)
 
     def test_private_and_market_kis_approval_calls_share_one_limiter(self) -> None:
         self.assertIs(

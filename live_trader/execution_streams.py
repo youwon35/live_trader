@@ -81,6 +81,16 @@ def _open_authenticated_broker_request(
     return response
 
 
+def _close_execution_socket(socket: Any) -> None:
+    try:
+        socket.close()
+    finally:
+        # websocket-client marks a peer CLOSE disconnected before recv()
+        # returns. Its close() then skips the still-open transport.
+        if getattr(socket, "connected", None) is False and getattr(socket, "sock", None) is not None:
+            socket.shutdown()
+
+
 def _b64url(payload: bytes) -> str:
     return base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
 
@@ -760,7 +770,7 @@ class ExecutionStreamManager:
                 if event:
                     self._record("upbit", event)
         finally:
-            socket.close()
+            _close_execution_socket(socket)
 
     def _run_binance(self, stop_event: threading.Event) -> None:
         import websocket  # type: ignore[import-not-found]
@@ -985,7 +995,7 @@ class ExecutionStreamManager:
                         "Binance user stream socket closed or reconnecting"
                     )
             finally:
-                socket.close()
+                _close_execution_socket(socket)
 
     def _run_binance_futures(self, stop_event: threading.Event) -> None:
         import websocket  # type: ignore[import-not-found]
@@ -1070,21 +1080,23 @@ class ExecutionStreamManager:
                 if event:
                     self._record("binance-futures", event)
         finally:
-            socket.close()
             try:
-                close_request = urllib.request.Request(
-                    listen_key_url,
-                    data=b"",
-                    headers={"X-MBX-APIKEY": api_key},
-                    method="DELETE",
-                )
-                with _open_authenticated_broker_request(
-                    close_request,
-                    timeout=10,
-                ):
+                _close_execution_socket(socket)
+            finally:
+                try:
+                    close_request = urllib.request.Request(
+                        listen_key_url,
+                        data=b"",
+                        headers={"X-MBX-APIKEY": api_key},
+                        method="DELETE",
+                    )
+                    with _open_authenticated_broker_request(
+                        close_request,
+                        timeout=10,
+                    ):
+                        pass
+                except Exception:
                     pass
-            except Exception:
-                pass
 
     def _run_kis(self, stop_event: threading.Event) -> None:
         import websocket  # type: ignore[import-not-found]
@@ -1102,65 +1114,39 @@ class ExecutionStreamManager:
             app_key.encode("utf-8")
         ).hexdigest()
         owner_id = f"live_trader:legacy-private:{os.getpid()}:{id(self)}"
+        socket = None
         GLOBAL_KIS_WEBSOCKET_OWNERS.claim(
             account_id=account_id,
             app_key_id=app_key_id,
             owner_id=owner_id,
             environment="LIVE",
         )
-        request = urllib.request.Request(
-            "https://openapi.koreainvestment.com:9443/oauth2/Approval",
-            data=json.dumps({"grant_type": "client_credentials", "appkey": app_key, "secretkey": app_secret}).encode(),
-            headers={"content-type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        # KIS throttles Approval independently from normal REST and tokenP.
-        # The app-key-only SQLite bucket is shared with the market-data feed
-        # and every sibling process, so reconnect storms cannot burst here.
-        GLOBAL_KIS_REST_LIMITERS.get_approval(app_key).acquire()
         try:
+            request = urllib.request.Request(
+                "https://openapi.koreainvestment.com:9443/oauth2/Approval",
+                data=json.dumps({"grant_type": "client_credentials", "appkey": app_key, "secretkey": app_secret}).encode(),
+                headers={"content-type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            # Approval has a separate, shared app-key-only rate limit.
+            GLOBAL_KIS_REST_LIMITERS.get_approval(app_key).acquire()
             with _open_authenticated_broker_request(
                 request,
                 timeout=10,
             ) as response:
                 approval = json.loads(response.read().decode())
-        except Exception:
-            GLOBAL_KIS_WEBSOCKET_OWNERS.release(
-                account_id=account_id,
-                app_key_id=app_key_id,
-                owner_id=owner_id,
-            )
-            raise
-        approval_key = str(approval.get("approval_key") or "")
-        if not approval_key:
-            GLOBAL_KIS_WEBSOCKET_OWNERS.release(
-                account_id=account_id,
-                app_key_id=app_key_id,
-                owner_id=owner_id,
-            )
-            raise RuntimeError("KIS private stream approval failed")
-        try:
+            approval_key = str(approval.get("approval_key") or "") if isinstance(approval, dict) else ""
+            if not approval_key:
+                raise RuntimeError("KIS private stream approval failed")
             socket = websocket.create_connection("ws://ops.koreainvestment.com:21000/tryitout", timeout=20)
             for tr_id in ("H0STCNI0", "H0GSCNI0"):
                 socket.send(json.dumps({
                     "header": {"approval_key": approval_key, "custtype": "P", "tr_type": "1", "content-type": "utf-8"},
                     "body": {"input": {"tr_id": tr_id, "tr_key": hts_id}},
                 }))
-        except Exception:
-            try:
-                socket.close()  # type: ignore[possibly-undefined]
-            except Exception:
-                pass
-            GLOBAL_KIS_WEBSOCKET_OWNERS.release(
-                account_id=account_id,
-                app_key_id=app_key_id,
-                owner_id=owner_id,
-            )
-            raise
-        aes: dict[str, tuple[str, str]] = {}
-        with self._lock:
-            self._status["kis"].update({"connected": True, "lastError": ""})
-        try:
+            aes: dict[str, tuple[str, str]] = {}
+            with self._lock:
+                self._status["kis"].update({"connected": True, "lastError": ""})
             while not stop_event.is_set():
                 try:
                     raw = socket.recv()
@@ -1169,6 +1155,8 @@ class ExecutionStreamManager:
                         socket.ping()
                         continue
                     raise
+                if raw in ("", b"") and getattr(socket, "connected", None) is False:
+                    raise ConnectionError("KIS private stream closed by peer")
                 text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
                 if text.startswith("{"):
                     payload = json.loads(text)
@@ -1191,12 +1179,15 @@ class ExecutionStreamManager:
                 if event:
                     self._record("kis", event)
         finally:
-            socket.close()
-            GLOBAL_KIS_WEBSOCKET_OWNERS.release(
-                account_id=account_id,
-                app_key_id=app_key_id,
-                owner_id=owner_id,
-            )
+            try:
+                if socket is not None:
+                    _close_execution_socket(socket)
+            finally:
+                GLOBAL_KIS_WEBSOCKET_OWNERS.release(
+                    account_id=account_id,
+                    app_key_id=app_key_id,
+                    owner_id=owner_id,
+                )
 
     @staticmethod
     def _decrypt_kis(ciphertext: str, key: str, iv: str) -> str:
