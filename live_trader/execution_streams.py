@@ -253,6 +253,8 @@ def parse_binance_execution_report(payload: Any) -> dict[str, Any] | None:
         "EXPIRED": "expired",
         "NEW": "accepted",
     }.get(order_status, execution_type.lower() or "accepted")
+    # A cancellation can have a new client ID (c) and a separate original ID (C).
+    original_id = str(event.get("C") or event.get("origClientOrderId") or "") if state == "canceled" else ""
     quantity = _float(event.get("l") or event.get("lastExecutedQuantity") or 0)
     price = _float(event.get("L") or event.get("lastExecutedPrice") or 0)
     trade_id = str(event.get("t") or event.get("tradeId") or "")
@@ -261,7 +263,8 @@ def parse_binance_execution_report(payload: Any) -> dict[str, Any] | None:
     return {
         "event_id": f"{event_id}:symbol={symbol}" if symbol else event_id,
         "broker_id": "binance",
-        "order_id": client_order_id,
+        "order_id": original_id or client_order_id,
+        **({"original_client_order_id": original_id} if original_id else {}),
         "broker_order_id": order_id,
         "symbol": symbol,
         "side": str(event.get("S") or event.get("side") or "").upper(),

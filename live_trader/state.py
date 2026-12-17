@@ -15078,6 +15078,36 @@ def seed_program_ledger_from_broker_snapshot(
     }
 
 
+def _spot_stream_report(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Find the parser report under replay wrappers. None marks a malformed cycle."""
+    source = event
+    seen: set[int] = set()
+    while isinstance(source, dict):
+        if id(source) in seen:
+            return None
+        seen.add(id(source))
+        if source.get("raw_type") in ("binance_execution_report", "upbit_my_order"):
+            return source
+        source = source.get("raw")
+    return {}  # Non-stream reports have their own identity contracts.
+
+
+def _spot_stream_client_matches(event: dict[str, Any], report: dict[str, Any], identifier: str) -> bool:
+    if event.get("order_id") == report.get("order_id") == identifier:
+        return True
+    if any(str(row.get("state") or "").lower() != "canceled" for row in (event, report)):
+        return False
+    if report["raw_type"] == "binance_execution_report":
+        # The cancel ID may differ. The order state checks terminal z against
+        # prior fills and never books Binance cancellations as another trade.
+        return not report.get("original_client_order_id")
+    # Upbit can first report a cumulative fill/fee on cancellation.
+    return not event.get("order_id") and not report.get("order_id") and not any(
+        safe_float(report.get(field), 0.0) > 0
+        for field in ("quantity", "cumulative_quantity", "fee", "cumulative_fee")
+    )
+
+
 def execution_event_matches_local_order(
     event: dict[str, Any],
     order: dict[str, Any],
@@ -15108,15 +15138,15 @@ def execution_event_matches_local_order(
             requested = requested.removesuffix(".PERP")
         if requested and reported and re.sub(r"[-_/]", "", requested) != re.sub(r"[-_/]", "", reported):
             return False
-        reported_side = str(event.get("side") or "").strip().upper()
+        report = _spot_stream_report(event) if broker_id in {"binance", "upbit"} else {}
+        if report is None:
+            return False
+        reported_side = str(event.get("side") or report.get("side") or "").strip().upper()
         requested_side = str(order.get("side") or request.get("side") or "").strip().upper()
         if reported_side and requested_side and reported_side != requested_side:
             return False
-        # A filled stream event carries the client ID, unlike some cancel events.
-        # An exchange order number alone must not attach a manual fill to the app.
-        if (request.get("identifier") and event.get("raw_type") in {"binance_execution_report","upbit_my_order"}
-                and event.get("state") in {"filled","partially_filled"}
-                and event.get("order_id") != request["identifier"]):
+        if (report and request.get("identifier")
+                and not _spot_stream_client_matches(event, report, request["identifier"])):
             return False
     broker_order = str(order.get("broker_order_id") or "").strip()
     reported_order = str(event.get("broker_order_id") or "").strip()
@@ -15241,6 +15271,9 @@ def _event_contract_value(
 ) -> Any:
     if key in raw:
         return raw.get(key)
+    if key not in event and "raw" in raw:
+        # Re-normalized events can carry terminal and cumulative evidence deeper down.
+        return (_spot_stream_report(raw) or {}).get(key)
     return event.get(key)
 
 
@@ -16816,7 +16849,7 @@ def _poll_execution_events_unlocked(
                     "order_id": normalized.client_order_id,
                     "broker_order_id": normalized.broker_order_id,
                     "symbol": normalized.symbol,
-                    "side": str(row.get("side") or ""),
+                    "side": str(row.get("side") or (_spot_stream_report(row) or {}).get("side") or ""),
                     "quantity": normalized.filled_quantity,
                     "price": normalized.fill_price,
                     "fee": normalized.fee,
@@ -16912,7 +16945,7 @@ def _poll_execution_events_unlocked(
                         "order_id": normalized.client_order_id,
                         "broker_order_id": normalized.broker_order_id,
                         "symbol": normalized.symbol,
-                        "side": str(row.get("side") or ""),
+                        "side": str(row.get("side") or (_spot_stream_report(row) or {}).get("side") or ""),
                         "quantity": normalized.filled_quantity,
                         "price": normalized.fill_price,
                         "fee": normalized.fee,

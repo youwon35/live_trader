@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from itertools import product
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -62,6 +63,153 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
                 for foreign in ("manual-order",""):
                     self.assertFalse(state.execution_event_matches_local_order(dict(match,order_id=foreign),item))
                 self.assertTrue(state.execution_event_matches_local_order(match,item))
+
+    def test_polled_and_archived_spot_fills_require_the_saved_client_id(self):
+        from live_trader.verified_terminal_cache import spot_client_identifier
+        from live_trader.execution_streams import parse_upbit_my_order
+
+        fake = self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value
+        self.enterContext(patch.object(state, "record_new_execution_traces"))
+        self.enterContext(patch.object(state, "notify_new_live_fills", return_value=0))
+        self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
+        key = "deployment:member:instrument:1:REBALANCE"
+        for broker, symbol in (("binance", "BTCUSDT"), ("upbit", "KRW-BTC")):
+            client = spot_client_identifier(broker, key)
+            for actual, depth in product(("manual", "", client), (0, 9)):
+                with self.subTest(broker=broker, client=actual, depth=depth), tempfile.TemporaryDirectory() as tmp:
+                    store = ProgramLedger(Path(tmp) / "live.sqlite")
+                    item = dict(order(symbol, broker), idempotency_key=key)
+                    item["broker_request"]["identifier"] = client
+                    store.checkpoint_order_dispatch(item)
+                    state.STATE["orders"] = [item]
+                    state.STATE["order_trace_index"] = {"44": dict(item)}
+                    if broker == "binance":
+                        event = dict(report(), order_id=actual)
+                    else:
+                        event = parse_upbit_my_order(dict(
+                            type="myOrder", uuid="44", trade_uuid="fill-1", code=symbol, identifier=actual,
+                            state="trade", ask_bid="BID", price=100, volume=2, executed_volume=2, remaining_volume=0,
+                        ))
+                    for _ in range(depth):
+                        event = vars(state.normalize_broker_execution(broker, event))
+                    fake.poll_execution_events.return_value = dict(broker_id=broker, accounts=[], positions=[], events=[])
+                    with patch.object(state, "PROGRAM_LEDGER", store), patch.object(
+                        state.LIVE_EXECUTION_STREAMS, "drain", return_value=[event]
+                    ):
+                        result = state.poll_execution_events(broker, force_snapshot=True, include_snapshot=False)
+                    self.assertTrue(result["ok"], result.get("errors"))
+                    saved, = store.order_dispatch_rows()
+                    archived, = store.execution_event_rows()
+                    ours = actual == client
+                    self.assertEqual(saved["state"], "filled" if ours else "acknowledged")
+                    self.assertEqual(saved.get("filled_quantity", 0), 2 if ours else 0)
+                    self.assertEqual(archived["quantity"], 2)
+                    self.assertEqual(archived["side"], "BUY")
+                    self.assertEqual(archived["trace_id"], item["trace_id"] if ours else "")
+                    state.STATE["orders"] = []
+                    self.assertEqual(state.execution_event_trace_context(archived)[0], archived["trace_id"])
+
+    def test_cyclic_or_conflicting_reports_cannot_claim_a_spot_order(self):
+        item = order()
+        item["broker_request"]["identifier"] = item["idempotency_key"]
+        event = report()
+        event.pop("raw_type")
+        event["raw"] = {"raw": event}
+        self.assertFalse(state.execution_event_matches_local_order(event, item))
+        for conflict in (dict(order_id="manual"), dict(side="SELL")):
+            event["raw"] = dict(report(), **conflict)
+            event["side"] = ""
+            self.assertFalse(state.execution_event_matches_local_order(event, item))
+
+    def test_upbit_cancel_with_fill_evidence_requires_the_saved_client_id(self):
+        from live_trader.execution_streams import parse_upbit_my_order
+
+        item = order("KRW-BTC", "upbit")
+        client = item["idempotency_key"]
+        item["broker_request"]["identifier"] = client
+        for units, fee in ((1, 0.05), (1, 0), (0, 0.05), (0, 0)):
+            for actual in ("", "manual", client):
+                with self.subTest(units=units, fee=fee, client=actual):
+                    event = parse_upbit_my_order(dict(
+                        type="myOrder", uuid="44", code="KRW-BTC", identifier=actual,
+                        state="cancel", ask_bid="BID", avg_price=100, volume=2,
+                        executed_volume=units, paid_fee=fee,
+                    ))
+                    expected = actual == client or (not actual and not units and not fee)
+                    normalized = dict(event, state="CANCELED", raw=event)
+                    normalized.pop("raw_type")
+                    for row in (event, normalized, dict(normalized, raw=normalized)):
+                        self.assertEqual(state.execution_event_matches_local_order(row, item), expected)
+
+    def test_binance_cancel_can_have_a_new_or_empty_cancel_id(self):
+        item = order()
+        item["broker_request"]["identifier"] = "saved-id"
+        for actual in ("", "cancel-id", "saved-id"):
+            event = parse_binance_execution_report(dict(
+                e="executionReport", s="BTCUSDT", c=actual, S="BUY", x="CANCELED", X="CANCELED", i=44,
+            ))
+            self.assertTrue(state.execution_event_matches_local_order(event, item))
+
+    def test_binance_partial_cancel_uses_original_id_and_never_rebooks_prior_units(self):
+        for original, terminal, expected in (
+            ("saved-id", 1, "canceled"), ("", 1, "canceled"),
+            ("manual", 1, "partially_filled"), ("saved-id", 2, "unknown"),
+        ):
+            with self.subTest(original=original, terminal=terminal):
+                item = dict(order(), state="partially_filled", filled_quantity=1, fee=.05, average_fill_price=100)
+                item["broker_request"]["identifier"] = "saved-id"
+                state.STATE["orders"] = [item]
+                raw = parse_binance_execution_report(dict(
+                    e="executionReport", s="BTCUSDT", c="cancel-id", C=original, S="BUY",
+                    x="CANCELED", X="CANCELED", i=44, z=terminal, l=1, L=100, n=.05,
+                ))
+                wrapped = dict(raw, state="CANCELED", raw={"raw": raw})
+                wrapped.pop("raw_type")
+                wrapped.pop("terminal_executed_quantity")
+                state.apply_execution_events_to_local_orders([wrapped])
+                self.assertEqual((item["state"], item["filled_quantity"], item["fee"]), (expected, 1, .05))
+
+    def test_upbit_nested_cancel_keeps_cumulative_quantity_price_and_fee(self):
+        from live_trader.execution_streams import parse_upbit_my_order
+
+        item = order("KRW-BTC", "upbit")
+        item["broker_request"]["identifier"] = item["idempotency_key"]
+        state.STATE["orders"] = [item]
+        raw = parse_upbit_my_order(dict(
+            type="myOrder", uuid="44", code="KRW-BTC", identifier=item["idempotency_key"],
+            state="cancel", ask_bid="BID", avg_price=100, volume=2, executed_volume=1, paid_fee=.05,
+        ))
+        wrapped = {key: raw[key] for key in ("broker_id", "broker_order_id", "order_id", "symbol", "event_id")}
+        wrapped.update(state="CANCELED", raw={"raw": raw}, quantity=1, price=100, fee=.05)
+        state.apply_execution_events_to_local_orders([wrapped])
+        self.assertEqual((item["state"], item["filled_quantity"], item["average_fill_price"], item["fee"]),
+                         ("canceled", 1, 100, .05))
+
+    def test_spot_stream_ack_requires_the_saved_client_id(self):
+        from live_trader.execution_streams import parse_upbit_my_order
+        from live_trader.verified_terminal_cache import spot_client_identifier
+
+        for broker, symbol in (("binance", "BTCUSDT"), ("upbit", "KRW-BTC")):
+            client = spot_client_identifier(broker, "local-key")
+            for actual in ("", "manual", client):
+                with self.subTest(broker=broker, actual=actual):
+                    item = dict(order(symbol, broker), state="dispatch_pending", idempotency_key="local-key")
+                    item["broker_request"]["identifier"] = client
+                    state.STATE["orders"] = [item]
+                    if broker == "binance":
+                        event = parse_binance_execution_report(dict(
+                            e="executionReport", s=symbol, c=actual, S="BUY", x="NEW", X="NEW", i=44,
+                        ))
+                    else:
+                        event = parse_upbit_my_order(dict(
+                            type="myOrder", uuid="44", code=symbol, identifier=actual,
+                            state="wait", ask_bid="BID", executed_volume=0,
+                        ))
+                    normalized = dict(event, state="ACKNOWLEDGED", raw=event)
+                    normalized.pop("raw_type")
+                    state.apply_execution_events_to_local_orders([normalized])
+                    self.assertEqual(item["state"], "acknowledged" if actual == client else "dispatch_pending")
+                    self.assertFalse(item.get("filled_quantity"))
 
     def test_conflicts_and_ambiguous_ids_do_not_mutate_or_inherit_a_trace(self):
         for orders in ([dict(order(), broker_order_id="45")], [order(), order()],
@@ -359,6 +507,8 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
             self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
             first = report("PARTIALLY_FILLED", units=1)
             final = report("FILLED", units=1, trade=4)
+            first["occurred_at"] = "2026-12-16 23:59:58"
+            final["occurred_at"] = "2026-12-17 00:00:03"
             for batch, expected, filled in (
                 ([first, first], "partially_filled", 1),
                 ([first, final], "filled", 2),
@@ -375,4 +525,8 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
                 self.assertAlmostEqual(filled * 0.01, rows[0]["fee"])
                 state.STATE["orders"] = rows
             self.assertEqual(2, len(store.execution_event_rows()))
+            self.assertEqual(
+                [final["occurred_at"], first["occurred_at"]],
+                [row["occurred_at"] for row in store.execution_event_rows()],
+            )
             self.assertFalse(store.checkpoint_order_dispatch(order())["created"])

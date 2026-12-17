@@ -95,6 +95,8 @@ class DisplayOnlyRefreshTests(unittest.TestCase):
 
     def test_runtime_default_keeps_reconciliation_and_promotion_behavior(self):
         ns = self.reconcile_namespace()
+        ns["_ENTRY_GAP_LOCK"] = RLock()
+        isolated_function("live_trader/state.py", "_clear_automatic_entry_block", ns)
         run = isolated_function("live_trader/state.py", "_run_reconciliation_without_public_fence", ns)
         run(refresh_brokers=True, include_snapshot=False)
         ns["automatic_live_promotion_sweep"].assert_called_once_with()
