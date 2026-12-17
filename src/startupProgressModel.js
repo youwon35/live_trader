@@ -38,8 +38,16 @@ export function startupView(state) {
 }
 
 export function startupStrategyObservation(snapshot) {
-  // getSnapshot validates this array before the Doctor sees it.
-  const count = snapshot.strategies.length;
+  // strategy_rows supplies examples when there are no saved artifacts.
+  // Match contracts._is_ui_demo_artifact, independently of trading permissions.
+  const count = snapshot.strategies.filter(row => {
+    if (row.ui_demo_only === true || row.sample === true) return false;
+    return ![row.artifact_origin, row.source_path, row.artifact_source_path]
+      .some(value => ["live-trader-ui-demo", "sample"].includes(String(value ?? "").trim().toLowerCase()));
+  }).length;
+  if (!count && snapshot.strategies.length) {
+    return { ok: true, review: true, detail: "저장된 운용 전략이 없습니다. 예시 전략은 집계에서 제외했습니다." };
+  }
   return count > 0
     ? { ok: true, detail: `저장된 전략 목록 ${count}개를 불러왔습니다.` }
     : { ok: true, review: true, detail: "등록된 운용 전략이 없습니다." };

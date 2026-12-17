@@ -145,6 +145,27 @@ test('empty saved strategies and incomplete credentials preserve their actual re
   assert.match(html, /초기 계좌·잔고 조회 다시 조회/);
 });
 
+test('startup distinguishes built-in examples from saved strategies', () => {
+  const examples = [
+    { strategy_id: 'demo-1', ui_demo_only: true },
+    { strategy_id: 'demo-2', artifact_origin: 'live-trader-ui-demo' },
+    { strategy_id: 'demo-3', source_path: 'sample' },
+    { strategy_id: 'demo-4', artifact_source_path: ' SAMPLE ' },
+    { strategy_id: 'demo-5', sample: true },
+  ];
+  const evidence = startupStrategyObservation({ strategies: examples });
+  assert.equal(evidence.review, true);
+  const warning = finish(begin(startupInitial(), 'strategies', 120), 'strategies', 140, { state: 'warning', detail: evidence.detail });
+  const html = render(warning, { onNavigate() {} });
+  assert.match(html, /저장된 운용 전략이 없습니다/);
+  assert.match(html, /운용 전략 열기/);
+  assert.doesNotMatch(html, /목록 5개/);
+  const saved = { strategy_id: 'mine', source_path: 'strategies/sample.json', live_allowed: false };
+  assert.deepEqual(startupStrategyObservation({ strategies: [...examples, saved] }), {
+    ok: true, detail: '저장된 전략 목록 1개를 불러왔습니다.',
+  });
+});
+
 test('App uses existing reads without adding broker polling or allowing order actions', () => {
   const app = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
   assert.equal(app.match(/await getSnapshot\(\)/g).length, 1);
