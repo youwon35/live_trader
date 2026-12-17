@@ -111,6 +111,7 @@ class DesktopTrayIntegrationTests(unittest.TestCase):
         namespace = {
             "__name__": "live_trader.desktop", "__package__": "live_trader",
             "DesktopTrayController": controller_factory, "DesktopEmergencyStopBridge": Mock(),
+            "disable_unused_webview_responses": Mock(),
             "live_trader_instance_lease_status": lambda: {"acquired": True},
             "start_in_thread": lambda: (server, "http://synthetic.invalid"),
             "_load_window_state": lambda: {"width": 1360, "height": 820, "x": 0, "y": 0, "maximized": False},
@@ -126,6 +127,7 @@ class DesktopTrayIntegrationTests(unittest.TestCase):
             patch("webbrowser.open", side_effect=AssertionError("browser fallback is disabled")),
         ):
             namespace["exit_status"] = run()
+        namespace["disable_unused_webview_responses"].assert_called_once_with(window)
         return window, server, service, owner, saved, namespace
 
     def test_x_hides_without_stopping_worker_or_genuine_owner(self):

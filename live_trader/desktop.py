@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from trading_runtime.desktop_tray import DesktopTrayController
+from trading_runtime.desktop_tray import DesktopTrayController, disable_unused_webview_responses
 
 from .emergency_stop import DesktopEmergencyStopBridge
 from .server import start_in_thread
@@ -57,6 +57,7 @@ def main() -> int:
             maximized=window_state["maximized"],
             min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
         )
+        disable_unused_webview_responses(window)
 
         tray = DesktopTrayController(window, app_id="live-trader", title="Live Trader")
         tray.start()
