@@ -12,6 +12,7 @@ from .continuous_dispatch import (
     continuous_dispatch_allowed,
 )
 
+import atexit
 import os
 from copy import copy, deepcopy
 import csv
@@ -1095,7 +1096,10 @@ OPERATIONAL_GOVERNANCE_PATH = Path(
     os.environ.get("LIVE_TRADER_OPERATIONAL_GOVERNANCE_DB")
     or APP_DATA_ROOT / "logs" / "live_trader_operational_governance.sqlite3"
 )
-OPERATIONAL_GOVERNANCE = OperationalGovernanceStore(OPERATIONAL_GOVERNANCE_PATH)
+OPERATIONAL_GOVERNANCE = OperationalGovernanceStore(
+    OPERATIONAL_GOVERNANCE_PATH, reuse_workspace_checks=True,
+)
+atexit.register(OPERATIONAL_GOVERNANCE.close_workspace_observer)
 DECISION_TRACE_STORE = DecisionTraceStore(APP_DATA_ROOT / "logs" / "decision_trace.jsonl")
 LIVE_OMS = OrderManagementSystem()
 DEFAULT_WATCHDOG_SETTINGS: dict[str, float] = {

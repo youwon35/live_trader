@@ -5,7 +5,10 @@ import hmac
 import json
 import re
 import sqlite3
+import threading
+import time
 import uuid
+from copy import deepcopy
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -654,9 +657,15 @@ class OperationalGovernanceStore:
         db_path: str | Path,
         *,
         clock: Callable[[], datetime] | None = None,
+        reuse_workspace_checks: bool = False,
     ) -> None:
         self.db_path = Path(db_path)
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._reuse_workspace_checks = reuse_workspace_checks
+        self._workspace_lock = threading.RLock()
+        self._observer: sqlite3.Connection | None = None
+        self._observer_file: tuple[int, int] | None = None
+        self._verified_workspace: tuple[int, float, dict[str, Any]] | None = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
@@ -2055,8 +2064,50 @@ class OperationalGovernanceStore:
             "preflightValidity": validity,
             "activeSession": session.to_dict() if session is not None else None,
             "incidents": [item.to_dict() for item in self.list_incidents(limit=100)],
-            "integrity": self.verify_integrity(),
+            "integrity": self._workspace_integrity(),
         }
+
+    def close_workspace_observer(self) -> None:
+        with self._workspace_lock:
+            self._verified_workspace = None
+            self._observer_file = None
+            if self._observer is not None:
+                self._observer.close()
+                self._observer = None
+
+    def _workspace_integrity(self) -> dict[str, Any]:
+        """Reuse only a successful display check for the same unchanged database.
+
+        data_version is local to one connection. This observer never writes or
+        holds a read transaction across calls. All writers use other connections.
+        Explicit integrity checks and order admission remain independent.
+        """
+        if not self._reuse_workspace_checks:
+            return self.verify_integrity()
+        with self._workspace_lock:
+            try:
+                file = self.db_path.stat()
+                identity = (file.st_dev, file.st_ino)
+                if self._observer_file != identity:
+                    self.close_workspace_observer()
+                if self._observer is None:
+                    self._observer = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+                    self._observer.execute("PRAGMA query_only = ON")
+                    self._observer_file = identity
+                observer = self._observer
+                before = observer.execute("PRAGMA data_version").fetchone()[0]
+                cached = self._verified_workspace
+                if cached and cached[0] == before and time.monotonic() < cached[1]:
+                    return deepcopy(cached[2])
+                self._verified_workspace = None
+                result = self.verify_integrity()
+                after = observer.execute("PRAGMA data_version").fetchone()[0]
+                if before == after and result["ok"] is True:
+                    self._verified_workspace = (after, time.monotonic() + 60, deepcopy(result))
+                return result
+            except (OSError, sqlite3.Error):
+                self.close_workspace_observer()
+                raise
 
     def verify_integrity(self) -> dict[str, Any]:
         issues: list[str] = []
@@ -2069,6 +2120,8 @@ class OperationalGovernanceStore:
             "incidentEvents": 0,
         }
         with closing(self._connect()) as connection:
+            # All six counts and their event chains must refer to one snapshot.
+            connection.execute("BEGIN")
             # Snapshot reads must verify the entire append-only history, but
             # need only the previous valid link of each ordered chain.
             manifest_rows = connection.execute(

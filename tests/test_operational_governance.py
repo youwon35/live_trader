@@ -492,6 +492,59 @@ class OperationalGovernanceStoreTests(unittest.TestCase):
         self.assertTrue(workspace["integrity"]["ok"], workspace["integrity"]["issues"])
         self.assertEqual(workspace["integrity"]["counts"]["incidentEvents"], 41)
 
+    def workspace_store(self):
+        store = OperationalGovernanceStore(self.database_path, reuse_workspace_checks=True)
+        self.addCleanup(store.close_workspace_observer)
+        return store
+
+    def test_workspace_check_invalidation_and_explicit_audit(self) -> None:
+        store = self.workspace_store()
+        with patch.object(store, "verify_integrity", wraps=store.verify_integrity) as check:
+            first = store.workspace_snapshot()["integrity"]
+            first["counts"]["deploymentManifests"] = -1
+            first["issues"].append("caller-owned")
+            self.assertEqual(store.workspace_snapshot()["integrity"], self.store.verify_integrity())
+            self.assertEqual(check.call_count, 1)
+            self.create_manifest()
+            self.assertEqual(store.workspace_snapshot()["integrity"], self.store.verify_integrity())
+            self.assertEqual(check.call_count, 2)
+            self.assertTrue(store.verify_integrity()["ok"])
+            self.assertEqual(check.call_count, 3)
+            store.close_workspace_observer()
+            self.assertTrue(store.workspace_snapshot()["integrity"]["ok"])
+            self.assertEqual(check.call_count, 4)
+            with patch("live_trader.operational_governance.time.monotonic", return_value=1e20):
+                self.assertTrue(store.workspace_snapshot()["integrity"]["ok"])
+            self.assertEqual(check.call_count, 5)
+
+    def test_workspace_never_retains_failure_or_check_overlapping_commit(self) -> None:
+        store = self.workspace_store()
+        original = store.verify_integrity
+        def changing():
+            result = original()
+            self.create_manifest()
+            return result
+        with patch.object(store, "verify_integrity", side_effect=changing):
+            self.assertEqual(store.workspace_snapshot()["integrity"]["counts"]["deploymentManifests"], 0)
+        self.assertEqual(store.workspace_snapshot()["integrity"]["counts"]["deploymentManifests"], 1)
+        store.close_workspace_observer()
+        with patch.object(store, "verify_integrity", return_value={"ok": False, "issues": ["bad"]}):
+            self.assertFalse(store.workspace_snapshot()["integrity"]["ok"])
+        self.assertEqual(store.workspace_snapshot()["integrity"], original())
+
+    def test_parallel_workspace_views_share_only_a_verified_version(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        store = self.workspace_store()
+        with patch.object(store, "verify_integrity", wraps=store.verify_integrity) as check:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for index in range(2):
+                    rows = list(pool.map(lambda _: store.workspace_snapshot()["integrity"], range(8)))
+                    self.assertTrue(all(r == self.store.verify_integrity() for r in rows))
+                    self.assertEqual(check.call_count, index + 1)
+                    if not index:
+                        self.create_manifest()
+
     def test_integrity_streams_all_rows_and_reports_invalid_events_in_order(self) -> None:
         for deployment in ("beta", "alpha"):
             manifest = self.create_manifest(deployment_id=deployment)

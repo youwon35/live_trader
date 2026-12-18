@@ -173,6 +173,13 @@ function watchdogIssues(snapshot, running, activeProviders) {
   });
 }
 
+export function governanceIntegrityOk(integrity) {
+  // Accept the store's "ok" and legacy "valid" only when all supplied flags agree.
+  return (integrity?.ok === true || integrity?.valid === true)
+    && (integrity.ok === undefined || integrity.ok === true)
+    && (integrity.valid === undefined || integrity.valid === true);
+}
+
 function incidentIssues(snapshot) {
   const latest = new Map();
   for (const incident of rows(snapshot.incidents)) {
@@ -269,8 +276,8 @@ export function applyLiveNotificationSnapshot(state, snapshot, { connectionFaile
   apply("account-refresh", accountRefreshFailed ? detectedAt : snapshotAt, true, true, accountRefreshIssue);
   const fullWatchdog = Array.isArray(snapshot.watchdog?.checks) && snapshot.watchdog.checks.length === snapshot.watchdog.check_count;
   apply("watchdog", snapshotAt, Array.isArray(snapshot.watchdog?.checks), fullWatchdog, [...watchdogIssues(snapshot, running, activeProviders), ...providerIssues(snapshot, activeProviders, snapshotAt)]);
-  apply("incidents", snapshotAt, Array.isArray(snapshot.incidents) && snapshot.live_governance?.integrity?.valid === true,
-    Array.isArray(snapshot.incidents) && snapshot.live_governance?.integrity?.valid === true, incidentIssues(snapshot));
+  const verified = Array.isArray(snapshot.incidents) && governanceIntegrityOk(snapshot.live_governance?.integrity);
+  apply("incidents", snapshotAt, verified, verified, incidentIssues(snapshot));
   for (const issue of Object.values(state.conditions)) {
     if (issue.issueCode !== "requested-start-blocked" || issue.status !== "open") continue;
     const [, , scopeKey] = JSON.parse(issue.frameId);

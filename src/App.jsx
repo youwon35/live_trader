@@ -3,7 +3,7 @@ import { createNotificationCenter } from "../../../packages/design/notification-
 import { loadNotificationState, markNotificationEventsRead, notificationView, saveNotificationState } from "../../../packages/design/notification-state.js";
 import "../../../packages/design/notification-center.css";
 import "./AuditPanel.css";
-import { applyLiveNotificationSnapshot, recordLiveSettingResult, recordLiveStartResult } from "./liveNotificationState.js";
+import { applyLiveNotificationSnapshot, governanceIntegrityOk, recordLiveSettingResult, recordLiveStartResult } from "./liveNotificationState.js";
 import { settingActionResult } from "./settingActionResult.js";
 import appIcon from "../assets/app-icon.svg";
 import { runDoctorChecks, DOCTOR_CHECK_LABELS, doctorCategorySummary, doctorHistoryPresentation, launchConditionPresentation, deploymentMetadataLabel, diagnosticSafetyContext, preflightCheckPresentation, ordinarySafetyPresentation } from "./diagnosticPresentation.js";
@@ -3319,7 +3319,7 @@ function DeploymentManifestPanel({ governance = {} }) {
   const preflight = governance?.latestPreflight || governance?.latest_preflight || null;
   const session = governance?.activeSession || governance?.active_session || null;
   const integrity = governance?.integrity || {};
-  const integrityOk = integrity.ok === true || integrity.valid === true;
+  const integrityOk = governanceIntegrityOk(integrity);
   return (
     <section className="panel deployment-manifest-panel">
       <PanelHeader

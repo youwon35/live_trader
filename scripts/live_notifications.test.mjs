@@ -22,6 +22,25 @@ const feed = (state, sec, snapshot, context = {}) => applyLiveNotificationSnapsh
   now: baseTime + sec * 1000, ...context,
 });
 
+test("runtime integrity uses ok, and stale or conflicting results cannot clear pending cancellation", () => {
+  const incident = { code: "KILL_CANCEL_INCOMPLETE", scopeId: "global", openedAt: at(1), state: "OPEN" };
+  const report = (integrity, resolved = false) => ({
+    live_governance: { integrity },
+    incidents: [resolved ? { ...incident, state: "RESOLVED",
+      latestEvent: { actor: "live_trader.runtime", occurredAt: at(2) } } : incident],
+  });
+  for (const valid of [{ ok: true }, { valid: true }]) {
+    let state = feed(createNotificationState(), 1, report(valid));
+    assert.equal(notificationView(state).currentCount, 1);
+    for (const [n, invalid] of [{ ok: false }, {}, { valid: true, ok: false }, { ok: true, valid: false }].entries()) {
+      state = feed(state, 2 + n, report(invalid, true));
+      assert.equal(notificationView(state).currentCount, 1);
+    }
+    state = feed(state, 6, report(valid, true));
+    assert.equal(notificationView(state).currentCount, 0);
+  }
+});
+
 test("readiness and Watchdog roll-ups do not create extra problems or flag idle broker settings", () => {
   const snapshot = {
     summary: { blocker_count: 4, warning_count: 8 },
