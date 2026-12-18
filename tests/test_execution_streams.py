@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 import urllib.error
@@ -25,6 +26,140 @@ from trading_runtime.realtime_feeds import FeedSubscription, KisWebSocketClosedB
 
 
 class ExecutionStreamTest(unittest.TestCase):
+    def _run_until_delays(self, broker: str, count: int):
+        manager = ExecutionStreamManager(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        manager._status[broker] = {"running": True, "connected": False}
+        stop = threading.Event()
+        delays = []
+
+        def retry(delay):
+            snapshot = manager.snapshot()["brokers"][broker]
+            self.assertFalse(snapshot["connected"])
+            self.assertNotIn("SENSITIVE", snapshot["lastError"])
+            delays.append(delay)
+            if len(delays) == count:
+                stop.set()
+
+        with patch.object(stop, "wait", side_effect=retry):
+            manager._run(broker, stop)
+        self.assertEqual(count, manager._status[broker]["reconnectCount"])
+        return delays
+
+    def test_reconnect_backoff_resets_on_confirmed_subscription_only(self):
+        reject = Mock()
+        reject.recv.return_value = json.dumps({"id": "request", "status": 401, "error": "SENSITIVE"})
+        accepted = Mock()
+        accepted.recv.side_effect = [
+            json.dumps({"id": "request", "status": 200, "result": {"subscriptionId": 0}}),
+            ConnectionResetError("SENSITIVE"),
+        ]
+        with (
+            patch.dict("os.environ", {"BINANCE_API_KEY": "stub", "BINANCE_API_SECRET": "stub"}),
+            patch.object(execution_stream_module, "binance_stream_subscription_params", return_value={}),
+            patch.object(execution_stream_module.uuid, "uuid4", return_value="request"),
+            patch("websocket.create_connection", side_effect=[
+                ConnectionRefusedError("SENSITIVE"), *([reject] * 6), accepted,
+            ]),
+        ):
+            self.assertEqual([2, 2, 4, 8, 16, 30, 30, 2], self._run_until_delays("binance", 8))
+        self.assertEqual(6, reject.close.call_count)
+        accepted.close.assert_called_once()
+
+    def test_explicit_broker_throttles_override_normal_backoff(self):
+        from websocket import WebSocketBadStatusException
+
+        def http(code, hint):
+            return urllib.error.HTTPError("https://example.invalid/", code, "SENSITIVE",
+                                          {"Retry-After": hint}, io.BytesIO())
+
+        with patch.object(execution_stream_module.time, "time", return_value=1_000):
+            for exc, delay in (
+                (http(429, "15"), 15),
+                (http(418, "Thu, 01 Jan 1970 00:17:50 GMT"), 70),
+                (http(429, "invalid"), 60),
+                (WebSocketBadStatusException("SENSITIVE", 429, resp_headers={"retry-after": "120"}), 120),
+            ):
+                with self.subTest(kind=type(exc).__name__, delay=delay):
+                    error, wait = execution_stream_module._stream_failure(exc)
+                    self.assertEqual(delay, wait)
+                    self.assertNotIn("SENSITIVE", error)
+                    if isinstance(exc, urllib.error.HTTPError):
+                        self.assertTrue(exc.closed)
+
+        for code in (418, 429):
+            with self.subTest(code=code):
+                socket = Mock()
+                socket.recv.return_value = json.dumps({
+                    "id": "request", "status": code,
+                    "error": {"msg": "SENSITIVE", "data": {"serverTime": 1_000_000, "retryAfter": 1_045_000}},
+                })
+                with (
+                    patch.dict("os.environ", {"BINANCE_API_KEY": "stub", "BINANCE_API_SECRET": "stub"}),
+                    patch.object(execution_stream_module, "binance_stream_subscription_params", return_value={}),
+                    patch.object(execution_stream_module.uuid, "uuid4", return_value="request"),
+                    patch("websocket.create_connection", return_value=socket),
+                ):
+                    self.assertEqual([45], self._run_until_delays("binance", 1))
+                socket.close.assert_called_once()
+
+    def test_broken_throttle_response_does_not_stop_reconnect_loop(self):
+        failure = urllib.error.HTTPError(
+            "https://example.invalid/", 429, "SENSITIVE", {"Retry-After": "27"}, io.BytesIO()
+        )
+        with (
+            patch.object(failure, "close", side_effect=OSError("SENSITIVE")),
+            patch.object(ExecutionStreamManager, "_run_binance_futures", side_effect=failure),
+        ):
+            self.assertEqual([27, 27], self._run_until_delays("binance-futures", 2))
+        failure.close()
+
+    def test_explicit_private_stream_rejection_is_not_a_healthy_connection(self):
+        for broker, frames in (
+            ("upbit", [{"error": {"name": "INVALID_AUTH", "message": "SENSITIVE"}}]),
+            ("kis", [
+                {"header": {"tr_id": "H0STCNI0"}, "body": {"rt_cd": "0"}},
+                {"header": {"tr_id": "H0GSCNI0"}, "body": {"rt_cd": "1", "msg1": "SENSITIVE"}},
+            ]),
+        ):
+            socket = Mock()
+            socket.recv.side_effect = [json.dumps(frame) for frame in frames] * 3
+            with (
+                self.subTest(broker=broker),
+                patch.dict("os.environ", {
+                    "KIS_APP_KEY": "stub", "KIS_APP_SECRET": "stub", "KIS_HTS_ID": "stub",
+                    "UPBIT_ACCESS_KEY": "stub", "UPBIT_SECRET_KEY": "stub",
+                }),
+                patch.object(execution_stream_module, "GLOBAL_KIS_WEBSOCKET_OWNERS") as owners,
+                patch.object(execution_stream_module, "GLOBAL_KIS_REST_LIMITERS"),
+                patch.object(execution_stream_module, "_open_authenticated_broker_request",
+                             side_effect=lambda *a, **kw: io.BytesIO(b'{"approval_key":"test"}')),
+                patch("websocket.create_connection", return_value=socket),
+            ):
+                self.assertEqual([2, 2, 4], self._run_until_delays(broker, 3))
+                self.assertEqual(3 * len(frames), socket.recv.call_count)
+                self.assertEqual(3, socket.close.call_count)
+                self.assertEqual(3 if broker == "kis" else 0, owners.release.call_count)
+
+    def test_stop_interrupts_extended_private_stream_backoff(self):
+        from websocket import WebSocketBadStatusException
+
+        manager = ExecutionStreamManager(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        with (
+            patch.dict("os.environ", {"UPBIT_ACCESS_KEY": "stub", "UPBIT_SECRET_KEY": "stub"}),
+            patch("websocket.create_connection", side_effect=WebSocketBadStatusException(
+                "SENSITIVE", 429, resp_headers={"retry-after": "180"}
+            )) as create,
+        ):
+            manager.start(["upbit"])
+            try:
+                deadline = time.monotonic() + 3
+                while not manager.snapshot()["brokers"]["upbit"]["reconnectCount"] and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertIn("429", manager.snapshot()["brokers"]["upbit"]["lastError"])
+            finally:
+                self.assertFalse(manager.stop(timeout=2)["running"])
+            create.assert_called_once()
+
     def test_full_queue_keeps_the_first_fill_and_accepts_exact_retransmission(self) -> None:
         manager = ExecutionStreamManager(Path(self.enterContext(tempfile.TemporaryDirectory())))
         rows = [{"event_id": str(i)} for i in range(1000)]

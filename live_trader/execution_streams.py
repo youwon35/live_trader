@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from contextlib import suppress
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 import json
@@ -27,6 +29,69 @@ from trading_runtime.kis_websocket_owner import GLOBAL_KIS_WEBSOCKET_OWNERS
 _AUTHENTICATED_HTTP_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BINANCE_FUTURES_PRIVATE_REST_BASE = "https://fapi.binance.com"
 _BINANCE_FUTURES_PRIVATE_STREAM_BASE = "wss://fstream.binance.com/ws"
+_RECONNECT_DELAYS = (2.0, 2.0, 4.0, 8.0, 16.0, 30.0)
+
+
+class _StreamRejected(RuntimeError):
+    """Local diagnostic only. Never retain a broker's response body."""
+
+    def __init__(self, message: str, *, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _retry_after_header(headers: Any) -> float:
+    """Retry-After on HTTP errors and websocket-client handshake failures."""
+    try:
+        value = next((str(v).strip() for k, v in headers.items() if str(k).lower() == "retry-after"), "")
+        if not value:
+            return 0.0
+        if value.isdecimal():
+            seconds = float(value)
+        else:
+            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+    except (AttributeError, ValueError, TypeError, OverflowError, OSError):
+        return 0.0
+    return seconds if 0 < seconds <= threading.TIMEOUT_MAX else 0.0
+
+
+def _stream_failure(exc: Exception) -> tuple[str, float]:
+    # HTTP/WS exceptions may include headers, signed parameters or the response body.
+    if isinstance(exc, _StreamRejected):
+        return str(exc), exc.retry_after
+    if isinstance(exc, urllib.error.HTTPError):
+        code, headers = exc.code, exc.headers
+        # Closing a broken response must not kill the supervisor before it
+        # can publish the disconnected state and respect the retry deadline.
+        with suppress(OSError):
+            exc.close()
+    else:
+        code = getattr(exc, "status_code", None)
+        headers = getattr(exc, "resp_headers", None)
+    if code in (418, 429, "418", "429"):
+        return f"Private stream rate limit ({code})", _retry_after_header(headers) or 60.0
+    return f"{type(exc).__name__}: private stream connection or subscription failed", 0.0
+
+
+def _check_binance_throttle(payload: dict[str, Any]) -> None:
+    # Binance WS retryAfter is an epoch timestamp in milliseconds, not the
+    # delay in seconds carried by the HTTP Retry-After header.
+    status = payload.get("status")
+    if status not in (418, 429, "418", "429"):
+        return
+    error = payload.get("error")
+    data = error.get("data") if isinstance(error, dict) else None
+    data = data if isinstance(data, dict) else {}
+    try:
+        retry_at = float(data.get("retryAfter", payload.get("retryAfter")))
+        server_ms = float(data.get("serverTime") or binance_timestamp_ms())
+        delay = (retry_at - server_ms) / 1000.0
+    except (ValueError, TypeError, OverflowError):
+        delay = 0.0
+    raise _StreamRejected(
+        f"Binance private stream rate limit ({status})",
+        retry_after=delay if 0 < delay <= threading.TIMEOUT_MAX else 60.0,
+    )
 
 
 class _AuthenticatedBrokerNoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -508,6 +573,7 @@ class ExecutionStreamManager:
             "upbit": deque(maxlen=1000),
         }
         self._status: dict[str, dict[str, Any]] = {}
+        self._retry_reset_at: dict[str, float] = {}
         # Optional and fail-closed.  Ordinary Binance stream consumers retain
         # their existing queue/audit behavior when no functional bridge is
         # provided; the continuous functional lane never infers proof from
@@ -712,12 +778,14 @@ class ExecutionStreamManager:
             }
 
     def _run(self, broker_id: str, stop_event: threading.Event) -> None:
+        failures = 0
         while not stop_event.is_set():
             # Don't read a new socket over a report still awaiting handoff.
             with self._queue_space:
                 if broker_id in self._in_flight:
                     self._queue_space.wait(timeout=1.0)
                     continue
+                self._retry_reset_at.pop(broker_id, None)
             try:
                 if broker_id == "upbit":
                     self._run_upbit(stop_event)
@@ -728,12 +796,16 @@ class ExecutionStreamManager:
                 else:
                     self._run_kis(stop_event)
             except Exception as exc:  # process boundary; status is deliberately credential-free.
+                message, minimum_wait = _stream_failure(exc)
                 with self._lock:
+                    if time.monotonic() >= self._retry_reset_at.pop(broker_id, math.inf):
+                        failures = 0
                     status = self._status[broker_id]
                     status["connected"] = False
-                    status["lastError"] = f"{type(exc).__name__}: {exc}"[:500]
+                    status["lastError"] = message
                     status["reconnectCount"] = int(status.get("reconnectCount") or 0) + 1
-                stop_event.wait(2.0)
+                stop_event.wait(max(minimum_wait, _RECONNECT_DELAYS[failures]))
+                failures = min(failures + 1, len(_RECONNECT_DELAYS) - 1)
         with self._lock:
             status = self._status.get(broker_id)
             if status is not None:
@@ -746,7 +818,7 @@ class ExecutionStreamManager:
         access_key = os.getenv("UPBIT_ACCESS_KEY", "").strip()
         secret_key = os.getenv("UPBIT_SECRET_KEY", "").strip()
         if not access_key or not secret_key:
-            raise RuntimeError("Upbit private stream credentials missing")
+            raise _StreamRejected("Upbit private stream credentials missing")
         token = upbit_websocket_token(access_key, secret_key)
         socket = websocket.create_connection(
             "wss://api.upbit.com/websocket/v1/private",
@@ -757,6 +829,9 @@ class ExecutionStreamManager:
             socket.send(json.dumps([{"ticket": f"live-trader-{uuid.uuid4()}"}, {"type": "myOrder"}, {"format": "DEFAULT"}]))
             with self._lock:
                 self._status["upbit"].update({"connected": True, "lastError": ""})
+                # Idle private streams may receive no order events. A stable
+                # connection also earns a reset, an immediately closed one does not.
+                self._retry_reset_at["upbit"] = time.monotonic() + 60
             while not stop_event.is_set():
                 try:
                     raw = socket.recv()
@@ -766,6 +841,8 @@ class ExecutionStreamManager:
                         continue
                     raise
                 payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                if isinstance(payload, dict) and payload.get("error") is not None:
+                    raise _StreamRejected("Upbit private stream subscription failed")
                 event = parse_upbit_my_order(payload)
                 if event:
                     self._record("upbit", event)
@@ -778,7 +855,7 @@ class ExecutionStreamManager:
         api_key = os.getenv("BINANCE_API_KEY", "").strip()
         api_secret = os.getenv("BINANCE_API_SECRET", "").strip()
         if not api_key or not api_secret:
-            raise RuntimeError("Binance private stream credentials missing")
+            raise _StreamRejected("Binance private stream credentials missing")
         bridge = self._binance_functional_stream_bridge
         # The functional journal's continuity SLA is five seconds.  A
         # 20-second blocking recv would hide a half-open socket far too long;
@@ -875,6 +952,7 @@ class ExecutionStreamManager:
                     raise
                 try:
                     payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    _check_binance_throttle(payload)
                     if terminal_sent_id and payload.get("id") == terminal_sent_id:
                         status = int(payload.get("status") or 0)
                         result = payload.get("result")
@@ -917,19 +995,9 @@ class ExecutionStreamManager:
                         pass
                     elif payload.get("id") == request_id:
                         status = int(payload.get("status") or 0)
-                        if bridge is None:
-                            if status >= 400:
-                                raise RuntimeError(
-                                    "Binance user stream subscription failed: "
-                                    f"{payload.get('error') or payload.get('status')}"
-                                )
-                            continue
                         if status != 200:
-                            raise RuntimeError(
-                                "Binance user stream subscription failed: "
-                                f"{payload.get('error') or payload.get('status')}"
-                            )
-                        if subscription_confirmed:
+                            raise _StreamRejected("Binance user stream subscription failed")
+                        if bridge is not None and subscription_confirmed:
                             raise RuntimeError(
                                 "duplicate Binance user stream subscription ACK"
                             )
@@ -937,6 +1005,7 @@ class ExecutionStreamManager:
                             bridge.on_subscription_confirmed()
                         subscription_confirmed = True
                         with self._lock:
+                            self._retry_reset_at["binance"] = 0.0
                             self._status["binance"].update(
                                 {"connected": True, "lastError": ""}
                             )
@@ -1002,9 +1071,7 @@ class ExecutionStreamManager:
 
         api_key = os.getenv("BINANCE_API_KEY", "").strip()
         if not api_key:
-            raise RuntimeError(
-                "Binance Futures private stream credentials missing"
-            )
+            raise _StreamRejected("Binance Futures private stream credentials missing")
         base_url = (
             os.getenv("BINANCE_FUTURES_BASE_URL", "").strip()
             or _BINANCE_FUTURES_PRIVATE_REST_BASE
@@ -1049,6 +1116,7 @@ class ExecutionStreamManager:
             self._status["binance-futures"].update(
                 {"connected": True, "lastError": ""}
             )
+            self._retry_reset_at["binance-futures"] = time.monotonic() + 60
         try:
             while not stop_event.is_set():
                 if time.monotonic() - last_keepalive >= 30 * 60:
@@ -1105,7 +1173,7 @@ class ExecutionStreamManager:
         app_secret = os.getenv("KIS_APP_SECRET", "").strip()
         hts_id = os.getenv("KIS_HTS_ID", "").strip()
         if not app_key or not app_secret or not hts_id:
-            raise RuntimeError("KIS private stream credentials/HTS ID missing")
+            raise _StreamRejected("KIS private stream credentials/HTS ID missing")
         account_id = (
             f"{os.getenv('KIS_ACCOUNT_NO', '').strip()}-"
             f"{os.getenv('KIS_ACCOUNT_PRODUCT_CODE', '').strip()}"
@@ -1137,8 +1205,9 @@ class ExecutionStreamManager:
                 approval = json.loads(response.read().decode())
             approval_key = str(approval.get("approval_key") or "") if isinstance(approval, dict) else ""
             if not approval_key:
-                raise RuntimeError("KIS private stream approval failed")
+                raise _StreamRejected("KIS private stream approval failed")
             socket = websocket.create_connection("ws://ops.koreainvestment.com:21000/tryitout", timeout=20)
+            pending = {"H0STCNI0", "H0GSCNI0"}
             for tr_id in ("H0STCNI0", "H0GSCNI0"):
                 socket.send(json.dumps({
                     "header": {"approval_key": approval_key, "custtype": "P", "tr_type": "1", "content-type": "utf-8"},
@@ -1163,6 +1232,13 @@ class ExecutionStreamManager:
                     header = payload.get("header") if isinstance(payload, dict) else {}
                     body = payload.get("body") if isinstance(payload, dict) else {}
                     tr_id = str(header.get("tr_id") or "") if isinstance(header, dict) else ""
+                    if tr_id in ("H0STCNI0", "H0GSCNI0") and isinstance(body, dict) and "rt_cd" in body:
+                        if str(body["rt_cd"]) != "0":
+                            raise _StreamRejected("KIS private stream subscription failed")
+                        pending.discard(tr_id)
+                        if not pending:
+                            with self._lock:
+                                self._retry_reset_at["kis"] = 0.0
                     output = body.get("output") if isinstance(body, dict) else {}
                     if isinstance(output, dict) and output.get("key") and output.get("iv"):
                         aes[tr_id] = (str(output["key"]), str(output["iv"]))
@@ -1233,6 +1309,8 @@ class ExecutionStreamManager:
                 },
             )
             status["lastEventAt"] = str(event.get("occurred_at") or "")
+            if status.get("connected"):
+                self._retry_reset_at[broker_id] = 0.0
             try:
                 self._write_audit(event)
             except (OSError, TypeError, ValueError):
