@@ -450,6 +450,41 @@ class OperationalGovernanceStoreTests(unittest.TestCase):
         self.assertEqual(integrity["counts"]["incidents"], 1)
         self.assertEqual(integrity["counts"]["incidentEvents"], 3)
 
+    def test_empty_recovery_heartbeat_never_hides_new_evidence_or_operator_actions(self):
+        incident, _ = self.store.open_incident(
+            code="RECONCILIATION_BLOCKED", scope_type="GLOBAL", scope_id="global",
+            severity="ERROR", actor="live_trader.runtime", occurred_at=NOW,
+        )
+
+        def observe(seconds, *, retry=True, reason="lookup", severity="ERROR"):
+            return self.store.append_incident_event(
+                incident.incident_id, event_type="INCIDENT_OBSERVED",
+                actor="live_trader.runtime", severity=severity, recovery_poll=retry,
+                evidence_hash=digest(reason), payload={"title": "same count"},
+                occurred_at=NOW + timedelta(seconds=seconds),
+            )
+
+        first = observe(1)
+        self.assertEqual(2, first.sequence)
+        self.assertEqual(first, observe(300))
+        self.assertEqual(3, observe(301).sequence)
+        self.assertEqual(4, observe(302, reason="other account").sequence)
+        self.assertEqual(5, observe(303, reason="other account", retry=False).sequence)
+        self.assertEqual(6, observe(304, reason="other account", severity="CRITICAL").sequence)
+        self.store.transition_incident(
+            incident.incident_id, state="ACKNOWLEDGED", actor="operator",
+            occurred_at=NOW + timedelta(seconds=305),
+        )
+        observed = observe(306, reason="other account", severity="CRITICAL")
+        self.assertEqual(8, observed.sequence)
+        self.assertEqual("ACKNOWLEDGED", observed.state)
+        self.store.resolve_incident(
+            incident.incident_id, actor="operator", occurred_at=NOW + timedelta(seconds=307),
+        )
+        with self.assertRaisesRegex(ValueError, "terminal"):
+            observe(308)
+        self.assertTrue(self.store.verify_integrity()["ok"])
+
     def test_latest_incident_display_reads_one_event_and_preserves_full_history(self) -> None:
         incident, _ = self.store.open_incident(
             code="ACCOUNT_OBSERVATION_FAILED",

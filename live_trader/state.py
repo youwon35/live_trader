@@ -11602,6 +11602,7 @@ def sync_operational_incident(
     impact: str,
     scope_type: str = "GLOBAL",
     scope_id: str = "global",
+    recovery_failure: dict[str, Any] | None = None,
 ) -> None:
     """Dual-write operational failures without letting incident I/O stop trading."""
 
@@ -11622,13 +11623,25 @@ def sync_operational_incident(
         payload = {"title": title, "detail": detail, "impact": impact}
         if active:
             if existing is not None:
+                evidence = governance_sha256(payload)
+                if recovery_failure:
+                    try:
+                        # Keep raw account/error details out of the incident.
+                        evidence = governance_sha256({
+                            "payload": payload,
+                            "accountRevision": STATE.get("account_configuration_revision"),
+                            "failure": recovery_failure,
+                        })
+                    except (TypeError, ValueError):
+                        recovery_failure = None
                 OPERATIONAL_GOVERNANCE.append_incident_event(
                     existing.incident_id,
                     event_type="INCIDENT_OBSERVED",
                     actor="live_trader.runtime",
                     severity=severity,
-                    evidence_hash=governance_sha256(payload),
+                    evidence_hash=evidence,
                     payload=payload,
+                    recovery_poll=bool(recovery_failure),
                 )
             else:
                 OPERATIONAL_GOVERNANCE.open_incident(
@@ -12332,6 +12345,7 @@ def _set_mode_serialized(mode: str) -> dict[str, Any]:
 def cancel_working_orders_for_kill_switch(
     *,
     kis_truth: dict[str, Any] | None = None,
+    recovery_retry: str = "",
 ) -> dict[str, Any]:
     """Request cancellation of known working orders without creating exits.
 
@@ -12522,6 +12536,16 @@ def cancel_working_orders_for_kill_switch(
     )
     sync_operational_incident(
         code="KILL_CANCEL_INCOMPLETE",
+        recovery_failure=(
+            {"retry": recovery_retry, "failure": summary,
+             "truth": {k: v for k, v in kis_truth.items() if k not in {"lastAttemptAt", "ageSeconds"}}}
+            if recovery_retry and not candidates and not uncovered_official_working
+            and not kis_truth_authoritative and not kis_truth.get("orders")
+            and not kis_truth.get("workingOrders") and not kis_truth.get("unmatchedWorkingOrders")
+            and not summary["kis_official_working_count"] and not summary["kis_unmatched_working_count"]
+            and summary["kis_order_truth_error"] and len(results) == 1
+            and results[0].get("status") == "order_truth_unavailable" else None
+        ),
         active=not cleanup_complete,
         severity="CRITICAL",
         title="Kill Switch 미체결 취소 미완료",
@@ -13385,7 +13409,7 @@ def consume_safety_confirmation(
     )
 
 
-def _apply_durable_emergency_stop_recovery() -> dict[str, Any]:
+def _apply_durable_emergency_stop_recovery(*, recovery_retry: bool = False) -> dict[str, Any]:
     """Apply an API-independent Kill latch after server/runtime recovery.
 
     The native bridge can persist Kill while the HTTP API thread is down. On
@@ -13461,8 +13485,12 @@ def _apply_durable_emergency_stop_recovery() -> dict[str, Any]:
     # exact cancel boundaries, or reconciliation acquire their own canonical
     # locks.  The generation CAS above proves which durable Kill owns this
     # cleanup attempt; every later exact socket edge rechecks the latch.
+    retry_options = (
+        {"recovery_retry": kill_generation} if kill_generation and recovery_retry else {}
+    )
     order_truth_refresh = refresh_kis_order_truth_for_kill_switch()
     cancellation = cancel_working_orders_for_kill_switch(
+        **retry_options,
         kis_truth=(
             order_truth_refresh.get("truth")
             if isinstance(order_truth_refresh.get("truth"), dict)
@@ -13475,6 +13503,7 @@ def _apply_durable_emergency_stop_recovery() -> dict[str, Any]:
     )
     try:
         reconciliation = _run_reconciliation_without_public_fence(
+            **retry_options,
             refresh_brokers=True,
             include_snapshot=False,
         )
@@ -13618,7 +13647,10 @@ def recover_durable_emergency_stop() -> dict[str, Any]:
         # The lock remains held through all side effects, so concurrent API
         # reconnect/snapshot requests cannot duplicate broker polling,
         # cancellation, Telegram, or durable audit evidence.
-        outcome = _apply_durable_emergency_stop_recovery()
+        if revision == DURABLE_EMERGENCY_RECOVERY_ATTEMPT_REVISION:
+            outcome = _apply_durable_emergency_stop_recovery(recovery_retry=True)
+        else:
+            outcome = _apply_durable_emergency_stop_recovery()
         DURABLE_EMERGENCY_RECOVERY_ATTEMPT_REVISION = revision
         DURABLE_EMERGENCY_RECOVERY_LAST_ATTEMPT_MONOTONIC = time.monotonic()
         outcome_class = "success" if outcome.get("ok") is True else "failure"
@@ -19693,12 +19725,38 @@ def refresh_upbit_smoke_order() -> dict[str, Any]:
     return {"ok": True, "reason": detail_text, "order": dict(STATE["upbit_smoke_order"]), "snapshot": snapshot()}
 
 
+def _empty_recovery_failure(
+    revision: str, data: dict[str, Any], report: dict[str, Any], truth: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Only coalesce complete lookup failures with no positions or account results."""
+    summary = report.get("summary") or {}
+    if (
+        not revision or not data.get("errors") or not report.get("accounts")
+        or report.get("positions") != [] or summary.get("mismatch_count") != 0
+        or summary.get("api_required_count") != len(report["accounts"])
+        or any(data.get(k) != [] for k in (
+            "accounts", "positions", "successful_account_brokers", "successful_position_brokers",
+        ))
+        or data.get("position_observations") != {} or data.get("account_observations") != {}
+        or truth.get("lines") != [] or truth.get("newEntriesBlocked") is not True
+    ):
+        return None
+    return {
+        "retry": revision,
+        "lookup": {k: v for k, v in data.items() if k != "fetched_at"},
+        "summary": {k: v for k, v in summary.items() if k != "last_run"},
+        "accounts": report["accounts"],
+        "truth": {k: v for k, v in truth.items() if k not in {"checkedAt", "contentHash"}},
+    }
+
+
 def _run_reconciliation_without_public_fence(
     *,
     refresh_brokers: bool = True,
     include_snapshot: bool = True,
     display_only: bool = False,
     reconcile_stopped_owners: bool = False,
+    recovery_retry: str = "",
 ) -> dict[str, Any]:
     STATE["reconciliation_last_run"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     broker_data = (
@@ -19744,6 +19802,10 @@ def _run_reconciliation_without_public_fence(
     )
     sync_operational_incident(
         code="RECONCILIATION_BLOCKED",
+        recovery_failure=(
+            _empty_recovery_failure(recovery_retry, broker_data, reconciliation, broker_truth)
+            if recovery_retry else None
+        ),
         active=reconciliation_blocked,
         severity=(
             "CRITICAL"

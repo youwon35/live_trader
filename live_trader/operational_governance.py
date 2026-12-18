@@ -1738,6 +1738,7 @@ class OperationalGovernanceStore:
         evidence_hash: str = "",
         payload: Mapping[str, Any] | None = None,
         occurred_at: datetime | str | None = None,
+        recovery_poll: bool = False,
     ) -> IncidentEvent:
         current_time = self._now(occurred_at)
         with self._transaction() as connection:
@@ -1746,6 +1747,31 @@ class OperationalGovernanceStore:
                 raise ValueError("incident not found")
             if incident.state == "RESOLVED":
                 raise ValueError("resolved incidents are terminal")
+            # A failed, empty automatic recovery poll is a heartbeat. Compare
+            # inside the writer transaction so an intervening operator action,
+            # severity change or new observation always starts a fresh record.
+            if (
+                recovery_poll and event_type == "INCIDENT_OBSERVED"
+                and actor == "live_trader.runtime" and evidence_hash
+                and incident.code in {"KILL_CANCEL_INCOMPLETE", "RECONCILIATION_BLOCKED"}
+            ):
+                row = connection.execute(
+                    "SELECT * FROM live_incident_events WHERE incident_id = ? "
+                    "ORDER BY sequence DESC LIMIT 1",
+                    (incident_id,),
+                ).fetchone()
+                if row is not None:
+                    previous = self._incident_event_from_row(row)
+                    if (
+                        previous.event_type == event_type and previous.actor == actor
+                        and previous.state == incident.state and previous.severity == severity
+                        and previous.payload == payload and previous.evidence_hash == evidence_hash
+                        and timedelta(0) <= (
+                            _parse_utc(current_time, "current_time")
+                            - _parse_utc(previous.occurred_at, "previous_occurred_at")
+                        ) < timedelta(minutes=5)
+                    ):
+                        return previous
             return self._append_incident_event_conn(
                 connection,
                 incident.incident_id,

@@ -160,6 +160,31 @@ class LiveSafetyCompletionTests(unittest.TestCase):
         self.assertFalse(first["emergency_stop_recovery"]["ok"])
         self.assertTrue(second["emergency_stop_recovery"]["ok"])
 
+    def test_recovery_poll_distinguishes_equal_counts_and_rejects_partial_data(self):
+        data = {
+            "errors": [{"broker_id": "a", "detail": "offline"}],
+            "accounts": [], "positions": [], "account_review_scopes": {},
+            "successful_account_brokers": [], "successful_position_brokers": [],
+            "position_observations": {}, "account_observations": {},
+        }
+        report = {
+            "summary": {"mismatch_count": 0, "api_required_count": 1},
+            "positions": [], "accounts": [{"currency": "KRW"}],
+        }
+        truth = {"lines": [], "newEntriesBlocked": True}
+        failure = state._empty_recovery_failure
+        key = failure("r1", data, report, truth)
+        self.assertIsNotNone(key)
+        self.assertIsNone(failure("", data, report, truth))
+        self.assertEqual(key, failure("r1", dict(data, fetched_at="later"), report, truth))
+        self.assertNotEqual(key, failure("r2", data, report, truth))
+        self.assertNotEqual(key, failure("r1", data, dict(report, accounts=[{"currency": "USD"}]), truth))
+        self.assertNotEqual(key, failure("r1", dict(data, errors=[{"broker_id": "b"}]), report, truth))
+        for field in ("accounts", "positions", "successful_account_brokers", "successful_position_brokers"):
+            self.assertIsNone(failure("r1", {**data, field: ["a"]}, report, truth))
+        self.assertIsNone(failure("r1", data, dict(report, positions=[{"quantity": 1}]), truth))
+        self.assertIsNone(failure("r1", data, report, dict(truth, lines=["trade"])))
+
     def test_reconciliation_incident_tracks_block_and_recovery(self) -> None:
         blocked_summary = {
             "status": "fail",
