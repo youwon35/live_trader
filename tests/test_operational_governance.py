@@ -492,6 +492,64 @@ class OperationalGovernanceStoreTests(unittest.TestCase):
         self.assertTrue(workspace["integrity"]["ok"], workspace["integrity"]["issues"])
         self.assertEqual(workspace["integrity"]["counts"]["incidentEvents"], 41)
 
+    def test_integrity_streams_all_rows_and_reports_invalid_events_in_order(self) -> None:
+        for deployment in ("beta", "alpha"):
+            manifest = self.create_manifest(deployment_id=deployment)
+            snapshot = self.create_pass_preflight(manifest)
+            session = self.create_running_live_session(manifest, snapshot)
+            incident, _ = self.store.open_incident(
+                code="OBSERVATION_FAILED",
+                scope_type="SESSION",
+                scope_id=session.session_id,
+                severity="WARNING",
+                actor="observer",
+            )
+            self.store.append_incident_event(
+                incident.incident_id, event_type="INCIDENT_OBSERVED", actor="observer",
+            )
+        counts = {
+            "deploymentManifests": 2, "preflightSnapshots": 2,
+            "runtimeSessions": 2, "runtimeEvents": 6,
+            "incidents": 2, "incidentEvents": 4,
+        }
+        healthy = {"ok": True, "issues": [], "counts": counts}
+        self.assertEqual(self.store.verify_integrity(), healthy)
+
+        class StreamingCursor(sqlite3.Cursor):
+            def fetchall(self):
+                raise AssertionError("integrity must not materialize the entire history")
+
+        class StreamingConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                return self.cursor(factory=StreamingCursor).execute(sql, parameters)
+
+        # Corrupt only the rows delivered to the verifier. The underlying
+        # append-only history must remain intact for the next read.
+        def corrupt_row(cursor, values):
+            row = sqlite3.Row(cursor, values)
+            if "sequence" not in row.keys():
+                return row
+            data = dict(row)
+            if data.get("session_id") == session.session_id and data["sequence"] == 2:
+                data["actor"] = "altered"
+            if data.get("incident_id") == incident.incident_id and data["sequence"] == 1:
+                data["payload_json"] = "{"
+            return data
+
+        connection = sqlite3.connect(self.database_path, factory=StreamingConnection)
+        connection.row_factory = corrupt_row
+        with patch.object(self.store, "_connect", return_value=connection):
+            result = self.store.verify_integrity()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["counts"], counts)
+        self.assertEqual(result["issues"], [
+            f"runtime:{session.session_id}:2:event-hash-mismatch",
+            f"incident:{incident.incident_id}:1:payload-json",
+            f"incident:{incident.incident_id}:2:sequence-gap",
+            f"incident:{incident.incident_id}:2:previous-hash-mismatch",
+        ])
+        self.assertEqual(self.store.verify_integrity(), healthy)
+
     def test_monitor_session_does_not_require_preflight(self) -> None:
         manifest = self.create_manifest()
         session = self.store.create_runtime_session(

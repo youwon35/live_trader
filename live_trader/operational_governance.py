@@ -2069,35 +2069,40 @@ class OperationalGovernanceStore:
             "incidentEvents": 0,
         }
         with closing(self._connect()) as connection:
+            # Snapshot reads must verify the entire append-only history, but
+            # need only the previous valid link of each ordered chain.
             manifest_rows = connection.execute(
                 "SELECT deployment_id, revision, manifest_hash, previous_manifest_hash, "
                 "payload_json FROM live_deployment_manifests "
                 "ORDER BY deployment_id, revision"
-            ).fetchall()
-            previous_by_deployment: dict[str, str] = {}
-            revision_by_deployment: dict[str, int] = {}
+            )
+            previous_deployment = None
+            expected_revision = 1
+            expected_previous = ""
             for row in manifest_rows:
                 counts["deploymentManifests"] += 1
                 deployment_id = str(row["deployment_id"])
+                if deployment_id != previous_deployment:
+                    previous_deployment = deployment_id
+                    expected_revision = 1
+                    expected_previous = ""
                 try:
                     manifest = DeploymentManifest.from_dict(json.loads(str(row["payload_json"])))
                 except (ValueError, json.JSONDecodeError) as exc:
                     issues.append(f"deployment:{deployment_id}:{row['revision']}:{exc}")
                     continue
-                expected_revision = revision_by_deployment.get(deployment_id, 0) + 1
-                expected_previous = previous_by_deployment.get(deployment_id, "")
                 if manifest.revision != expected_revision:
                     issues.append(f"deployment:{deployment_id}:revision-gap")
                 if manifest.previous_manifest_hash != expected_previous:
                     issues.append(f"deployment:{deployment_id}:previous-hash-mismatch")
                 if manifest.manifest_hash != str(row["manifest_hash"]):
                     issues.append(f"deployment:{deployment_id}:row-hash-mismatch")
-                revision_by_deployment[deployment_id] = manifest.revision
-                previous_by_deployment[deployment_id] = manifest.manifest_hash
+                expected_revision = manifest.revision + 1
+                expected_previous = manifest.manifest_hash
 
             for row in connection.execute(
                 "SELECT snapshot_id, snapshot_hash, payload_json FROM live_preflight_snapshots"
-            ).fetchall():
+            ):
                 counts["preflightSnapshots"] += 1
                 try:
                     snapshot = PreflightSnapshot.from_dict(json.loads(str(row["payload_json"])))
@@ -2111,9 +2116,8 @@ class OperationalGovernanceStore:
             )
             runtime_rows = connection.execute(
                 "SELECT * FROM live_runtime_events ORDER BY session_id, sequence"
-            ).fetchall()
-            counts["runtimeEvents"] = len(runtime_rows)
-            self._verify_event_rows(
+            )
+            counts["runtimeEvents"] = self._verify_event_rows(
                 runtime_rows,
                 entity_key="session_id",
                 schema_version=RUNTIME_EVENT_SCHEMA_VERSION,
@@ -2127,9 +2131,8 @@ class OperationalGovernanceStore:
             )
             incident_rows = connection.execute(
                 "SELECT * FROM live_incident_events ORDER BY incident_id, sequence"
-            ).fetchall()
-            counts["incidentEvents"] = len(incident_rows)
-            self._verify_event_rows(
+            )
+            counts["incidentEvents"] = self._verify_event_rows(
                 incident_rows,
                 entity_key="incident_id",
                 schema_version=INCIDENT_EVENT_SCHEMA_VERSION,
@@ -2148,14 +2151,20 @@ class OperationalGovernanceStore:
         state_key: str,
         issues: list[str],
         label: str,
-    ) -> None:
-        previous_by_entity: dict[str, str] = {}
-        sequence_by_entity: dict[str, int] = {}
+    ) -> int:
+        """Verify rows ordered by entity and sequence, counting invalid rows too."""
+        count = 0
+        previous_entity = None
+        expected_sequence = 1
+        expected_previous = ""
         for row in rows:
+            count += 1
             entity_id = str(row[entity_key])
+            if entity_id != previous_entity:
+                previous_entity = entity_id
+                expected_sequence = 1
+                expected_previous = ""
             sequence = int(row["sequence"])
-            expected_sequence = sequence_by_entity.get(entity_id, 0) + 1
-            expected_previous = previous_by_entity.get(entity_id, "")
             try:
                 payload = json.loads(str(row["payload_json"] or "{}"))
             except json.JSONDecodeError:
@@ -2182,8 +2191,9 @@ class OperationalGovernanceStore:
                 issues.append(f"{label}:{entity_id}:{sequence}:previous-hash-mismatch")
             if stable_sha256(base) != str(row["event_hash"]):
                 issues.append(f"{label}:{entity_id}:{sequence}:event-hash-mismatch")
-            sequence_by_entity[entity_id] = sequence
-            previous_by_entity[entity_id] = str(row["event_hash"])
+            expected_sequence = sequence + 1
+            expected_previous = str(row["event_hash"])
+        return count
 
 
 __all__ = [
