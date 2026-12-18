@@ -15,7 +15,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from trading_runtime.kis_token_lifetime import token_deadline, token_http_error, token_rejected
+from trading_runtime.request_opener import release_handlers
 
 from trading_runtime.public_request_manager import (
     public_request_policy, shared_public_json, critical_request_scope, background_request_slot,
@@ -115,7 +117,26 @@ class ReadOnlyTransport:
         self.events = []
         self._event_lock = threading.Lock()
         self._public_receipts = threading.local()
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self._opener = None
+        self._opener_lock = threading.Lock()
+
+    @property
+    def opener(self):
+        # Many account polls end before an HTTP read is needed. Keep one
+        # private director per transport and detach its handler cycles when
+        # the transport dies, without retaining the transport in the finalizer.
+        with self._opener_lock:
+            if self._opener is None:
+                director = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+                weakref.finalize(self, release_handlers, director)
+                self._opener = director
+            return self._opener
+
+    @opener.setter
+    def opener(self, value):
+        # An injected director is owned by the caller.
+        with self._opener_lock:
+            self._opener = value
 
     def _record_event(self, event):
         # Diagnostic trace only. Do not retain an unbounded list in a polling session.

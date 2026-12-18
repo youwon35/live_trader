@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlencode, urlsplit
 
 from trading_runtime.kis_token_lifetime import token_deadline, token_rejected
+from trading_runtime.request_opener import open_once
 
 from .functional_test_workspace import kis_account_binding_id
 from .operational_governance import stable_sha256
@@ -305,7 +306,7 @@ def _owned_no_redirect_json_request(
     )
     opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with opener.open(request, timeout=timeout_seconds) as response:
+        with open_once(opener, request, timeout=timeout_seconds) as response:
             effective_url = str(response.geturl())
             if not hmac.compare_digest(effective_url, url):
                 raise KisDomesticFunctionalGetBlocked(
