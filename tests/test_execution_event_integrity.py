@@ -335,6 +335,57 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
             self.assertAlmostEqual(0.01, managed.fee)
             self.assertTrue(state.LIVE_OMS.verify_event_chain(managed.order_id))
 
+    def test_uncommitted_stream_fill_survives_a_write_error_without_broker_replay(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger = ProgramLedger(directory / "local.sqlite")
+        row = order()
+        ledger.checkpoint_order_dispatch(row)
+        streams = state.ExecutionStreamManager(directory)
+        self.enterContext(patch.object(state, "_ENTRY_GAP_REVISION", 0))
+        self.enterContext(patch.object(state, "LIVE_EXECUTION_STREAMS", streams))
+        self.enterContext(patch.object(state, "PROGRAM_LEDGER", ledger))
+        self.enterContext(patch.object(state, "ORDER_DIAGNOSTICS", None))
+        self.enterContext(patch.object(state, "record_new_execution_traces"))
+        self.enterContext(patch.object(state, "notify_new_live_fills", return_value=0))
+        self.enterContext(patch.object(state, "automatic_live_promotion_sweep", return_value=[]))
+        self.enterContext(patch.object(state, "append_audit"))
+        fake = self.enterContext(patch.object(state, "LiveBrokerRouter")).return_value
+        fake.poll_execution_events.return_value = dict(broker_id="binance", accounts=[], positions=[], events=[])
+        state.STATE.update(orders=[row], new_entries_blocked=False, manual_new_entries_blocked=False,
+                           execution_events={}, program_ledger={})
+
+        def poll():
+            return state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
+
+        partial = report("PARTIALLY_FILLED", units=1)
+        final = report("FILLED", units=1, trade=4)
+        streams._record("binance", partial)
+        with patch.object(ledger, "record_execution_events", side_effect=sqlite3.OperationalError("locked")):
+            for _ in range(2):
+                with self.assertRaises(sqlite3.OperationalError):
+                    poll()
+                self.assertEqual([], ledger.execution_event_rows())
+                self.assertEqual("acknowledged", row["state"])
+                self.assertEqual(1, streams.snapshot()["brokers"]["binance"]["queuedEvents"])
+                self.assertTrue(streams.has_queue_gap())
+                self.assertTrue(state.STATE["new_entries_blocked"])
+                self.assertEqual("UNVERIFIED", state.STATE["execution_events"]["read_coverage"]["binance"]["coverage"])
+        with patch("live_trader.account_profiles.account_observation_scopes", return_value={"binance": "different"}):
+            self.assertFalse(poll()["ok"])
+            self.assertEqual([], ledger.execution_event_rows())
+        streams._record("binance", final)
+        self.assertTrue(poll()["ok"])
+        self.assertFalse(streams.has_queue_gap())
+        for event in (partial, final):
+            streams._record("binance", event)
+        self.assertTrue(poll()["ok"])
+        self.assertEqual(2, len(ledger.execution_event_rows()))
+        self.assertTrue(state.STATE["manual_new_entries_blocked"])
+        self.assertTrue(state.STATE["new_entries_blocked"])
+        stored, = ledger.order_dispatch_rows()
+        self.assertEqual(("filled", 2, .02), (stored["state"], stored["filled_quantity"], stored["fee"]))
+        self.assertTrue(all(call[0] == "poll_execution_events" for call in fake.method_calls))
+
     def test_contradictory_fill_is_not_traced_as_ack_or_position_applied(self):
         for prior in ("filled", "acknowledged"):
             with self.subTest(prior=prior), patch.object(state, "DECISION_TRACE_STORE") as traces:

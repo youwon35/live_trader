@@ -34,6 +34,33 @@ CRYPTO_FIRST_LIVE_GLOBAL_IDLE_RESERVATION_SCHEMA = (
     "crypto-first-live-global-idle-reservation/v1"
 )
 
+# Use the same expressions for the indexes and the readers. Older ledgers
+# include account/position observations whose top-level state is UNKNOWN.
+_EXECUTION_KIND_SQL = """
+    CASE
+        WHEN lower(state) IN ('account_snapshot', 'position_snapshot')
+            OR lower(json_extract(
+                CASE WHEN json_valid(raw_json) THEN raw_json ELSE '{}' END,
+                '$.raw.state'
+            )) IN ('account_snapshot', 'position_snapshot')
+            OR lower(json_extract(
+                CASE WHEN json_valid(raw_json) THEN raw_json ELSE '{}' END,
+                '$.state'
+            )) IN ('account_snapshot', 'position_snapshot')
+        THEN 'snapshot'
+        WHEN lower(state) IN ('filled', 'partially_filled', 'trade')
+            AND quantity > 0
+            AND upper(side) IN ('BUY', 'SELL')
+            AND trim(coalesce(broker_order_id, '')) NOT IN ('', '-')
+        THEN 'fill'
+        ELSE 'other'
+    END
+"""
+_CLIENT_IDENTIFIER_SQL = """
+    CASE WHEN json_valid(order_json)
+         THEN json_extract(order_json, '$.broker_request.identifier') END
+"""
+
 
 def now_text() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -389,6 +416,23 @@ class ProgramLedger:
                 ON order_dispatch_journal (state, updated_at)
                 """
             )
+            # Recent history uses IDs to break ties. Broker diagnostics use
+            # rowid instead, which is the implicit last key in a SQLite index.
+            conn.execute("CREATE INDEX IF NOT EXISTS execution_recent_idx "
+                         "ON execution_events (occurred_at, event_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS gate_recent_idx "
+                         "ON order_gate_events (occurred_at, event_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS dispatch_recent_idx "
+                         "ON order_dispatch_journal (updated_at, order_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS execution_broker_recent_idx "
+                         "ON execution_events (broker_id, occurred_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS dispatch_broker_recent_idx "
+                         "ON order_dispatch_journal (broker_id, updated_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS execution_kind_time_v1_idx "
+                         f"ON execution_events ({_EXECUTION_KIND_SQL}, occurred_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS binance_client_v1_idx "
+                         f"ON order_dispatch_journal ({_CLIENT_IDENTIFIER_SQL}) "
+                         "WHERE broker_id = 'binance'")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS functional_test_equity_scopes (
@@ -2481,17 +2525,21 @@ class ProgramLedger:
         self, identifier: str, *, connection: sqlite3.Connection,
     ) -> dict[str, Any] | None:
         """Resolve a transformed spot client ID against the original pre-send request."""
+        # Search both indexes. A single order can match both fields, while
+        # two distinct rows must still be rejected as ambiguous.
         rows = connection.execute(
-            """
+            f"""
             SELECT order_id, idempotency_key, broker_id, broker_order_id,
                    state, created_at, updated_at, order_json
             FROM order_dispatch_journal
-            WHERE broker_id = 'binance' AND (
-                idempotency_key = ? OR
-                CASE WHEN json_valid(order_json)
-                     THEN json_extract(order_json, '$.broker_request.identifier') END = ?
+            WHERE rowid IN (
+                SELECT rowid FROM order_dispatch_journal
+                WHERE broker_id = 'binance' AND idempotency_key = ?
+                UNION
+                SELECT rowid FROM order_dispatch_journal
+                WHERE broker_id = 'binance' AND {_CLIENT_IDENTIFIER_SQL} = ?
+                LIMIT 2
             )
-            LIMIT 2
             """,
             (identifier, identifier),
         ).fetchall()
@@ -2884,31 +2932,10 @@ class ProgramLedger:
         with self.connection() as conn:
             cash = conn.execute("SELECT COUNT(*) AS count, MAX(updated_at) AS updated_at FROM cash_balances").fetchone()
             positions = conn.execute("SELECT COUNT(*) AS count, MAX(updated_at) AS updated_at FROM positions").fetchone()
-            # Historical account/position observations were once stored as
-            # UNKNOWN execution events. Preserve those records while making
-            # their display count distinct from observed order fills.
             events = conn.execute(
-                """
+                f"""
                 WITH classified AS (
-                    SELECT occurred_at,
-                        CASE
-                            WHEN lower(state) IN ('account_snapshot', 'position_snapshot')
-                                OR lower(json_extract(
-                                    CASE WHEN json_valid(raw_json) THEN raw_json ELSE '{}' END,
-                                    '$.raw.state'
-                                )) IN ('account_snapshot', 'position_snapshot')
-                                OR lower(json_extract(
-                                    CASE WHEN json_valid(raw_json) THEN raw_json ELSE '{}' END,
-                                    '$.state'
-                                )) IN ('account_snapshot', 'position_snapshot')
-                            THEN 'snapshot'
-                            WHEN lower(state) IN ('filled', 'partially_filled', 'trade')
-                                AND quantity > 0
-                                AND upper(side) IN ('BUY', 'SELL')
-                                AND trim(coalesce(broker_order_id, '')) NOT IN ('', '-')
-                            THEN 'fill'
-                            ELSE 'other'
-                        END AS event_kind
+                    SELECT occurred_at, {_EXECUTION_KIND_SQL} AS event_kind
                     FROM execution_events
                 )
                 SELECT COUNT(*) AS count, MAX(occurred_at) AS updated_at,

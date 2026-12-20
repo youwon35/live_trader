@@ -40,42 +40,41 @@ def _simulated(row):
 
 
 def _read(ledger):
-    """Rank row IDs, not JSON blobs. Keep *every* nonterminal journal row, even outside history."""
+    """Read each broker's recent history and every older nonterminal order."""
     result = {broker: ([], []) for broker in BROKER_IDS}
     uri = ledger.path.resolve().as_uri() + "?mode=ro"
     placeholders = ",".join("?" for _ in _CLOSED)
     with closing(sqlite3.connect(uri, timeout=0.2, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
+        recent = set()
+        for broker, (orders, events) in result.items():
+            orders.extend(db.execute("""
+                SELECT rowid AS rid, * FROM order_dispatch_journal WHERE broker_id = ?
+                ORDER BY updated_at DESC, rowid DESC LIMIT ?
+            """, (broker, _ORDER_LIMIT + 1)))
+            recent.update(row["rid"] for row in orders)
+            events.extend(db.execute("""
+                SELECT * FROM execution_events WHERE broker_id = ?
+                ORDER BY occurred_at DESC, rowid DESC LIMIT ?
+            """, (broker, _EVENT_LIMIT + 1)))
+        # Scan the compact state index once, reading JSON only for orders
+        # that remain unresolved. The extra recent row marks truncation.
         for row in db.execute(f"""
-            WITH ranked AS (
-                SELECT rowid rid, row_number() OVER
-                    (PARTITION BY broker_id ORDER BY updated_at DESC, rowid DESC) AS n
-                FROM order_dispatch_journal
-            )
-            SELECT d.*, n FROM ranked JOIN order_dispatch_journal d ON d.rowid = rid
-            WHERE n <= ? OR lower(trim(d.state)) NOT IN ({placeholders}) ORDER BY n
-        """, (_ORDER_LIMIT + 1, *_CLOSED)):
-            if row["broker_id"] in result:
+            SELECT rowid AS rid, * FROM order_dispatch_journal WHERE rowid IN (
+                SELECT rowid FROM order_dispatch_journal
+                WHERE lower(trim(state)) NOT IN ({placeholders})
+            ) ORDER BY updated_at DESC, rowid DESC
+        """, _CLOSED):
+            if row["rid"] not in recent and row["broker_id"] in result:
                 result[row["broker_id"]][0].append(row)
-        for row in db.execute("""
-            WITH ranked AS (
-                SELECT rowid rid, row_number() OVER
-                    (PARTITION BY broker_id ORDER BY occurred_at DESC, rowid DESC) AS n
-                FROM execution_events
-            )
-            SELECT e.* FROM ranked JOIN execution_events e ON e.rowid = rid
-            WHERE n <= ? ORDER BY n
-        """, (_EVENT_LIMIT + 1,)):
-            if row["broker_id"] in result:
-                result[row["broker_id"]][1].append(row)
     return result
 
 
 def _unpack(dispatches, event_rows, pending):
     history, events = [], []
     inconsistent = False
-    for row in dispatches:
+    for rank, row in enumerate(dispatches, start=1):
         try:
             order = json.loads(row["order_json"])
         except _BAD_INPUT:
@@ -95,7 +94,7 @@ def _unpack(dispatches, event_rows, pending):
                                                 "broker_order_id", "state", "created_at")})
         if _name(order["state"]) not in _CLOSED:
             pending[order["order_id"]] = order
-        if row["n"] <= _ORDER_LIMIT:
+        if rank <= _ORDER_LIMIT:
             history.append(order)
     if inconsistent:
         raise ValueError("Inconsistent order record")

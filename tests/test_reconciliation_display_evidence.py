@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import MagicMock, Mock
 from urllib.parse import urlparse
 
+from live_trader.program_ledger import ProgramLedger
 from live_trader.status_observation import completed_broker_poll_observations, broker_execution_read_coverage
 from test_runtime_batch_glue import http_sets
 
@@ -59,7 +60,7 @@ class LedgerDisplayEvidenceTests(unittest.TestCase):
         def connection():
             yield conn
         obj = SimpleNamespace(connection=connection, path=Path("isolated.sqlite3"))
-        summary = isolated_function("live_trader/program_ledger.py", "summary", {}, owner="ProgramLedger")(obj)
+        summary = ProgramLedger.summary(obj)
         self.assertEqual(8, summary["execution_event_count"])
         self.assertEqual(2, summary["fill_event_count"])
         self.assertEqual(3, summary["snapshot_event_count"])

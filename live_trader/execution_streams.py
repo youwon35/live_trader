@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+from .account_profiles import account_observation_scopes
 from .live_adapters import binance_timestamp_ms, refresh_binance_time_offset
 from trading_runtime.kis_rate_limiter import GLOBAL_KIS_REST_LIMITERS
 from trading_runtime.request_opener import open_once
@@ -534,13 +535,22 @@ def _float(value: Any) -> float:
 
 
 _BACKLOG_ERROR = "체결 수신 대기열이 가득 찼습니다. 주문·체결 내역을 다시 확인하세요."
+_ACCOUNT_ERROR = "다른 계좌의 미저장 체결이 남아 있습니다. 기존 계좌의 원장을 먼저 대조하세요."
+
+
+class _QueuedReport(dict):
+    """Socket identity is private queue metadata, never part of the execution payload."""
+
+    def __init__(self, event: dict[str, Any], scope: str) -> None:
+        super().__init__(event)
+        self.scope = scope
 
 
 class ExecutionStreamGap(RuntimeError):
     """Drain the reports already received without claiming stream continuity."""
 
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        super().__init__(_BACKLOG_ERROR)
+    def __init__(self, rows: list[dict[str, Any]], detail: str = _BACKLOG_ERROR) -> None:
+        super().__init__(detail)
         self.rows = rows
 
 
@@ -562,6 +572,10 @@ class ExecutionStreamManager:
         self._lock = threading.RLock()
         self._queue_space = threading.Condition(self._lock)
         self._in_flight: dict[str, dict[str, Any]] = {}
+        self._reader = threading.local()
+        # The one serialized poller acknowledges a drained batch only after
+        # SQLite commits. Keep at most one queue plus one handoff per broker.
+        self._ledger_batches: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._queue_gaps: set[str] = set()
         self._on_queue_gap = on_queue_gap
         self._stop_events: dict[str, threading.Event] = {}
@@ -728,21 +742,49 @@ class ExecutionStreamManager:
 
     def has_queue_gap(self) -> bool:
         with self._lock:
-            return bool(self._queue_gaps)
+            return bool(self._queue_gaps or self._ledger_batches)
 
-    def drain(self, broker_id: str) -> list[dict[str, Any]]:
+    def drain(
+        self, broker_id: str, *, ledger_scope: str | None = None,
+    ) -> list[dict[str, Any]]:
         name = str(broker_id).lower()
         with self._lock:
             queue = self._events.setdefault(name, deque(maxlen=1000))
-            rows = list(queue)
-            queue.clear()
-            if name in self._in_flight:
-                rows.append(self._in_flight.pop(name))
+            pending = self._ledger_batches.get(name)
+            if pending and ledger_scope != pending[0]:
+                raise RuntimeError(_ACCOUNT_ERROR)
+            # Reprocess the oldest reports before new arrivals, using their
+            # original IDs. Repeated write failures must not grow the batch.
+            rows = list(pending[1]) if pending else []
+            capacity = (queue.maxlen or 1000) + 1
+
+            def same_account(row):
+                return ledger_scope is None or getattr(row, "scope", ledger_scope) == ledger_scope
+
+            while queue and len(rows) < capacity and same_account(queue[0]):
+                rows.append(dict(queue.popleft()))
+            if (not queue and name in self._in_flight and len(rows) < capacity
+                    and same_account(self._in_flight[name])):
+                rows.append(dict(self._in_flight.pop(name)))
                 self._queue_space.notify_all()
+            if ledger_scope is not None and rows:
+                self._ledger_batches[name] = (ledger_scope, rows)
+            if queue or name in self._in_flight:
+                self._mark_queue_gap(name)
+                if not same_account(queue[0] if queue else self._in_flight[name]):
+                    raise ExecutionStreamGap(rows, _ACCOUNT_ERROR)
             if name in self._queue_gaps:
                 self._queue_gaps.remove(name)
                 raise ExecutionStreamGap(rows)
             return rows
+
+    def commit_drain(self, broker_id: str, rows: list[dict[str, Any]]) -> None:
+        """Release only the precise batch whose ledger transaction completed."""
+        name = str(broker_id).lower()
+        with self._lock:
+            pending = self._ledger_batches.get(name)
+            if pending and pending[1] is rows:
+                del self._ledger_batches[name]
 
     def ingest_kis_domestic_fields(
         self,
@@ -770,7 +812,8 @@ class ExecutionStreamManager:
                 "brokers": {
                     key: {
                         **value,
-                        "queuedEvents": len(self._events.get(key, ())) + int(key in self._in_flight),
+                        "queuedEvents": (len(self._events.get(key, ())) + int(key in self._in_flight)
+                                         + (len(self._ledger_batches[key][1]) if key in self._ledger_batches else 0)),
                         **({"lastError": _BACKLOG_ERROR, "connected": False} if key in self._queue_gaps else {}),
                     }
                     for key, value in self._status.items()
@@ -787,6 +830,7 @@ class ExecutionStreamManager:
                     continue
                 self._retry_reset_at.pop(broker_id, None)
             try:
+                self._reader.scope = account_observation_scopes()[broker_id]
                 if broker_id == "upbit":
                     self._run_upbit(stop_event)
                 elif broker_id == "binance-futures":
@@ -1281,6 +1325,7 @@ class ExecutionStreamManager:
             self._on_queue_gap()
 
     def _record(self, broker_id: str, event: dict[str, Any]) -> None:
+        scope = getattr(self._reader, "scope", None) or account_observation_scopes()[broker_id]
         with self._lock:
             queue = self._events[broker_id]
             # The isolated Binance bridge journals before this observer. It
@@ -1288,15 +1333,16 @@ class ExecutionStreamManager:
             rolling = broker_id == "binance" and self._binance_functional_stream_bridge is not None
             pending = None
             if len(queue) < queue.maxlen or rolling:
-                queue.append(dict(event))
+                queue.append(_QueuedReport(event, scope))
             elif broker_id in self._in_flight:
                 # A second producer must never overwrite the first handoff.
                 self._mark_queue_gap(broker_id)
                 raise RuntimeError(_BACKLOG_ERROR)
-            elif not (event.get("event_id") and event == queue[-1]):
+            elif not (event.get("event_id") and event == queue[-1]
+                      and getattr(queue[-1], "scope", scope) == scope):
                 # Only exact adjacent retransmissions can share a queued row.
                 # Preserve the report before audit I/O, even if the disk fails.
-                pending = self._in_flight[broker_id] = dict(event)
+                pending = self._in_flight[broker_id] = _QueuedReport(event, scope)
             status = self._status.setdefault(
                 broker_id,
                 {

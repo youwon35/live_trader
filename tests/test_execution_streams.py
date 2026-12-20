@@ -160,6 +160,54 @@ class ExecutionStreamTest(unittest.TestCase):
                 self.assertFalse(manager.stop(timeout=2)["running"])
             create.assert_called_once()
 
+    def test_ledger_retry_is_bounded_ordered_and_scoped_to_account_and_broker(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manager = ExecutionStreamManager(root)
+        self.enterContext(patch.object(execution_stream_module, "account_observation_scopes",
+                                       return_value={"upbit": "original"}))
+        manager._events["upbit"] = deque(maxlen=2)
+        rows = [{"event_id": str(i)} for i in range(4)]
+        for row in rows[:2]:
+            manager._record("upbit", row)
+        initial = manager.drain("upbit", ledger_scope="original")
+        self.assertTrue(manager.has_queue_gap())
+        self.assertEqual([], manager.drain("binance", ledger_scope="other"))
+        with self.assertRaises(RuntimeError):
+            manager.drain("upbit", ledger_scope="other")
+        for row in rows[2:]:
+            manager._record("upbit", row)
+        for _ in range(3):
+            with self.assertRaises(execution_stream_module.ExecutionStreamGap) as gap:
+                manager.drain("upbit", ledger_scope="original")
+            retry = gap.exception.rows
+            self.assertEqual(rows[:3], retry)
+            manager.commit_drain("upbit", initial)
+            self.assertEqual(4, manager.snapshot()["brokers"]["upbit"]["queuedEvents"])
+        manager.commit_drain("upbit", retry)
+        last = manager.drain("upbit", ledger_scope="original")
+        self.assertEqual(rows[3:], last)
+        manager.commit_drain("upbit", last)
+        self.assertFalse(manager.has_queue_gap())
+        self.assertEqual(0, manager.snapshot()["brokers"]["upbit"]["queuedEvents"])
+
+    def test_later_account_report_does_not_join_a_failed_batch_on_switch_back(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manager = ExecutionStreamManager(root)
+        for scope in ("first", "second"):
+            with patch.object(execution_stream_module, "account_observation_scopes", return_value={"upbit": scope}):
+                manager._record("upbit", {"event_id": scope})
+            if scope == "first":
+                manager.drain("upbit", ledger_scope=scope)
+        with self.assertRaises(RuntimeError):
+            manager.drain("upbit", ledger_scope="second")
+        for scope in ("first", "second"):
+            with self.assertRaises(execution_stream_module.ExecutionStreamGap) as gap:
+                manager.drain("upbit", ledger_scope=scope)
+            batch = gap.exception.rows
+            self.assertEqual([{"event_id": scope}], batch)
+            manager.commit_drain("upbit", batch)
+        self.assertFalse(manager.has_queue_gap())
+
     def test_full_queue_keeps_the_first_fill_and_accepts_exact_retransmission(self) -> None:
         manager = ExecutionStreamManager(Path(self.enterContext(tempfile.TemporaryDirectory())))
         rows = [{"event_id": str(i)} for i in range(1000)]

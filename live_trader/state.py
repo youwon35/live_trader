@@ -16609,15 +16609,23 @@ def _kis_cancel_identity_is_authoritative(
     return True, ""
 
 
+def _local_kis_order_key(item: dict[str, Any]) -> str:
+    # Legacy local KIS entries can omit the broker. An explicit different
+    # broker can never establish ownership of an official KIS order.
+    if str(item.get("broker_id") or "").strip().lower() not in {"", "kis"}:
+        return ""
+    return _kis_order_key(item)
+
+
 def _known_local_kis_order_keys() -> set[str]:
     rows = [
         item for item in STATE.get("orders", []) if isinstance(item, dict)
     ]
     try:
-        rows.extend(PROGRAM_LEDGER.order_dispatch_rows(5000))
+        rows.extend(PROGRAM_LEDGER.order_dispatch_rows(5000, terminal_states=_TERMINAL_ORDER_STATES))
     except (OSError, sqlite3.Error, TypeError, ValueError):
         pass
-    return {key for item in rows if (key := _kis_order_key(item))}
+    return {key for item in rows if (key := _local_kis_order_key(item))}
 
 
 def mark_kis_order_truth_failure(detail: str) -> None:
@@ -16726,7 +16734,7 @@ def kis_order_truth_snapshot(
         in {"accepted", "acknowledged", "new", "open", "partial", "partially_filled", "partially-filled"}
         and safe_float(item.get("remaining_quantity"), 0.0) > 0
     ]
-    known_keys = _known_local_kis_order_keys()
+    known_keys = _known_local_kis_order_keys() if working else set()
     ambiguous_ids = {
         str(item).strip()
         for item in stored.get("ambiguousBrokerOrderIds", [])
@@ -16791,12 +16799,22 @@ def combined_kis_working_order_count(
         for item in official
         if _kis_order_key(item)
     }
-    local_only_count = sum(
-        1
-        for item in local_pending_orders
-        if not _kis_order_key(item)
-        or _kis_order_key(item) not in official_keys
-    )
+    local_only_count = 0
+    seen = set()
+    for item in local_pending_orders:
+        key = _local_kis_order_key(item)
+        if key and key in official_keys:
+            continue
+        # Memory and the durable journal may hold the same dispatch. Count
+        # conflicting or incomplete identities separately for reconciliation.
+        order_id = str(item.get("order_id") or "").strip()
+        dispatch = str(item.get("idempotency_key") or "").strip()
+        if order_id and dispatch:
+            identity = (str(item.get("broker_id") or "").lower(), order_id, dispatch, key)
+            if identity in seen:
+                continue
+            seen.add(identity)
+        local_only_count += 1
     return len(official) + local_only_count
 
 
@@ -16848,11 +16866,14 @@ def _poll_execution_events_unlocked(
         broker_id.strip().lower(),
     )
     force = len(broker_ids) == 1 if force_snapshot is None else bool(force_snapshot)
+    from live_trader.account_profiles import account_observation_scopes
     from live_trader.reconciliation_review import configured_review_scopes
     with ACCOUNT_OBSERVATION_LOCK:
         account_revision = STATE["account_configuration_revision"]
         review_scopes = configured_review_scopes(os.environ)
+        stream_scopes = account_observation_scopes(os.environ)
         router = LiveBrokerRouter()
+    drained: dict[str, list[dict[str, Any]]] = {}
     events: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     snapshot_accounts: list[dict[str, Any]] = []
@@ -16871,7 +16892,9 @@ def _poll_execution_events_unlocked(
     for selected_broker in broker_ids:
         try:
             try:
-                stream_rows = LIVE_EXECUTION_STREAMS.drain(selected_broker)
+                stream_rows = LIVE_EXECUTION_STREAMS.drain(
+                    selected_broker, ledger_scope=stream_scopes.get(selected_broker),
+                )
             except ExecutionStreamGap as gap:
                 # Preserve actual fills, but do not certify the interrupted interval.
                 stream_rows = gap.rows
@@ -16894,6 +16917,8 @@ def _poll_execution_events_unlocked(
                     "instrument_id": normalized.instrument_id,
                     "raw": normalized.raw,
                 })
+            if stream_rows:
+                drained[selected_broker] = stream_rows
         except Exception as exc:  # Broker boundary: one adapter must not stop all monitoring.
             detail = f"{type(exc).__name__}: {exc}"[:500]
             errors.append({"broker_id": selected_broker, "detail": detail})
@@ -17069,8 +17094,17 @@ def _poll_execution_events_unlocked(
         except (sqlite3.Error, OSError, TypeError, ValueError):
             # The broker may already have executed the order. Do not allow
             # further entries when the durable outcome cannot be confirmed.
-            STATE["new_entries_blocked"] = True
+            _block_entries_on_stream_gap()
+            for name in broker_ids:
+                STATE["execution_events"].setdefault("read_coverage", {})[name] = {
+                    "status": "error", "coverage": "UNVERIFIED", "source": "",
+                    "detail": "체결 원장 저장을 확인하지 못했습니다. 재대조가 필요합니다.",
+                }
+                for section in ("execution_events", "program_ledger"):
+                    STATE[section].get("broker_observations", {}).pop(name, None)
             raise
+        for name, rows in drained.items():
+            LIVE_EXECUTION_STREAMS.commit_drain(name, rows)
         for original, revised, oms in staged.values():
             original.update(revised)
             oms_id = str(revised.get("oms_order_id") or "")
@@ -22509,7 +22543,7 @@ def functional_test_authority_mutation_assessment(
 
     durable_truth_available = True
     try:
-        durable_orders = PROGRAM_LEDGER.order_dispatch_rows(5000)
+        durable_orders = PROGRAM_LEDGER.order_dispatch_rows(5000, terminal_states=_TERMINAL_ORDER_STATES)
     except (OSError, sqlite3.Error, TypeError, ValueError):
         durable_orders = []
         durable_truth_available = False
