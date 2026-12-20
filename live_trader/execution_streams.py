@@ -176,6 +176,29 @@ def binance_stream_subscription_params(api_key: str, api_secret: str) -> dict[st
     return params
 
 
+def _first_amount(row: dict[str, Any], *keys: str) -> Any:
+    # A reported zero is authoritative even when another alias is available.
+    for key in keys:
+        value = row.get(key)
+        if value is not None and not (isinstance(value, str) and not value.strip()):
+            return value
+    return None
+
+
+def _amount_error(*values: Any) -> dict[str, bool]:
+    """Retain a bad-number signal before legacy display conversion defaults to zero."""
+    for value in values:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        try:
+            if math.isfinite(float(str(value).replace(",", ""))):
+                continue
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return {"invalid_execution_amount": True}
+    return {}
+
+
 def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or str(payload.get("type") or "") not in {"myOrder", "my_order"}:
         return None
@@ -183,40 +206,12 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
     order_uuid = str(payload.get("uuid") or "")
     market = str(payload.get("code") or payload.get("market") or "").upper()
     state = str(payload.get("state") or "").lower()
-    executed_value = next(
-        (
-            payload.get(key)
-            for key in ("executed_volume", "executedVolume")
-            if payload.get(key) not in {None, ""}
-        ),
-        None,
-    )
-    paid_fee_value = next(
-        (
-            payload.get(key)
-            for key in ("paid_fee", "paidFee")
-            if payload.get(key) not in {None, ""}
-        ),
-        None,
-    )
+    executed_value = _first_amount(payload, "executed_volume", "executedVolume")
+    paid_fee_value = _first_amount(payload, "paid_fee", "paidFee")
     executed = _float(executed_value)
     paid_fee = _float(paid_fee_value)
-    trade_volume_value = next(
-        (
-            payload.get(key)
-            for key in ("volume", "trade_volume", "tradeVolume")
-            if payload.get(key) not in {None, ""}
-        ),
-        None,
-    )
-    trade_fee_value = next(
-        (
-            payload.get(key)
-            for key in ("trade_fee", "tradeFee")
-            if payload.get(key) not in {None, ""}
-        ),
-        None,
-    )
+    trade_volume_value = _first_amount(payload, "volume", "trade_volume", "tradeVolume")
+    trade_fee_value = _first_amount(payload, "trade_fee", "tradeFee")
     is_trade_delta = (
         state == "trade"
         and bool(trade_uuid)
@@ -225,14 +220,8 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
     quantity = _float(trade_volume_value) if is_trade_delta else executed
     fee_is_delta = is_trade_delta and trade_fee_value is not None
     fee = _float(trade_fee_value) if fee_is_delta else paid_fee
-    remaining_value = payload.get("remaining_volume")
-    if remaining_value in {None, ""}:
-        remaining_value = payload.get("remainingVolume")
-    remaining_volume = (
-        _float(remaining_value)
-        if remaining_value not in {None, ""}
-        else None
-    )
+    remaining_value = _first_amount(payload, "remaining_volume", "remainingVolume")
+    remaining_volume = _float(remaining_value) if remaining_value is not None else None
     normalized_state = {
         "done": "filled",
         "cancel": "canceled",
@@ -245,13 +234,14 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
             if remaining_volume is not None and remaining_volume <= 0
             else "partially_filled"
         )
-    average = _float(payload.get("avg_price") or payload.get("avgPrice"))
+    average_value = _first_amount(payload, "avg_price", "avgPrice")
+    average = _float(average_value)
     if not math.isfinite(average) or average < 0:
         average = 0.0
     # A PRICE buy reports the entire budget in price. Only a trade delta
     # can use a single trade's price to value its executed quantity.
-    price = (_float(payload.get("trade_price") or payload.get("tradePrice") or payload.get("price"))
-             if is_trade_delta else average)
+    trade_price = _first_amount(payload, "trade_price", "tradePrice", "price") if is_trade_delta else None
+    price = _float(trade_price) if is_trade_delta else average
     event_component = (
         f"{trade_uuid}:{state}"
         if trade_uuid
@@ -265,6 +255,9 @@ def parse_upbit_my_order(payload: Any) -> dict[str, Any] | None:
         event_component += ":unpriced"
     return {
         "event_id": f"upbit:{order_uuid}:{event_component}",
+        **_amount_error(executed_value, paid_fee_value, remaining_value, average_value, trade_price,
+                        trade_volume_value if is_trade_delta else None,
+                        trade_fee_value if fee_is_delta else None),
         "broker_id": "upbit",
         "order_id": str(payload.get("identifier") or ""),
         "broker_order_id": order_uuid,
@@ -331,14 +324,19 @@ def parse_binance_execution_report(payload: Any) -> dict[str, Any] | None:
     }.get(order_status, execution_type.lower() or "accepted")
     # A cancellation can have a new client ID (c) and a separate original ID (C).
     original_id = str(event.get("C") or event.get("origClientOrderId") or "") if state == "canceled" else ""
-    quantity = _float(event.get("l") or event.get("lastExecutedQuantity") or 0)
-    price = _float(event.get("L") or event.get("lastExecutedPrice") or 0)
+    units = _first_amount(event, "l", "lastExecutedQuantity")
+    reference = _first_amount(event, "L", "lastExecutedPrice")
+    commission = _first_amount(event, "n", "commissionAmount")
+    terminal = _first_amount(event, "z", "cumulativeFilledQuantity")
+    quantity = _float(units)
+    price = _float(reference)
     trade_id = str(event.get("t") or event.get("tradeId") or "")
     symbol = str(event.get("s") or event.get("symbol") or "").strip().upper()
     event_id = f"binance:{order_id}:{trade_id or execution_type}:{order_status}:{quantity}"
     return {
         "event_id": f"{event_id}:symbol={symbol}" if symbol else event_id,
         "broker_id": "binance",
+        **_amount_error(units, reference, commission, terminal),
         "order_id": original_id or client_order_id,
         **({"original_client_order_id": original_id} if original_id else {}),
         "broker_order_id": order_id,
@@ -347,9 +345,9 @@ def parse_binance_execution_report(payload: Any) -> dict[str, Any] | None:
         "quantity": quantity,
         "price": price,
         # z is order-level evidence, never another incremental trade.
-        "terminal_executed_quantity": event.get("z", event.get("cumulativeFilledQuantity")),
-        "fee": _float(event.get("n") or event.get("commissionAmount") or 0),
-        "actual_fee_observed": _observed_fee(event.get("n", event.get("commissionAmount"))),
+        "terminal_executed_quantity": terminal,
+        "fee": _float(commission),
+        "actual_fee_observed": _observed_fee(commission),
         "fee_currency": _commission_asset(event.get("N", event.get("commissionAsset"))),
         "state": state,
         "occurred_at": datetime.fromtimestamp(_float(event.get("E") or event.get("eventTime") or 0) / 1000).strftime("%Y-%m-%d %H:%M:%S") if _float(event.get("E") or event.get("eventTime") or 0) > 0 else datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -383,7 +381,8 @@ def parse_binance_futures_order_update(
         "NEW": "accepted",
     }.get(order_status, execution_type.lower() or "accepted")
     quantity = _float(order.get("l") or 0)
-    price = _float(order.get("L") or order.get("ap") or 0)
+    reference = _first_amount(order, "L", "ap")
+    price = _float(reference)
     trade_id = str(order.get("t") or "")
     event_time = _float(event.get("E") or order.get("T") or 0)
     symbol = str(order.get("s") or "").strip().upper()
@@ -391,6 +390,7 @@ def parse_binance_futures_order_update(
     return {
         "event_id": f"{event_id}:symbol={symbol}" if symbol else event_id,
         "broker_id": "binance-futures",
+        **_amount_error(order.get("l"), reference, order.get("n"), order.get("z")),
         "order_id": client_order_id,
         "broker_order_id": order_id,
         "symbol": symbol,
@@ -529,7 +529,8 @@ def parse_kis_overseas_execution(fields: list[str]) -> dict[str, Any] | None:
 
 def _float(value: Any) -> float:
     try:
-        return float(str(value or "0").replace(",", ""))
+        amount = float(str(value or "0").replace(",", ""))
+        return amount if math.isfinite(amount) else 0.0
     except (TypeError, ValueError):
         return 0.0
 

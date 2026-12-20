@@ -123,6 +123,7 @@ class DisplayOnlyRefreshTests(unittest.TestCase):
         ns["fetch_broker_snapshots"] = Mock(return_value={"upbit": {"events": [{"state": "filled", "side": "BUY"}], "accounts": [], "positions": []}})
         ns["normalize_broker_execution"] = Mock(return_value=SimpleNamespace(event_id="fill-one", client_order_id="client-one", broker_order_id="order-one", symbol="KRW-BTC", filled_quantity=1, fill_price=10, fee=0, status="filled", occurred_at="2026-10-28", instrument_id="", raw={}))
         ns["deduplicate_execution_events"] = lambda events: events
+        isolated_function("live_trader/state.py", "_spot_stream_report", ns)
         poll = isolated_function("live_trader/state.py", "_poll_execution_events_unlocked", ns)
         poll("upbit", force_snapshot=True, include_snapshot=False, display_only=True)
         ns["PROGRAM_LEDGER"].record_execution_events.assert_called_once()

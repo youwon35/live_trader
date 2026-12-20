@@ -829,6 +829,38 @@ class ExecutionStreamTest(unittest.TestCase):
         self.assertEqual("42", event["broker_order_id"])
         self.assertEqual(0.01, event["quantity"])
 
+    def test_supplied_zero_is_valid_even_with_a_nonzero_fallback(self) -> None:
+        spot = parse_binance_execution_report(dict(
+            e="executionReport", i=1, X="NEW", l=0, L=0, n=0,
+            lastExecutedQuantity=7, lastExecutedPrice=8, commissionAmount=9,
+        ))
+        futures = execution_stream_module.parse_binance_futures_order_update(dict(
+            e="ORDER_TRADE_UPDATE", o=dict(i=1, X="NEW", l=0, L=0, ap=8, n=0),
+        ))
+        upbit = parse_upbit_my_order(dict(
+            type="myOrder", uuid="up", state="wait", executed_volume=0, paid_fee=0,
+            avg_price=0, avgPrice=8,
+        ))
+        for event in (spot, futures, upbit):
+            with self.subTest(broker=event["broker_id"]):
+                self.assertNotIn("invalid_execution_amount", event)
+                self.assertEqual((0, 0, 0), (event["quantity"], event["price"], event["fee"]))
+        self.assertTrue(spot["actual_fee_observed"])
+
+    def test_malformed_wire_amounts_remain_identifiable_after_parsing(self) -> None:
+        for invalid in ("abc", "NaN", "-Infinity", [], {}):
+            with self.subTest(invalid=invalid):
+                spot = parse_binance_execution_report(dict(e="executionReport", i=1, l=invalid))
+                futures = execution_stream_module.parse_binance_futures_order_update(dict(
+                    e="ORDER_TRADE_UPDATE", o=dict(i=1, n=invalid),
+                ))
+                upbit = parse_upbit_my_order(dict(
+                    type="myOrder", uuid="up", state="trade", remaining_volume=invalid,
+                ))
+                for event in (spot, futures, upbit):
+                    self.assertTrue(event["invalid_execution_amount"])
+                    json.dumps(event, allow_nan=False)
+
     def test_execution_log_rotates_with_bounded_backups(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             manager = ExecutionStreamManager(Path(temporary), log_max_bytes=1024, log_backup_count=2)

@@ -335,7 +335,7 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
             self.assertAlmostEqual(0.01, managed.fee)
             self.assertTrue(state.LIVE_OMS.verify_event_chain(managed.order_id))
 
-    def test_uncommitted_stream_fill_survives_a_write_error_without_broker_replay(self):
+    def _isolated_execution_poll(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         ledger = ProgramLedger(directory / "local.sqlite")
         row = order()
@@ -357,6 +357,10 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
         def poll():
             return state.poll_execution_events("binance", force_snapshot=True, include_snapshot=False)
 
+        return ledger, row, streams, fake, poll
+
+    def test_uncommitted_stream_fill_survives_a_write_error_without_broker_replay(self):
+        ledger, row, streams, fake, poll = self._isolated_execution_poll()
         partial = report("PARTIALLY_FILLED", units=1)
         final = report("FILLED", units=1, trade=4)
         streams._record("binance", partial)
@@ -385,6 +389,61 @@ class ExecutionEventIntegrityTests(unittest.TestCase):
         stored, = ledger.order_dispatch_rows()
         self.assertEqual(("filled", 2, .02), (stored["state"], stored["filled_quantity"], stored["fee"]))
         self.assertTrue(all(call[0] == "poll_execution_events" for call in fake.method_calls))
+
+    def test_bad_stream_report_and_write_failure_do_not_pin_later_fills(self):
+        ledger, row, streams, fake, poll = self._isolated_execution_poll()
+        bad = dict(report(), quantity="SENSITIVE")
+        partial = report("PARTIALLY_FILLED", units=1)
+        final = report("FILLED", units=1, trade=4)
+        streams._record("binance", bad)
+        streams._record("binance", partial)
+        with patch.object(ledger, "record_execution_events", side_effect=sqlite3.OperationalError("locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                poll()
+        self.assertEqual(2, streams.snapshot()["brokers"]["binance"]["queuedEvents"])
+        self.assertEqual([], ledger.execution_event_rows())
+        streams._record("binance", final)
+        failed = poll()
+        self.assertFalse(failed["ok"])
+        self.assertNotIn("SENSITIVE", str(failed["errors"]))
+        self.assertEqual("UNVERIFIED", failed["execution_events"]["read_coverage"]["binance"]["coverage"])
+        state.automatic_live_promotion_sweep.assert_not_called()
+        self.assertEqual(0, streams.snapshot()["brokers"]["binance"]["queuedEvents"])
+        self.assertEqual(2, len(ledger.execution_event_rows()))
+        self.assertEqual(("filled", 2, .02), (row["state"], row["filled_quantity"], row["fee"]))
+        fake.poll_execution_events.return_value["events"] = [partial, final]
+        self.assertTrue(poll()["ok"])
+        self.assertEqual(2, len(ledger.execution_event_rows()))
+        self.assertTrue(state.STATE["manual_new_entries_blocked"])
+        self.assertTrue(state.STATE["new_entries_blocked"])
+
+    def test_invalid_socket_and_rest_amounts_block_entry_but_keep_valid_neighbors(self):
+        ledger, row, streams, fake, poll = self._isolated_execution_poll()
+        streams._record("binance", report(units="not-a-number", trade=100))
+        streams._record("binance", report("PARTIALLY_FILLED", units=1))
+        streams._record("binance", dict(report(trade=101), price=float("nan")))
+        self.assertFalse(poll()["ok"])
+        self.assertEqual(1, row["filled_quantity"])
+        self.assertEqual(1, len(ledger.execution_event_rows()))
+        self.assertTrue(state.STATE["manual_new_entries_blocked"])
+        state.STATE.update(new_entries_blocked=False, manual_new_entries_blocked=False)
+        fake.poll_execution_events.return_value["events"] = [
+            dict(report(trade=102), fee=[]),
+            dict(report(trade=103), quantity="Infinity"),
+            report(units=1, trade=4),
+            dict(report(trade=104), terminal_executed_quantity="NaN"),
+            dict(report(trade=105), raw_type=None, raw=report(units="bad-price")),
+            None,
+        ]
+        result = poll()
+        self.assertFalse(result["ok"])
+        self.assertEqual(1, len(result["errors"]))
+        self.assertEqual("UNVERIFIED", result["execution_events"]["read_coverage"]["binance"]["coverage"])
+        self.assertTrue(state.STATE["new_entries_blocked"])
+        self.assertTrue(state.STATE["manual_new_entries_blocked"])
+        self.assertEqual(2, len(ledger.execution_event_rows()))
+        self.assertEqual(("filled", 2, .02), (row["state"], row["filled_quantity"], row["fee"]))
+        state.automatic_live_promotion_sweep.assert_not_called()
 
     def test_contradictory_fill_is_not_traced_as_ack_or_position_applied(self):
         for prior in ("filled", "acknowledged"):

@@ -16876,6 +16876,53 @@ def _poll_execution_events_unlocked(
     drained: dict[str, list[dict[str, Any]]] = {}
     events: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
+    invalid_reports: set[str] = set()
+
+    def collect_execution(broker: str, row: dict[str, Any]) -> None:
+        from math import isfinite
+
+        # A corrupt report must neither become a zero fill nor hold later
+        # reports behind it in the uncommitted socket batch. Only valid
+        # events enter OMS. Invalid ones require operator reconciliation.
+        try:
+            if not isinstance(row, dict):
+                raise ValueError
+            report = _spot_stream_report(row)
+            if report is None or row.get("invalid_execution_amount") or report.get("invalid_execution_amount"):
+                raise ValueError
+            normalized = normalize_broker_execution(broker, row)
+            if not all(isfinite(value) for value in (
+                normalized.filled_quantity, normalized.fill_price, normalized.fee,
+            )):
+                raise ValueError
+            for field in ("cumulative_quantity", "cumulative_fee", "cumulative_average_price",
+                          "terminal_executed_quantity"):
+                value = row.get(field)
+                if value is not None and value != "" and not isfinite(float(value)):
+                    raise ValueError
+            side = str(row.get("side") or report.get("side") or "")
+        except (ArithmeticError, TypeError, ValueError):
+            if broker not in invalid_reports:
+                invalid_reports.add(broker)
+                _block_entries_on_stream_gap()
+                errors.append({"broker_id": broker, "detail": "체결 보고 형식 오류로 일부 내역을 반영하지 못했습니다. 주문과 체결을 다시 대조하세요."})
+            return
+        events.append({
+            "broker_id": broker,
+            "event_id": normalized.event_id,
+            "order_id": normalized.client_order_id,
+            "broker_order_id": normalized.broker_order_id,
+            "symbol": normalized.symbol,
+            "side": side,
+            "quantity": normalized.filled_quantity,
+            "price": normalized.fill_price,
+            "fee": normalized.fee,
+            "state": normalized.status,
+            "occurred_at": normalized.occurred_at,
+            "instrument_id": normalized.instrument_id,
+            "raw": normalized.raw,
+        })
+
     snapshot_accounts: list[dict[str, Any]] = []
     snapshot_positions: list[dict[str, Any]] = []
     successful_snapshot_brokers: set[str] = set()
@@ -16901,22 +16948,7 @@ def _poll_execution_events_unlocked(
                 errors.append({"broker_id": selected_broker, "detail": str(gap)})
                 _block_entries_on_stream_gap()
             for row in stream_rows:
-                normalized = normalize_broker_execution(selected_broker, row)
-                events.append({
-                    "broker_id": selected_broker,
-                    "event_id": normalized.event_id,
-                    "order_id": normalized.client_order_id,
-                    "broker_order_id": normalized.broker_order_id,
-                    "symbol": normalized.symbol,
-                    "side": str(row.get("side") or (_spot_stream_report(row) or {}).get("side") or ""),
-                    "quantity": normalized.filled_quantity,
-                    "price": normalized.fill_price,
-                    "fee": normalized.fee,
-                    "state": normalized.status,
-                    "occurred_at": normalized.occurred_at,
-                    "instrument_id": normalized.instrument_id,
-                    "raw": normalized.raw,
-                })
+                collect_execution(selected_broker, row)
             if stream_rows:
                 drained[selected_broker] = stream_rows
         except Exception as exc:  # Broker boundary: one adapter must not stop all monitoring.
@@ -16999,22 +17031,7 @@ def _poll_execution_events_unlocked(
                     row_state = str(row.get("state") or row.get("status") or "").strip().lower()
                     if row_state in {"account_snapshot", "position_snapshot"}:
                         continue
-                    normalized = normalize_broker_execution(selected_broker, row)
-                    events.append({
-                        "broker_id": selected_broker,
-                        "event_id": normalized.event_id,
-                        "order_id": normalized.client_order_id,
-                        "broker_order_id": normalized.broker_order_id,
-                        "symbol": normalized.symbol,
-                        "side": str(row.get("side") or (_spot_stream_report(row) or {}).get("side") or ""),
-                        "quantity": normalized.filled_quantity,
-                        "price": normalized.fill_price,
-                        "fee": normalized.fee,
-                        "state": normalized.status,
-                        "occurred_at": normalized.occurred_at,
-                        "instrument_id": normalized.instrument_id,
-                        "raw": normalized.raw,
-                    })
+                collect_execution(selected_broker, row)
         accounts = result.get("accounts", [])
         positions_data = result.get("positions", [])
         account_rows = [item for item in accounts if isinstance(item, dict)] if isinstance(accounts, list) else []
@@ -17071,6 +17088,8 @@ def _poll_execution_events_unlocked(
     with ACCOUNT_OBSERVATION_LOCK:
         if account_revision != STATE["account_configuration_revision"]:
             return _account_switch_interrupted_poll(include_snapshot)
+        if "kis" in invalid_reports:
+            mark_kis_order_truth_failure("kis-invalid-execution-report")
         staged = {}
         try:
             if events:
@@ -17209,7 +17228,7 @@ def _poll_execution_events_unlocked(
         )
     automatic_results = (
         automatic_live_promotion_sweep(fresh_broker_ids=successful_account_snapshot_brokers & successful_position_snapshot_brokers)
-        if new_event_count and not display_only
+        if new_event_count and not display_only and not invalid_reports
         else []
     )
     if ORDER_DIAGNOSTICS is not None:
@@ -17217,7 +17236,7 @@ def _poll_execution_events_unlocked(
         # storage must never change the result of an execution poll.
         try:
             ORDER_DIAGNOSTICS.schedule(
-                new_events, successful_account_snapshot_brokers & successful_position_snapshot_brokers,
+                new_events, (successful_account_snapshot_brokers & successful_position_snapshot_brokers) - invalid_reports,
                 account_revision,
             )
         except (RuntimeError, OSError, TypeError, ValueError):
