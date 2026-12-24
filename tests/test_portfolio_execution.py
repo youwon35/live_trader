@@ -1102,6 +1102,54 @@ class LiveContinuousPortfolioExecutionTest(unittest.TestCase):
         self.assertIn("base sleeve position changed", reason)
         self.assertFalse(report["allowed"])
 
+    def test_two_sleeves_require_one_unique_account_holding_before_dispatch(self) -> None:
+        from live_trader.brokers import parse_kis_positions
+
+        controller, _specs = self._configured_controller()
+        common = dict(scope_id=controller.portfolio_execution_scope_id,
+                      portfolio_id="portfolio-one", portfolio_hash="hash-one")
+        seed = build_symbol_net_plan(
+            **common, targets=(SleeveTarget("seed-a", "sleeve-a", "005930", 3),
+                               SleeveTarget("seed-b", "sleeve-b", "005930", 3)),
+            current_positions={}, broker_quantity=0,
+        )
+        _accept(controller.portfolio_ledger, seed, "seed-order")
+        controller.portfolio_ledger.apply_execution_events(seed.scope_id, [{
+            "event_id": "seed-fill", "symbol": "005930", "side": "BUY", "quantity": 6,
+            "price": 90, "fee": 0, "state": "FILLED", "occurred_at": "2026-08-05T00:00:00Z",
+            **_execution_identity(controller.portfolio_ledger, seed.scope_id, "seed-order"),
+        }])
+        plan = build_symbol_net_plan(
+            **common, targets=(SleeveTarget("increment-a", "sleeve-a", "005930", 4),
+                               SleeveTarget("increment-b", "sleeve-b", "005930", 4)),
+            current_positions={("sleeve-a", "005930"): 3, ("sleeve-b", "005930"): 3},
+            broker_quantity=6,
+        )
+        intent = self._portfolio_intent(plan)
+        router = MagicMock()
+        with (
+            patch.object(state.PROGRAM_LEDGER, "order_dispatch_rows", return_value=[]),
+            patch.object(state.PROGRAM_LEDGER, "kis_portfolio_execution_rows", return_value=[]),
+            patch.object(state, "LiveBrokerRouter", return_value=router),
+        ):
+            for quantities in ((6,), (3, 3), (2, 4), (4, 2), (6,)):
+                with self.subTest(quantities=quantities):
+                    rows = parse_kis_positions({"output1": [
+                        {"pdno": "005930", "hldg_qty": str(q)} for q in quantities
+                    ]})
+                    router.list_positions.return_value = rows
+                    allowed, reason, report = controller.validate_portfolio_execution_dispatch(intent)
+                    self.assertEqual(len(quantities) == 1, allowed, reason)
+                    self.assertEqual(allowed, report["allowed"])
+                    if not allowed:
+                        self.assertIn("중복", reason)
+            router.place_order.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "중복"):
+            controller._normalize_kis_broker_holdings([
+                {"broker_id": "kis", "symbol": "005930.KS", "broker_qty": 3},
+                {"broker_id": "kis", "symbol": "KRX:005930", "broker_qty": 3},
+            ])
+
     def test_pre_post_validator_verifies_v2_internal_and_external_split(self) -> None:
         controller, _specs = self._configured_controller()
         seed = build_symbol_net_plan(

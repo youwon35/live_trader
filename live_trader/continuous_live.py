@@ -1261,7 +1261,13 @@ class LiveContinuousController:
                     "KIS 다중 Sleeve 전용 계좌에 해외/미지원 보유종목이 있어 "
                     f"실주문을 차단했습니다: {str(exc)[:160]}"
                 ) from exc
-            result[symbol] = result.get(symbol, Decimal("0")) + quantity
+            # Broker rows are account-level observations. Only the strategy ledger
+            # may aggregate independent sleeve quantities.
+            if symbol in result:
+                raise ValueError(
+                    f"KIS 전체 잔고에 같은 종목({symbol})이 중복되어 보유 수량을 확인할 수 없습니다."
+                )
+            result[symbol] = quantity
         return result
 
     @classmethod
