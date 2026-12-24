@@ -8009,21 +8009,26 @@ def position_reconciliation_key(
     source: str,
 ) -> tuple[str, str, str]:
     return (
-        str(item.get("broker_id") or ""),
-        str(item.get("symbol") or ""),
+        str(item.get("broker_id") or "").strip().lower(),
+        str(item.get("symbol") or "").strip().upper(),
         normalized_reconciliation_position_side(item, source=source),
     )
 
 
-def live_position_rows() -> dict[tuple[str, str, str], dict[str, object]]:
+def _index_broker_positions(rows) -> dict[tuple[str, str, str], dict[str, Any] | None]:
+    # Broker holdings are one observation per ledger key, not strategy fills.
+    # Keep an ambiguous key visible, even when a later row has zero quantity.
+    result = {}
+    for item in rows:
+        if isinstance(item, dict) and item.get("broker_id") and item.get("symbol"):
+            key = position_reconciliation_key(item, source="broker")
+            result[key] = None if key in result else item
+    return result
+
+
+def live_position_rows() -> dict[tuple[str, str, str], dict[str, Any] | None]:
     rows = STATE.get("broker_reconciliation", {}).get("positions", [])
-    if not isinstance(rows, list):
-        return {}
-    return {
-        position_reconciliation_key(item, source="broker"): item
-        for item in rows
-        if isinstance(item, dict) and item.get("broker_id") and item.get("symbol")
-    }
+    return _index_broker_positions(rows) if isinstance(rows, list) else {}
 
 
 def program_cash_rows() -> dict[str, dict[str, Any]]:
@@ -8071,32 +8076,42 @@ def execution_event_snapshot() -> dict[str, Any]:
 
 
 def broker_position_truth_snapshot(reconciliation: dict[str, Any] | None = None) -> dict[str, Any]:
-    def truth_symbol(item: dict[str, Any], source: str) -> str:
-        symbol = str(item.get("symbol") or "")
-        side = normalized_reconciliation_position_side(item, source=source)
+    def truth_symbol(key: tuple[str, str, str]) -> str:
+        _, symbol, side = key
         return f"{symbol}::{side}" if side else symbol
 
+    broker_rows = live_position_rows()
+    ledger_rows = program_position_rows()
+    ambiguous = {key for key, item in broker_rows.items() if item is None}
     expected = [
         PositionTruth(
-            broker_id=str(item.get("broker_id") or ""),
-            symbol=truth_symbol(item, "program"),
+            broker_id=key[0],
+            symbol=truth_symbol(key),
             quantity=safe_float(item.get("quantity"), 0.0),
             captured_at=str(item.get("updated_at") or ""),
         )
-        for item in PROGRAM_LEDGER.position_rows()
-        if item.get("broker_id") and item.get("symbol")
+        for key, item in ledger_rows.items() if key not in ambiguous
     ]
     broker = [
         PositionTruth(
-            broker_id=str(item.get("broker_id") or ""),
-            symbol=truth_symbol(item, "broker"),
+            broker_id=key[0],
+            symbol=truth_symbol(key),
             quantity=safe_float(item.get("broker_qty", item.get("quantity")), 0.0),
             captured_at=str(item.get("updated_at") or STATE.get("broker_reconciliation", {}).get("fetched_at") or ""),
         )
-        for item in STATE.get("broker_reconciliation", {}).get("positions", [])
-        if isinstance(item, dict) and item.get("broker_id") and item.get("symbol")
+        for key, item in broker_rows.items() if item is not None
     ]
     report = reconcile_broker_truth(expected=expected, broker=broker)
+    if ambiguous:
+        for key in sorted(ambiguous):
+            report["lines"].append({
+                "broker_id": key[0], "symbol": truth_symbol(key),
+                "expected_quantity": safe_float(ledger_rows.get(key, {}).get("quantity"), 0.0),
+                "broker_quantity": None, "difference": None, "matched": False,
+                "classification": "duplicate-broker-position",
+            })
+        report["mismatchCount"] += len(ambiguous)
+        report["recoveryActions"] = sorted(set(report["recoveryActions"]) | {"operator-reconcile"})
     reconciliation = reconciliation or reconciliation_snapshot()
     summary = reconciliation.get("summary") if isinstance(reconciliation.get("summary"), dict) else {}
     api_required = int(summary.get("api_required_count") or 0)
@@ -8111,8 +8126,10 @@ def broker_position_truth_snapshot(reconciliation: dict[str, Any] | None = None)
             "effectiveBlockers": [
                 *(["broker-api-snapshot-required"] if api_required else []),
                 *(["program-broker-position-mismatch"] if raw_mismatches else []),
+                *(["duplicate-broker-position"] if ambiguous else []),
             ],
         }
+        report["contentHash"] = runtime_stable_sha256({k: v for k, v in report.items() if k != "contentHash"})
     return report
 
 
@@ -8963,6 +8980,22 @@ def positions() -> list[dict[str, str]]:
     ledger_rows = program_position_rows()
     errors = broker_reconciliation_errors()
     successful_brokers = successful_position_brokers()
+    for key in sorted(k for k, item in broker_rows.items() if item is None):
+        broker_rows.pop(key)
+        ledger = ledger_rows.pop(key, {})
+        program_qty = safe_float(ledger.get("quantity"), 0.0)
+        rows.append({
+            "broker_id": key[0], "broker_name": key[0], "symbol": key[1], "position_side": key[2],
+            "asset": str(ledger.get("asset") or ""), "currency": str(ledger.get("currency") or ""),
+            "program_qty": format_quantity(program_qty), "program_qty_value": program_qty,
+            "broker_qty": "재조회 필요", "broker_qty_value": None, "broker_value": None,
+            "broker_value_display": "-", "average_price_display": "-", "current_price_display": "-",
+            "valuation_basis": "unavailable", "delta_qty": "-", "status": "mismatch",
+            "status_label": "보유 수량 중복", "comparison_issue": "duplicate_position",
+            "program_source": str(ledger.get("source") or ("program_ledger" if ledger else "missing")),
+            "program_updated_at": str(ledger.get("updated_at") or ""),
+            "detail": "같은 종목과 방향의 보유 수량이 여러 건입니다. 계좌와 잔고를 다시 조회하세요.",
+        })
     for key, ledger_row in sorted(ledger_rows.items()):
         broker_row = broker_rows.pop(key, None)
         broker_qty = broker_row.get("broker_qty") if broker_row else None
@@ -30186,6 +30219,8 @@ def broker_position_quantity(
                     "dual-side-position-ambiguous:"
                     f"{normalized_symbol}:{','.join(sorted(active_sides))}"
                 )
+    if any(row is None for row in _index_broker_positions(matching_positions).values()):
+        raise RuntimeError(f"duplicate-broker-position:{normalized_symbol}")
     return sum(
         safe_float(
             item.get("quantity"),
