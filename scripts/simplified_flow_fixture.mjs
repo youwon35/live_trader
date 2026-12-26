@@ -195,6 +195,40 @@ async function singleRowTabMetrics(tablist) {
   });
 }
 
+// Provider tabs wrap into a grid. The section tabs above them still scroll as one row.
+async function providerGridProbe(tablist) {
+  return tablist.evaluate(list => {
+    const original = list.getAttribute('style');
+    const measure = () => {
+      const bounds = list.getBoundingClientRect();
+      const tabs = [...list.querySelectorAll(':scope > [role=tab]')];
+      const rects = tabs.map(tab => tab.getBoundingClientRect());
+      return {
+        tabs: tabs.length,
+        rows: new Set(rects.map(rect => Math.round(rect.top))).size,
+        overflow: list.scrollWidth - list.clientWidth,
+        clipped: tabs.flatMap((tab, index) => {
+          const rect = rects[index];
+          const label = tab.querySelector('.ts-nested-tabs__label');
+          return !rect.width || !rect.height || rect.left < bounds.left - 1 || rect.right > bounds.right + 1 ||
+            rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1 ||
+            !label || label.scrollWidth > label.clientWidth + 1 || label.scrollHeight > label.clientHeight + 1 ||
+            tab.scrollWidth > tab.clientWidth + 1 || tab.scrollHeight > tab.clientHeight + 1 ? [tab.innerText] : [];
+        }),
+      };
+    };
+    try {
+      const normal = measure();
+      list.style.setProperty('inline-size', '180px', 'important');
+      list.style.setProperty('max-inline-size', '180px', 'important');
+      return { normal, narrow: measure() };
+    } finally {
+      if (original === null) list.removeAttribute('style');
+      else list.setAttribute('style', original);
+    }
+  });
+}
+
 async function singleRowKeyboardProbe(tablist) {
   const tabs = tablist.locator(':scope > [role=tab]:not(:disabled)');
   const first = tabs.first();
@@ -278,6 +312,7 @@ try {
     const errors = [];
     let failAccountRead = false;
     let telegramChecks = 0;
+    let telegramState = 'not_configured';
     let directRegistrations = 0;
     const runtimeMutations = [];
     let lostStopReceipt;
@@ -293,8 +328,8 @@ try {
       groups: [{ id: 'toss', label: '토스증권' }, { id: 'kis', label: '한국투자증권' }],
       fields: [
         { key: 'KIS_APP_KEY', label: 'KIS app key', detail: '', group: 'kis', kind: 'secret', configured: true },
-        { key: 'TOSS_CLIENT_ID', label: '토스증권 Client ID', detail: '', group: 'toss', kind: 'secret', configured: tossCredentialSaves > 0 },
-        { key: 'TOSS_CLIENT_SECRET', label: '토스증권 Client Secret', detail: '', group: 'toss', kind: 'secret', configured: tossCredentialSaves > 0 },
+        { key: 'TOSS_CLIENT_ID', label: '토스증권 Client ID', detail: '', group: 'toss', kind: 'secret', required: true, configured: tossCredentialSaves > 0 },
+        { key: 'TOSS_CLIENT_SECRET', label: '토스증권 Client Secret', detail: '', group: 'toss', kind: 'secret', required: true, configured: tossCredentialSaves > 0 },
         { key: 'TOSS_ACCOUNT_SEQ', label: '토스 공식 API 계좌 식별값', detail: '', group: 'toss', kind: 'secret', configured: true },
       ],
     });
@@ -429,9 +464,9 @@ try {
         assert.equal(request.method(), 'GET');
         const checkedAt = '2026-12-02T06:00:00Z';
         telegramChecks++;
-        const connection = telegramChecks === 1
+        const connection = telegramState === 'not_configured'
           ? { status: 'not_configured', connected: false, notificationsEnabled: false, checkedAt }
-          : telegramChecks === 3
+          : telegramState === 'error'
             ? { status: 'error', connected: false, notificationsEnabled: false, checkedAt, detail: '가상 텔레그램 연결 오류' }
             : { status: 'connected', connected: true, notificationsEnabled: false, checkedAt, detail: '가상 봇 · 가상 채팅 접근 확인' };
         body = { ok: true, connection };
@@ -704,6 +739,7 @@ try {
     const navLabels = ['실거래 점검', '자동매매', '실시간 감시', '계좌·잔고', '주문·체결', '작업 상태', '작업 기록', '설정·진단'];
     assert.deepEqual(await page.locator('.nav-list .nav-item').allTextContents().then((items) => items.map((text) => text.trim())), navLabels);
     for (const label of (process.env.CARD_ACCENT_ONLY === '1' ? ['실거래 점검'] : [...navLabels, '주문 연결 시험'])) {
+      const checksBeforeNavigation = telegramChecks;
       const parent = label === '주문 연결 시험' ? '설정·진단' : label;
       await page.locator('.nav-list').getByRole('button', { name: parent, exact: true }).click();
       if (label === '주문 연결 시험') {
@@ -804,6 +840,9 @@ try {
         await page.getByRole('button', { name: /전략·포트폴리오 추가/ }).click();
         await page.getByText('계좌 연결 기준', { exact: true }).click();
         await page.getByText(/Paper Trader 모의운용은 선택 사항/).waitFor();
+        await page.getByRole('dialog').filter({ hasText: '계좌 연결 기준' }).waitFor();
+        await page.keyboard.press('Escape');
+        await page.getByText(/Paper Trader 모의운용은 선택 사항/).waitFor({ state: 'hidden' });
         const selector = page.locator('.live-strategy-selector-panel');
         await selector.getByRole('button', { name: /^기존 배포 검증 기록/ }).click();
         const legacyApproval = selector.getByRole('button', { name: '기존 배포 실전 운용 승인', exact: true });
@@ -830,8 +869,8 @@ try {
         const settings = page.locator('.live-connection-assistant-panel');
         await settings.getByRole('tab', { name: '토스증권', exact: true }).click();
         if (settingsReview) {
-          const overview = settings.locator('.live-assistant-summary');
-          await overview.getByText('인증정보 미설정', { exact: true }).waitFor();
+          const overview = settings.getByRole('tabpanel').getByRole('status').filter({ hasText: '필수 인증정보를 입력하고 저장하세요.' });
+          await overview.getByText('미설정', { exact: true }).waitFor();
           assert.doesNotMatch(await overview.innerText(), /missing_credentials/);
         }
         const toss = settings.getByRole('region', { name: '사용할 계좌', exact: true });
@@ -839,21 +878,21 @@ try {
         const readAccounts = toss.getByRole('button', { name: '변경', exact: true });
         const accountSelect = toss.getByLabel('토스에서 사용할 계좌');
         const saveCredentials = settings.getByRole('button', { name: '연결 설정 저장', exact: true });
-        const clientId = settings.locator('label').filter({ hasText: '토스증권 Client ID' }).locator('input');
-        const secret = settings.locator('label').filter({ hasText: '토스증권 Client Secret' }).locator('input');
-        await toss.getByText('Client ID와 Secret을 먼저 저장하세요.', { exact: true }).waitFor();
+        const clientId = settings.getByLabel('Client ID', { exact: true });
+        const secret = settings.getByLabel('Client Secret', { exact: true });
+        await toss.getByText('Client ID와 Client Secret을 먼저 저장하세요.', { exact: true }).waitFor();
         assert.equal(await readAccounts.isDisabled(), true);
-        await settings.locator('.live-connection-fields-disclosure > summary').click();
+        assert.ok(await clientId.isVisible() && await secret.isVisible());
         await clientId.fill('fixture-id');
         await secret.fill('fixture-secret');
-        await toss.getByText(/변경한 Client ID·Secret을 저장한 뒤/).waitFor();
+        await toss.getByText(/변경한 Client ID·Client Secret을 저장한 뒤/).waitFor();
         assert.equal(await readAccounts.isDisabled(), true);
         await saveCredentials.click();
         await settings.getByText(/‘사용할 계좌’에서 계좌를 확인하세요/).waitFor();
         await readAccounts.click();
-        await accountSelect.locator('option[value="1"]').waitFor({ state: 'attached' });
+        await accountSelect.getByRole('option', { name: /••••1111/ }).waitFor({ state: 'attached' });
         assert.equal(await accountSelect.inputValue(), '');
-        await accountSelect.selectOption('2');
+        await accountSelect.selectOption({ label: '토스증권 · ••••2222' });
         await toss.getByRole('button', { name: '선택한 계좌 저장', exact: true }).click();
         await toss.getByText('••••2222', { exact: true }).waitFor();
         assert.equal(await toss.getByLabel('종목', { exact: true }).count(), 0);
@@ -868,12 +907,14 @@ try {
         await settings.getByText(/‘사용할 계좌’에서 계좌를 확인하세요/).waitFor();
         await accountSelect.waitFor({ state: 'detached' });
         await readAccounts.click();
-        await accountSelect.locator('option[value="3"]').waitFor({ state: 'attached' });
-        assert.equal(await accountSelect.locator('option[value="1"]').count(), 0);
+        await accountSelect.getByRole('option', { name: /••••3333/ }).waitFor({ state: 'attached' });
+        assert.equal(await accountSelect.getByRole('option', { name: /••••(1111|2222)/ }).count(), 0);
         assert.equal(await accountSelect.inputValue(), '');
         const requests = report.apiRequests.filter(request => request.viewport === viewport.width &&
           ['/api/toss/accounts', '/api/toss/prepare'].includes(request.path));
         assert.deepEqual(requests.map(request => request.path), Array(3).fill('/api/toss/accounts'));
+        assert.equal(tossSavedAccount, '2');
+        assert.equal(tossCredentialSaves, 2);
         report.tossSettings.push({ viewport: viewport.width, accountReads: 3, accountSaved: tossSavedAccount === '2',
           symbolChecks: 0, staleAccountsCleared: true, credentialSaves: tossCredentialSaves });
         await page.screenshot({ path: resolve(output, `toss-settings-${viewport.width}.png`) });
@@ -887,6 +928,8 @@ try {
         await telegram.getByText('연결 설정 필요', { exact: true }).waitFor();
         await telegram.getByText('Hub Center에서 관리', { exact: true }).waitFor();
         const check = telegram.getByRole('button', { name: '연결 확인', exact: true });
+        assert.equal(telegramChecks, checksBeforeNavigation + 1, 'opening settings loads the connection once');
+        telegramState = 'connected';
         await check.click();
         await telegram.getByText('연결 정상', { exact: true }).waitFor();
         await telegram.getByText('알림 꺼짐', { exact: true }).waitFor();
@@ -895,15 +938,20 @@ try {
         assert.equal(await summary.locator('time').getAttribute('datetime'), '2026-12-02T06:00:00Z');
         const rowHeight = await summary.evaluate(row => row.getBoundingClientRect().height);
         assert.ok(rowHeight <= 50, 'connection status is a compact row');
+        assert.equal(telegramChecks, checksBeforeNavigation + 2, 'the first explicit check sends one request');
+        telegramState = 'error';
         await check.click();
         await telegram.getByRole('alert').getByText('가상 텔레그램 연결 오류').waitFor();
+        assert.equal(telegramChecks, checksBeforeNavigation + 3, 'the failed check sends one request');
+        const checksBeforeReconnect = telegramChecks;
+        telegramState = 'connected';
         await page.evaluate(() => {
           window.dispatchEvent(new Event('offline'));
           window.dispatchEvent(new Event('online'));
           window.dispatchEvent(new Event('online'));
         });
         await telegram.getByText('연결 정상', { exact: true }).waitFor();
-        assert.equal(telegramChecks, 4, 'a recovered network performs one status refresh');
+        assert.equal(telegramChecks, checksBeforeReconnect + 1, 'a recovered network performs one status refresh');
         assert.equal(await telegram.locator('input').count(), 0);
         assert.equal(await telegram.getByRole('button').count(), 2, 'this client only checks and expands the shared connection');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
@@ -925,9 +973,21 @@ try {
           report.singleRows.push({ viewport: viewport.width, view: label, ...result });
         }
         if (label === '설정·진단') {
-          const res = await singleRowKeyboardProbe(page.getByRole('tablist', { name: '실거래 연결 설정' }));
+          const providerList = page.getByRole('tablist', { name: '실거래 연결 설정' });
+          const grid = await providerGridProbe(providerList);
+          for (const layout of [grid.normal, grid.narrow]) {
+            assert.ok(layout.tabs > 1 && layout.overflow <= 1 && !layout.clipped.length, JSON.stringify(layout));
+          }
+          assert.equal(grid.narrow.rows, grid.normal.tabs, 'provider labels wrap onto separate rows in a narrow panel');
+          const providers = providerList.getByRole('tab', { disabled: false });
+          assert.ok(await providers.count() > 1);
+          await providers.first().press('End');
+          assert.ok(await providers.last().evaluate(tab => document.activeElement === tab));
+          await providers.last().press('Home');
+          assert.ok(await providers.first().evaluate(tab => document.activeElement === tab));
+          const res = await singleRowKeyboardProbe(page.getByRole('tablist', { name: '설정·진단 보기' }));
           assert.ok(res.focused && res.visible && res.scrollLeft > 0 && res.home, JSON.stringify(res));
-          report.tabKeyboard.push({ viewport: viewport.width, ...res });
+          report.tabKeyboard.push({ viewport: viewport.width, ...res, providerGrid: grid });
         }
         report.views.push({ viewport: viewport.width, label, overflow });
         continue;
