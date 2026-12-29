@@ -527,6 +527,61 @@ class OperationalGovernanceStoreTests(unittest.TestCase):
         self.assertTrue(workspace["integrity"]["ok"], workspace["integrity"]["issues"])
         self.assertEqual(workspace["integrity"]["counts"]["incidentEvents"], 41)
 
+    def test_workspace_keeps_incident_and_detail_together_across_concurrent_resolution(self):
+        opened, _ = self.store.open_incident(
+            code="ACCOUNT_OBSERVATION_FAILED", scope_type="GLOBAL", scope_id="a",
+            severity="WARNING", actor="observer", payload={"detail": "pending"},
+        )
+        writer = OperationalGovernanceStore(self.database_path, clock=lambda: NOW)
+        verify = self.store._workspace_integrity
+
+        def resolve_during_refresh():
+            writer.resolve_incident(
+                opened.incident_id, actor="live_trader.runtime", payload={"detail": "resolved"},
+                occurred_at=NOW + timedelta(seconds=1),
+            )
+            return verify()
+
+        with patch.object(self.store, "_workspace_integrity", side_effect=resolve_during_refresh):
+            pending, = self.store.workspace_snapshot()["incidents"]
+        resolved, = self.store.workspace_snapshot()["incidents"]
+        for row, state, message in ((pending, "OPEN", "pending"), (resolved, "RESOLVED", "resolved")):
+            self.assertEqual(row["state"], state)
+            event = row["latestEvent"]
+            self.assertEqual((event["state"], event["severity"]), (row["state"], row["severity"]))
+            self.assertEqual(row["incidentId"], event["incidentId"])
+            self.assertEqual(event["payload"]["detail"], message)
+
+    def test_workspace_fetches_latest_events_in_one_incident_query(self):
+        for i in range(4):
+            incident, _ = self.store.open_incident(
+                code="ACCOUNT_OBSERVATION_FAILED", scope_type="GLOBAL", scope_id=f"a{i}",
+                severity="WARNING", actor="observer", occurred_at=NOW + timedelta(seconds=i),
+            )
+            self.store.append_incident_event(
+                incident.incident_id, event_type="INCIDENT_OBSERVED", actor="observer",
+                severity="ERROR", payload={"detail": str(i)}, occurred_at=NOW + timedelta(seconds=i + 5),
+            )
+        store = self.workspace_store()
+        self.assertTrue(store.workspace_snapshot()["integrity"]["ok"])
+        statements = []
+        connect = store._connect
+
+        def trace():
+            connection = connect()
+            connection.set_trace_callback(statements.append)
+            return connection
+
+        with patch.object(store, "_connect", side_effect=trace):
+            rows = store.workspace_snapshot()["incidents"]
+        reads = [q for q in statements if q.lstrip().upper().startswith("SELECT") and "live_incident" in q.lower()]
+        self.assertEqual(1, len(reads))
+        self.assertEqual([r["scopeId"] for r in rows], ["a3", "a2", "a1", "a0"])
+        for row in rows:
+            self.assertEqual(row["severity"], "ERROR")
+            self.assertEqual(row["latestEvent"], store.latest_incident_event(row["incidentId"]).to_dict())
+            self.assertEqual(row["latestEvent"]["payload"]["detail"], row["scopeId"][1:])
+
     def workspace_store(self):
         store = OperationalGovernanceStore(self.database_path, reuse_workspace_checks=True)
         self.addCleanup(store.close_workspace_observer)

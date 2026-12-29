@@ -11597,9 +11597,7 @@ def operational_governance_snapshot(
     try:
         workspace = OPERATIONAL_GOVERNANCE.workspace_snapshot(deployment_id)
         for incident in workspace.get("incidents", []):
-            event = OPERATIONAL_GOVERNANCE.latest_incident_event(str(incident.get("incidentId") or ""))
-            latest = event.to_dict() if event is not None else {}
-            incident["latestEvent"] = latest
+            latest = incident["latestEvent"]
             payload = latest.get("payload") if isinstance(latest.get("payload"), dict) else {}
             incident["title"] = str(payload.get("title") or incident.get("code") or "운영 사고")
             incident["detail"] = str(payload.get("detail") or payload.get("impact") or "상세 증거 확인 필요")

@@ -1656,6 +1656,10 @@ class OperationalGovernanceStore:
         ).fetchone()
         if row is None:
             return None
+        return OperationalGovernanceStore._incident_from_row(row)
+
+    @staticmethod
+    def _incident_from_row(row: sqlite3.Row) -> Incident:
         return Incident(
             incident_id=str(row["incident_id"]),
             dedupe_key=str(row["dedupe_key"]),
@@ -2067,6 +2071,31 @@ class OperationalGovernanceStore:
             ]
         return [incident for incident in result if incident is not None]
 
+    def _workspace_incidents(self) -> list[dict[str, Any]]:
+        """Read each desktop status and its supporting event at the same SQLite snapshot."""
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT i.*, e.sequence, e.event_id, e.previous_hash, e.event_hash,
+                       e.state, e.severity, e.event_type, e.actor, e.evidence_hash,
+                       e.payload_json, e.occurred_at
+                FROM live_incidents i
+                JOIN live_incident_events e
+                  ON e.incident_id = i.incident_id
+                 AND e.sequence = (
+                    SELECT MAX(last.sequence) FROM live_incident_events last
+                    WHERE last.incident_id = i.incident_id
+                 )
+                ORDER BY i.opened_at DESC
+                LIMIT 100
+                """
+            ).fetchall()
+        return [
+            {**self._incident_from_row(row).to_dict(),
+             "latestEvent": self._incident_event_from_row(row).to_dict()}
+            for row in rows
+        ]
+
     def workspace_snapshot(self, deployment_id: str = "") -> dict[str, Any]:
         """Read-only projection consumed by the desktop operations console."""
 
@@ -2089,7 +2118,7 @@ class OperationalGovernanceStore:
             "latestPreflight": preflight.to_dict() if preflight is not None else None,
             "preflightValidity": validity,
             "activeSession": session.to_dict() if session is not None else None,
-            "incidents": [item.to_dict() for item in self.list_incidents(limit=100)],
+            "incidents": self._workspace_incidents(),
             "integrity": self._workspace_integrity(),
         }
 
